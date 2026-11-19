@@ -366,8 +366,14 @@ mod tests {
             ("https://x/v1/", "https://x/v1/chat/completions"),
             ("https://x/openai", "https://x/openai/v1/chat/completions"),
             ("https://x/api/v3", "https://x/api/v3/chat/completions"),
-            ("https://x/api/paas/v4", "https://x/api/paas/v4/chat/completions"),
-            ("https://x/v1beta/openai", "https://x/v1beta/openai/chat/completions"),
+            (
+                "https://x/api/paas/v4",
+                "https://x/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://x/v1beta/openai",
+                "https://x/v1beta/openai/chat/completions",
+            ),
             // A host that looks like a version is not a path segment.
             ("https://v2.x", "https://v2.x/v1/chat/completions"),
         ] {

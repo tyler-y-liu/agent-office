@@ -1498,9 +1498,7 @@ fn submit_cursor(role: Role, dir: &Path, task: &str) -> Result<String, String> {
     // the office never sees the session, so a receipt would say the work
     // started while nothing can report progress.
     if !crate::cursor::installed() {
-        return Err(
-            "Cursor 事件没接上，进度送不出来：先运行 agent-office connect cursor".into(),
-        );
+        return Err("Cursor 事件没接上，进度送不出来：先运行 agent-office connect cursor".into());
     }
     let (id, args) = cursor_submit_plan(role, task)?;
     let log_path = crate::events::cursor_log_path(&id);
@@ -1549,9 +1547,7 @@ fn submit_dsh(role: Role, dir: &Path, task: &str) -> Result<String, String> {
     // still goes through the bridge below; this only stops a session the
     // office could not see.
     if !crate::dsh::installed() {
-        return Err(
-            "DSH 事件插件没接好，进度送不出来：先运行 agent-office connect dsh".into(),
-        );
+        return Err("DSH 事件插件没接好，进度送不出来：先运行 agent-office connect dsh".into());
     }
     crate::dsh_bridge::dispatch(
         crate::dsh_bridge::DispatchRequest {
@@ -1950,7 +1946,9 @@ mod tests {
                         match lang {
                             Lang::Zh => {
                                 assert!(
-                                    c.contains("「结论、分工、改动、证据、没做或没验证的、风险和待确认」"),
+                                    c.contains(
+                                        "「结论、分工、改动、证据、没做或没验证的、风险和待确认」"
+                                    ),
                                     "{} {lang:?} card is missing its hand-back fields:\n{c}",
                                     post.id
                                 );
@@ -1978,7 +1976,9 @@ mod tests {
                     } else {
                         let fields = match lang {
                             Lang::Zh => "「结论、交付、改动、证据、没做或没验证的、风险和待确认」",
-                            Lang::En => "Conclusion, Delivered, Changes, Evidence, Not done or not verified, Risks and open questions.",
+                            Lang::En => {
+                                "Conclusion, Delivered, Changes, Evidence, Not done or not verified, Risks and open questions."
+                            }
                         };
                         assert!(
                             c.contains(fields),

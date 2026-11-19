@@ -547,10 +547,7 @@ mod tests {
 
         scene.agents.get_mut(&id).unwrap().state = ActivityState::Idle;
         let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(
-            events.is_empty(),
-            "sitting down is not a step: {events:?}"
-        );
+        assert!(events.is_empty(), "sitting down is not a step: {events:?}");
         let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
         assert!(events.is_empty(), "the same rest is not another step");
 
@@ -565,7 +562,13 @@ mod tests {
                 kind: pixtuoid_core::ToolKind::Other,
             }),
         };
-        let (events, _) = observe(&scene, &HashMap::from([(id, view)]), &[row("sid")], &sent, now);
+        let (events, _) = observe(
+            &scene,
+            &HashMap::from([(id, view)]),
+            &[row("sid")],
+            &sent,
+            now,
+        );
         assert_eq!(kinds(&events), vec![Kind::Progress]);
         assert_eq!(events[0].text, "▸ 调研");
     }

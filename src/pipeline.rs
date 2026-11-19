@@ -360,7 +360,11 @@ mod tests {
         ]);
         assert_eq!(resumed[1], between_calls, "a call's end is not the turn's");
         assert_eq!(resumed[3], between_calls);
-        assert_eq!(resumed[4], ActivityState::Idle, "the turn's Stop still ends it");
+        assert_eq!(
+            resumed[4],
+            ActivityState::Idle,
+            "the turn's Stop still ends it"
+        );
 
         let line = |v| {
             decode_cc_line(&path, SOURCE_NAME, v)
@@ -485,7 +489,10 @@ mod tests {
             let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
             let mut scene = SceneState::uniform(4);
             let mut r = Reducer::new();
-            for (i, event) in ["SessionStart", "UserPromptSubmit", "Stop"].iter().enumerate() {
+            for (i, event) in ["SessionStart", "UserPromptSubmit", "Stop"]
+                .iter()
+                .enumerate()
+            {
                 let v = json!({
                     "hook_event_name": event,
                     "session_id": sid,
@@ -494,7 +501,12 @@ mod tests {
                     "transcript_path": format!("/h/.claude/projects/-repo/{sid}.jsonl"),
                 });
                 for ev in decode_hook_payload(v).expect("decodes") {
-                    r.apply(&mut scene, ev, t0 + Duration::from_secs(i as u64), Transport::Hook);
+                    r.apply(
+                        &mut scene,
+                        ev,
+                        t0 + Duration::from_secs(i as u64),
+                        Transport::Hook,
+                    );
                 }
             }
             assert_eq!(scene.agents[&id].state, ActivityState::Idle);
@@ -524,7 +536,10 @@ mod tests {
             let (mut scene, mut r, t0) = idle();
             notify(&mut scene, &mut r, kind, t0 + Duration::from_secs(10));
             assert!(
-                matches!(scene.agents[&id].state, ActivityState::RequiresAction { .. }),
+                matches!(
+                    scene.agents[&id].state,
+                    ActivityState::RequiresAction { .. }
+                ),
                 "{kind} still asks for you, got {:?}",
                 scene.agents[&id].state
             );
@@ -548,8 +563,13 @@ mod tests {
             let mut scene = SceneState::uniform(4);
             let mut r = Reducer::new();
             let mut now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-            for event in ["sessionStart", "beforeSubmitPrompt", "preToolUse", "postToolUse", "stop"]
-            {
+            for event in [
+                "sessionStart",
+                "beforeSubmitPrompt",
+                "preToolUse",
+                "postToolUse",
+                "stop",
+            ] {
                 let v = json!({
                     "hook_event_name": event,
                     "session_id": sid,
@@ -584,7 +604,11 @@ mod tests {
             )
         };
         let (group, chip, lined) = judge("completed");
-        assert_eq!(group, crate::panel::Group::Done, "a finished turn is there to read");
+        assert_eq!(
+            group,
+            crate::panel::Group::Done,
+            "a finished turn is there to read"
+        );
         assert!(chip.starts_with("✓ 做完 "), "{chip}");
         assert!(lined, "a finished turn lines up");
         for status in ["aborted", "error"] {
@@ -594,7 +618,10 @@ mod tests {
                 crate::panel::Group::Idle,
                 "{status} stopped without finishing, and it is not waiting on you"
             );
-            assert!(chip.starts_with("· 空闲 "), "{status} must not read as done: {chip}");
+            assert!(
+                chip.starts_with("· 空闲 "),
+                "{status} must not read as done: {chip}"
+            );
             assert!(!lined, "{status} must not line up as a result to read");
         }
     }
@@ -662,7 +689,13 @@ mod tests {
         let mut r = Reducer::new();
         let mut now = SystemTime::UNIX_EPOCH;
         let mut states = Vec::new();
-        for event in ["sessionStart", "preToolUse", "postToolUse", "preToolUse", "postToolUse"] {
+        for event in [
+            "sessionStart",
+            "preToolUse",
+            "postToolUse",
+            "preToolUse",
+            "postToolUse",
+        ] {
             let v = json!({
                 "hook_event_name": event, "session_id": sid, "cwd": "",
                 "workspace_roots": ["/repo"],
@@ -675,7 +708,11 @@ mod tests {
             now += Duration::from_secs(1);
             states.push(scene.agents[&id].state.clone());
         }
-        assert_eq!(states[0], ActivityState::Idle, "session start is not the turn");
+        assert_eq!(
+            states[0],
+            ActivityState::Idle,
+            "session start is not the turn"
+        );
         assert!(
             matches!(states[1], ActivityState::Running { item: Some(_) }),
             "the first call is the work: {:?}",
@@ -829,7 +866,10 @@ mod tests {
         let visible = crate::core::source_death_note(&deaths).expect("death is visible");
         assert!(visible.contains(CC_SOURCE), "{visible}");
         assert!(visible.contains("listener exploded"), "{visible}");
-        assert!(!visible.contains(['\n', '\x1b']), "one safe footer line: {visible:?}");
+        assert!(
+            !visible.contains(['\n', '\x1b']),
+            "one safe footer line: {visible:?}"
+        );
     }
 
     fn start(source: &str) -> AgentEvent {

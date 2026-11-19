@@ -681,7 +681,10 @@ fn cursor_submit_does_not_start_the_stand_in_when_events_are_not_connected() {
         "the stand-in started: {}",
         String::from_utf8_lossy(&std::fs::read(&launch.stub_args).unwrap_or_default())
     );
-    assert!(!launch.ledger().exists(), "a refused submit wrote the ledger");
+    assert!(
+        !launch.ledger().exists(),
+        "a refused submit wrote the ledger"
+    );
     let logs: Vec<_> = std::fs::read_dir(&launch.root)
         .unwrap()
         .flatten()
@@ -816,7 +819,10 @@ fn dsh_submit_does_not_call_the_bridge_when_the_plugin_is_not_connected() {
         "DSH 事件插件没接好，进度送不出来：先运行 agent-office connect dsh"
     );
     assert_eq!(launch.invocations(), 0, "dsh submit started another host");
-    assert!(!launch.ledger().exists(), "a refused submit wrote the ledger");
+    assert!(
+        !launch.ledger().exists(),
+        "a refused submit wrote the ledger"
+    );
 }
 
 fn answer_dsh(dsh_home: &Path, stop: &AtomicBool) -> Option<serde_json::Value> {
