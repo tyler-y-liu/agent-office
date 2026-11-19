@@ -203,6 +203,21 @@ test("an after-dispose stream cannot overwrite the replacement engine", darwin, 
   assert.deepEqual(shared.sessions(), [])
 })
 
+// The route holds the request open. A test that only wants the immediate
+// answer aborts after the first look, or a missing click would wait out the
+// whole hold. The first look itself is synchronous, so an abort right after
+// the call still sees a click that was already on disk.
+function ask(route, signal) {
+  return route.fetch({ signal }).then((response) => response.json())
+}
+
+function askOnce(route) {
+  const ac = new AbortController()
+  const pending = ask(route, ac.signal)
+  ac.abort()
+  return pending
+}
+
 // A click in agent-office names one Session for this Host's page. The page
 // takes it once: a click must open exactly one window, and reading it must
 // not leave a request that opens the same Session again on the next poll.
@@ -211,9 +226,8 @@ test("a click's Session is served once to the Host it names", darwin, async (t) 
   const marker = env.marker().startMarker
   const route = env.routes.get("/api/agent-office/jump")
   assert.deepEqual(route.methods, ["GET"])
-  const ask = async () => (await route.fetch({})).json()
 
-  assert.deepEqual(await ask(), {}, "no click yet")
+  assert.deepEqual(await askOnce(route), {}, "no click yet")
   writeFileSync(
     env.jump,
     JSON.stringify({
@@ -223,9 +237,37 @@ test("a click's Session is served once to the Host it names", darwin, async (t) 
       expiresAt: Date.now() + 60_000,
     }),
   )
-  assert.deepEqual(await ask(), { sessionId: "session-a" })
+  assert.deepEqual(await ask(route), { sessionId: "session-a" })
   assert.equal(existsSync(env.jump), false, "a served click is consumed")
-  assert.deepEqual(await ask(), {}, "a click opens one page, once")
+  assert.deepEqual(await askOnce(route), {}, "a click opens one page, once")
+})
+
+// The page holds one request while the tab is in the background. The click
+// has to answer that request: if the route only looked once, at the moment
+// the page asked, the click would arrive during the wait and be missed.
+test("a click arriving while the page is waiting is served on that request", darwin, async (t) => {
+  const env = await loadPlugin(t, async function* () {})
+  const marker = env.marker().startMarker
+  const route = env.routes.get("/api/agent-office/jump")
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 2000)
+  const pending = ask(route, ac.signal)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  writeFileSync(
+    env.jump,
+    JSON.stringify({
+      sessionId: "session-a",
+      pid: process.pid,
+      startMarker: marker,
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  try {
+    assert.deepEqual(await pending, { sessionId: "session-a" })
+    assert.equal(existsSync(env.jump), false, "a served click is consumed")
+  } finally {
+    clearTimeout(timer)
+  }
 })
 
 // A desktop app and a `dsh web` share DSH_HOME, and a crash can hand a pid to
@@ -234,27 +276,26 @@ test("a click for another Host or an expired one is never opened here", darwin, 
   const env = await loadPlugin(t, async function* () {})
   const marker = env.marker().startMarker
   const route = env.routes.get("/api/agent-office/jump")
-  const ask = async () => (await route.fetch({})).json()
   const leave = (sessionId, pid, startMarker, expiresAt) =>
     writeFileSync(env.jump, JSON.stringify({ sessionId, pid, startMarker, expiresAt }))
 
   leave("their-page", process.pid + 1, marker, Date.now() + 60_000)
-  assert.deepEqual(await ask(), {})
+  assert.deepEqual(await askOnce(route), {})
   assert.equal(existsSync(env.jump), true, "left for the Host it names")
 
   leave("reused-pid", process.pid, marker + 1, Date.now() + 60_000)
-  assert.deepEqual(await ask(), {}, "another incarnation of this pid")
+  assert.deepEqual(await askOnce(route), {}, "another incarnation of this pid")
 
   // A Host that cannot name its own start (no kernel-equivalent marker)
   // must not take a click on its pid alone.
   writeFileSync(env.jump, JSON.stringify({ sessionId: "no-marker", pid: process.pid, expiresAt: Date.now() + 60_000 }))
-  assert.deepEqual(await ask(), {}, "a pid alone is not an incarnation")
+  assert.deepEqual(await askOnce(route), {}, "a pid alone is not an incarnation")
 
   leave("too-late", process.pid, marker, Date.now() - 1)
-  assert.deepEqual(await ask(), {}, "a page opened later must not jump")
+  assert.deepEqual(await askOnce(route), {}, "a page opened later must not jump")
   assert.equal(existsSync(env.jump), false, "an expired click is dropped")
 
   writeFileSync(env.jump, "{")
-  assert.deepEqual(await ask(), {}, "a half-written click says nothing")
+  assert.deepEqual(await askOnce(route), {}, "a half-written click says nothing")
   assert.equal(existsSync(env.jump), false)
 })

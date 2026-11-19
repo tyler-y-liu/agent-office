@@ -18,10 +18,12 @@
 //   Per host, since the app and a CLI can share one DSH_HOME.
 // - A local file bridge under DISPATCH: agent-office asks this Host to create
 //   a Session under an office-* preset, optionally submitting its first task.
-// - A local HTTP route the page polls for the Session a click in agent-office
-//   picked (JUMP): DSH has no deep link to one, and only the page can switch
-//   its main view. The request names this Host's pid and start marker, since
-//   a desktop app and a `dsh web` can share one DSH_HOME.
+// - A local HTTP route the page holds open for the Session a click in
+//   agent-office picked (JUMP): DSH has no deep link to one, and only the page
+//   can switch its main view. The page holds the request instead of polling,
+//   because a background tab's timers are clamped and would miss the click.
+//   The request names this Host's pid and start marker, since a desktop app
+//   and a `dsh web` can share one DSH_HOME.
 const HOOK_EXE = __HOOK_EXE__
 const TRANSCRIPTS = __TRANSCRIPTS__
 const VIEWING = __VIEWING__
@@ -63,6 +65,41 @@ const START_MARKER = (() => {
     return undefined
   }
 })()
+
+// How long one page request stays open waiting for a click. Long enough that
+// a tab left in the background is already waiting when the click happens;
+// short enough that a dropped page connects again.
+const JUMP_HOLD_MS = 25_000
+// How often a held request looks for the click. The office waits about a
+// second and a half for the file to disappear, so this stays inside that.
+const JUMP_TICK_MS = 50
+
+function hold(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    let timer
+    const finish = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", finish)
+      resolve()
+    }
+    timer = setTimeout(finish, ms)
+    signal?.addEventListener("abort", finish, { once: true })
+  })
+}
+
+function jumpResponse(jump) {
+  return new Response(JSON.stringify(jump ?? {}), {
+    status: 200,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  })
+}
 
 export const name = "agent-office"
 export const inject = ["agents"]
@@ -356,10 +393,12 @@ export function apply(ctx) {
   })
 
   // A click in agent-office names a Session it wants in view. DSH has no
-  // deep link to one, so the office leaves the id here and the page asks this
-  // Host for it. Only the Host the request names may take it, and taking it
-  // removes it: one click opens one page, once. A request for another Host is
-  // left alone; an expired one is dropped by whichever Host reads it.
+  // deep link to one, so the office leaves the id here and the page holds a
+  // request open until this Host has one. A timer in the page would be
+  // clamped while the tab is in the background, and the click would expire
+  // first. Only the Host the request names may take it, and taking it removes
+  // it: one click opens one page, once. A request for another Host is left
+  // alone; an expired one is dropped by whichever Host reads it.
   ctx.inject(["connection"], (ctx) => {
     const take = () => {
       let text
@@ -395,18 +434,17 @@ export function apply(ctx) {
           path: "/api/agent-office/jump",
           methods: ["GET"],
           requestBody: "buffered",
-          fetch: () => {
-            let jump
+          fetch: async (request) => {
+            const signal = request?.signal
+            const deadline = Date.now() + JUMP_HOLD_MS
             try {
-              jump = take()
+              while (!signal?.aborted && Date.now() < deadline) {
+                const jump = take()
+                if (jump) return jumpResponse(jump)
+                await hold(JUMP_TICK_MS, signal)
+              }
             } catch {}
-            return new Response(JSON.stringify(jump ?? {}), {
-              status: 200,
-              headers: {
-                "content-type": "application/json; charset=utf-8",
-                "cache-control": "no-store",
-              },
-            })
+            return jumpResponse(undefined)
           },
         }),
       "agent-office: jump route",

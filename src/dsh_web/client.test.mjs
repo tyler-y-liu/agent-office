@@ -26,8 +26,10 @@ function module() {
 }
 
 // A page running the module's `apply`: each request is answered from
-// `answers` in order (`{ sessionId }`, `{}`, or `{ fails: true }`), and its
-// waits are captured so a test can move the poll on by one tick.
+// `answers` in order (`{ sessionId }`, `{}`, `{ fails: true }`, or
+// `{ hang: true }`). A quick empty answer or a failure arms a timer; the
+// test fires that timer to let the page ask again. A hung answer resolves
+// only when the page aborts it.
 function page(answers = []) {
 	const registrations = []
 	const opened = []
@@ -42,11 +44,26 @@ function page(answers = []) {
 				},
 			},
 		},
-		fetch: async (url, init) => {
+		// A vm context has no AbortController of its own. The page does: it
+		// is a browser, and the request has to be abortable when the page goes.
+		AbortController,
+		fetch: (url, init) => {
 			fetches.push({ url, init })
 			const answer = answers.length > 0 ? answers.shift() : {}
-			if (answer.fails) throw new Error("no answer")
-			return { ok: true, json: async () => answer }
+			if (answer.hang) {
+				return new Promise((resolve, reject) => {
+					const fail = () => reject(new Error("aborted"))
+					if (init?.signal?.aborted) {
+						fail()
+						return
+					}
+					init?.signal?.addEventListener("abort", fail, { once: true })
+				})
+			}
+			return (async () => {
+				if (answer.fails) throw new Error("no answer")
+				return { ok: true, json: async () => answer }
+			})()
 		},
 		setTimeout: (callback) => {
 			timers.push(callback)
@@ -75,12 +92,18 @@ function page(answers = []) {
 	}
 }
 
-// Answer the request in flight, then let the page start the next one.
-async function pump(timers) {
-	for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
-	const next = timers.shift()
-	if (next !== undefined) next()
-	for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+// Let the request in flight settle, and the next one start, without firing a
+// retry timer. A held request returns on its own; only a miss waits.
+async function flush() {
+	for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+// The retry after a miss. Firing it is the page's next ask.
+async function fire(page) {
+	const next = page.timers.shift()
+	assert.equal(typeof next, "function", "a miss must wait before asking again")
+	next()
+	await flush()
 }
 
 test("the page registers the workspace service the jump needs", () => {
@@ -92,37 +115,59 @@ test("the page registers the workspace service the jump needs", () => {
 })
 
 // A click leaves one Session for the page: it is revealed as a search result
-// would be, and the empty answers between clicks must reveal nothing.
+// would be, and the empty answer after it must reveal nothing. The page asks
+// again, because the next click arrives on a later request.
 test("a click's Session is revealed and an empty answer opens nothing", async () => {
-	const page1 = page([{ sessionId: "session-a" }, {}, {}])
-	await pump(page1.timers)
+	const page1 = page([{ sessionId: "session-a" }, {}])
+	await flush()
 	assert.deepEqual(page1.opened, ["session-a"])
 	assert.equal(page1.fetches[0].url, JUMP_URL)
 	assert.equal(page1.fetches[0].init.cache, "no-store")
+	assert.equal(page1.fetches[0].init.signal.aborted, false)
+	assert.equal(page1.fetches.length, 2, "an answer reconnects at once")
 
-	await pump(page1.timers)
-	await pump(page1.timers)
-	assert.deepEqual(page1.opened, ["session-a"], "one click, one open")
-	assert.equal(page1.fetches.length, 4, "the poll keeps asking")
+	await fire(page1)
+	assert.deepEqual(page1.opened, ["session-a"], "an empty answer opens nothing")
+	assert.equal(page1.fetches.length, 3, "the page keeps asking")
 })
 
-// The Host may be restarting, or answer with no session at all; either way
-// the page must keep asking rather than stop after one miss.
-test("a failed request or a blank answer keeps the page polling", async () => {
+// The Host may be restarting, or still be an older one that answers at once
+// with nothing. Either way the page must ask again, or the next click opens
+// nothing. It must not spin: a miss waits.
+test("a failed request or a blank answer waits and asks again", async () => {
 	const page1 = page([{ fails: true }, { sessionId: "" }, { sessionId: "session-b" }])
-	for (let i = 0; i < 3; i += 1) await pump(page1.timers)
+	await flush()
+	assert.deepEqual(page1.opened, [])
+	assert.equal(page1.fetches.length, 1)
+	assert.equal(page1.timers.length, 1, "a failure waits instead of spinning")
+
+	await fire(page1)
+	assert.deepEqual(page1.opened, [])
+	assert.equal(page1.fetches.length, 2, "a blank answer is not a Session")
+
+	await fire(page1)
 	assert.deepEqual(page1.opened, ["session-b"])
-	assert.equal(page1.fetches.length, 4)
 })
 
-// A reload replaces the plugin: the old loop must not keep asking, or it
-// would race the new one for the next click.
-test("unloading the page stops the poll", async () => {
-	const page1 = page([])
-	await pump(page1.timers)
-	const asked = page1.fetches.length
-	assert.ok(asked >= 2)
-	page1.unload()
-	await pump(page1.timers)
-	assert.equal(page1.fetches.length, asked, "no request after unload")
+// A reload replaces the plugin: the old request must be aborted, or it would
+// race the new page for the next click. A timer already armed must not ask
+// again after the page is gone.
+test("unloading the page stops the request it is holding", async () => {
+	const hung = page([{ hang: true }])
+	await flush()
+	assert.equal(hung.fetches.length, 1)
+	hung.unload()
+	await flush()
+	assert.equal(hung.fetches.length, 1, "an aborted request does not ask again")
+	assert.deepEqual(hung.opened, [])
+	assert.equal(hung.fetches[0].init.signal.aborted, true)
+
+	const waiting = page([])
+	await flush()
+	const asked = waiting.fetches.length
+	assert.ok(asked >= 1)
+	assert.ok(waiting.timers.length >= 1)
+	waiting.unload()
+	await fire(waiting)
+	assert.equal(waiting.fetches.length, asked, "no request after unload")
 })

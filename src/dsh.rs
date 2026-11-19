@@ -576,8 +576,12 @@ fn supports_dispatch(plugin: &str) -> bool {
 
 /// One from before the jump route leaves a click's Session unopened: the
 /// page would keep the window it had, which reads as a jump to nothing.
+/// One that answers at once, instead of holding the request, loses a click
+/// while the browser tab is in the background.
 fn supports_jump(plugin: &str) -> bool {
-    plugin.contains("const JUMP = ") && plugin.contains("connection.fetch.register")
+    plugin.contains("const JUMP = ")
+        && plugin.contains("connection.fetch.register")
+        && plugin.contains("const JUMP_HOLD_MS = ")
 }
 
 #[cfg(test)]
@@ -610,6 +614,11 @@ mod tests {
         ));
         assert!(!supports_jump(
             &TEMPLATE.replace("connection.fetch.register", "connection.rpc.handle")
+        ));
+        // Nor one that answers the page at once: a background tab's timer
+        // would still be clamped, and the click would expire unopened.
+        assert!(!supports_jump(
+            &TEMPLATE.replace("const JUMP_HOLD_MS = ", "const JUMP_WAIT = ")
         ));
     }
 

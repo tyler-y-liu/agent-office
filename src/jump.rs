@@ -46,8 +46,10 @@ pub(crate) fn root_agent(scene: &SceneState, id: AgentId) -> Result<&AgentSlot, 
 pub fn open_agent(scene: &SceneState, id: AgentId) -> Result<&'static str, String> {
     let slot = root_agent(scene, id)?;
     // The Session a dsh click left for its page, when there is one: the page
-    // that takes it is the one showing the Session.
+    // that takes it is the one showing the Session. `web` is a headless
+    // `dsh web`: the browser is not an ancestor of that process.
     let mut asked = None;
+    let mut web = false;
     let pid = match &*slot.source {
         crate::pipeline::CC_SOURCE => {
             let dir = crate::tasks::projects_root()
@@ -65,12 +67,14 @@ pub fn open_agent(scene: &SceneState, id: AgentId) -> Result<&'static str, Strin
         // Codex is read from its rollouts, so no hook carries its pid: the
         // process holding the rollout open is found at click time.
         crate::pipeline::CODEX_SOURCE => codex_pid(&slot.session_id).ok_or_else(gone)?,
-        // dsh has no deep link to a Session: the window is raised below, and
-        // the page is left the id to show. Without the route, the click is
-        // the plain raise it used to be.
+        // dsh has no deep link to a Session. The page is left the id, and a
+        // browser connected to this process is raised; with none, the
+        // terminal above it, as before. Without the route, the click is that
+        // raise alone.
         crate::dsh::SOURCE => {
             let pid = stamped_pid(slot, pixtuoid_core::source::pid_start_marker)?;
             asked = crate::dsh::request_jump(&slot.session_id, pid).ok();
+            web = true;
             pid
         }
         // Cursor's hook stamps the CLI's pid on its events. A chat the app
@@ -94,29 +98,48 @@ pub fn open_agent(scene: &SceneState, id: AgentId) -> Result<&'static str, Strin
         )
         .to_owned());
     }
-    let raised = focus_terminal(&OsProcessTable, &OsTmux, pid, activate_os, select_tab_os);
+    let (raised, via_browser) = if web {
+        raise_dsh(
+            &OsProcessTable,
+            &OsTmux,
+            pid,
+            &tcp_endpoints(pid),
+            activate_os,
+            select_tab_os,
+        )
+    } else {
+        (
+            focus_terminal(&OsProcessTable, &OsTmux, pid, activate_os, select_tab_os),
+            false,
+        )
+    };
     let Some(jump) = asked else {
         return raised;
     };
-    // A headless `dsh web` has no terminal above it, yet a page that took the
-    // click has the Session in view: that is the jump. One that nobody took
-    // leaves the window raised, and the note does not claim more.
+    // The page holds a request, so a file it took means the Session is in
+    // view even when nothing was raised. One that nobody took leaves whatever
+    // was raised in front, and the note does not claim more.
     let taken = jump.taken(TAKEN_FOR);
-    match (raised, taken) {
-        (_, true) => Ok(crate::i18n::t(
+    match (raised, taken, via_browser) {
+        (_, true, _) => Ok(crate::i18n::t(
             "已切到 DSH 的这个会话",
             "switched to this session in DSH",
         )),
-        (Ok(_), false) => Ok(crate::i18n::t(
+        (Ok(_), false, true) => Ok(crate::i18n::t(
+            "已切到浏览器里的 DSH，但没能定位会话",
+            "raised the browser, but could not locate the session",
+        )),
+        (Ok(_), false, false) => Ok(crate::i18n::t(
             "已切到 DSH 窗口，但没能定位会话",
             "raised DSH, but could not locate the session",
         )),
-        (Err(why), false) => Err(why),
+        (Err(why), false, _) => Err(why),
     }
 }
 
-/// How long a click waits for the page that polls for it; the page asks once
-/// a second, and the window is already being raised meanwhile.
+/// How long a click waits for the page that is holding a request for it. The
+/// page is already waiting, so this only has to cover one look at the file
+/// plus the browser being brought forward.
 const TAKEN_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn gone() -> &'static str {
@@ -286,6 +309,161 @@ fn focus_terminal(
         select_tab(term, tty);
     }
     Ok(note)
+}
+
+/// One end of a TCP socket, as `lsof -F pn` prints it. A listener has no
+/// `remote_port`; an established connection has the port at the other end.
+struct Endpoint {
+    pid: i32,
+    local_port: u16,
+    remote_port: Option<u16>,
+}
+
+/// Raise the browser that has this `dsh web` open, and say so. With no such
+/// browser, raise the terminal above `pid` the way every other session does.
+/// The desktop app's own webview is not a browser here: it walks up to the
+/// app, which is `pid` or one of its ancestors, and that app is the terminal
+/// walk's target already.
+fn raise_dsh(
+    table: &impl ProcessTable,
+    tmux: &impl Tmux,
+    pid: i32,
+    sockets: &[Endpoint],
+    activate: impl FnOnce(i32) -> bool,
+    select_tab: impl FnOnce(Terminal, String),
+) -> (Result<&'static str, String>, bool) {
+    if let Some(app) = browser_apps(table, pid, sockets).into_iter().next() {
+        let raised = if activate(app) {
+            Ok(crate::i18n::t(
+                "已切到浏览器里的 DSH",
+                "switched to DSH in the browser",
+            ))
+        } else {
+            Err(crate::i18n::t(
+                "macOS 没让浏览器切到前台",
+                "macOS did not bring the browser forward",
+            )
+            .to_owned())
+        };
+        return (raised, true);
+    }
+    (
+        focus_terminal(table, tmux, pid, activate, select_tab),
+        false,
+    )
+}
+
+/// Focusable apps with a connection to a port `server` is listening on,
+/// excluding `server` itself and its ancestors. Order follows `sockets`.
+fn browser_apps(table: &impl ProcessTable, server: i32, sockets: &[Endpoint]) -> Vec<i32> {
+    let mut ports: Vec<u16> = sockets
+        .iter()
+        .filter(|e| e.pid == server && e.remote_port.is_none())
+        .map(|e| e.local_port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let line = ancestors(table, server);
+    let mut apps = Vec::new();
+    for ep in sockets {
+        let Some(remote) = ep.remote_port else {
+            continue;
+        };
+        if ep.pid == server || !ports.contains(&remote) {
+            continue;
+        }
+        let Some(app) = terminal_of(table, ep.pid) else {
+            continue;
+        };
+        if line.contains(&app) || apps.contains(&app) {
+            continue;
+        }
+        apps.push(app);
+    }
+    apps
+}
+
+/// `lsof -F pn` for listeners of `server` and for who has connected to them.
+fn tcp_endpoints(server: i32) -> Vec<Endpoint> {
+    if server <= 1 {
+        return Vec::new();
+    }
+    let pid = server.to_string();
+    let mut out = Vec::new();
+    if let Some(text) = lsof(&["-nP", "-Fpn", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"]) {
+        out.extend(
+            parse_lsof_endpoints(&text)
+                .into_iter()
+                .filter(|e| e.pid == server && e.remote_port.is_none()),
+        );
+    }
+    let mut ports: Vec<u16> = out.iter().map(|e| e.local_port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    for port in ports {
+        // `-iTCP:port` as one argument is not a selection on this lsof; the
+        // address has to be the next argument. `-sTCP:ESTABLISHED` drops the
+        // listener, which is already recorded above.
+        let spec = format!("TCP:{port}");
+        if let Some(text) = lsof(&["-nP", "-Fpn", "-i", &spec, "-sTCP:ESTABLISHED"]) {
+            out.extend(parse_lsof_endpoints(&text));
+        }
+    }
+    out
+}
+
+fn lsof(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("lsof")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Field output: a `p` line sets the current pid, an `n` line is one socket.
+/// A name before any pid, or a name with no port, is not a socket.
+fn parse_lsof_endpoints(out: &str) -> Vec<Endpoint> {
+    let mut pid = None;
+    let mut endpoints = Vec::new();
+    for line in out.lines() {
+        let mut chars = line.chars();
+        let Some(kind) = chars.next() else { continue };
+        let rest = chars.as_str();
+        match kind {
+            'p' => pid = rest.parse().ok(),
+            'n' => {
+                let Some(pid) = pid else { continue };
+                if let Some(endpoint) = endpoint(pid, rest) {
+                    endpoints.push(endpoint);
+                }
+            }
+            _ => {}
+        }
+    }
+    endpoints
+}
+
+fn endpoint(pid: i32, name: &str) -> Option<Endpoint> {
+    let (local, remote) = match name.split_once("->") {
+        Some((local, remote)) => (local, Some(remote)),
+        None => (name, None),
+    };
+    Some(Endpoint {
+        pid,
+        local_port: port_of(local)?,
+        remote_port: remote.and_then(port_of),
+    })
+}
+
+fn port_of(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')?.1.parse().ok()
 }
 
 /// A terminal whose tabs can be picked by tty.
@@ -1021,6 +1199,128 @@ mod tests {
             stamped_pid(&slot_with(None), |_| Some(7)).is_err(),
             "never stamped"
         );
+    }
+
+    fn end(pid: i32, local: u16, remote: Option<u16>) -> Endpoint {
+        Endpoint {
+            pid,
+            local_port: local,
+            remote_port: remote,
+        }
+    }
+
+    /// `dsh web` is a headless process whose parent is a terminal. The page
+    /// lives in the browser that connected to it, and that is what a click
+    /// has to bring forward — raising the terminal leaves the page behind.
+    #[test]
+    fn a_browser_on_dsh_web_is_raised_instead_of_its_terminal() {
+        // node(400) → zsh(300) → Terminal(100). Chrome helper(900) → Chrome(800).
+        let t = Table::new(
+            &[(400, 300), (300, 100), (100, 1), (900, 800), (800, 1)],
+            &[100, 800],
+        );
+        let sockets = vec![
+            end(400, 8787, None),
+            end(900, 50_000, Some(8787)),
+            // The server's own accepted socket points at the client's port,
+            // not at the port it listens on.
+            end(400, 8787, Some(50_000)),
+        ];
+        let mut raised = None;
+        let (done, via_browser) = raise_dsh(
+            &t,
+            &FakeTmux::default(),
+            400,
+            &sockets,
+            |p| {
+                raised = Some(p);
+                true
+            },
+            |_, _| panic!("a browser has no tty to pick"),
+        );
+        assert!(done.is_ok());
+        assert!(via_browser);
+        assert_eq!(raised, Some(800));
+    }
+
+    /// The desktop app's webview walks up to the app itself. Treating that
+    /// connection as a browser would fight the raise the terminal walk
+    /// already does, so the click stays with the app.
+    #[test]
+    fn the_desktop_apps_own_webview_stays_with_the_app() {
+        let t = Table::new(&[(10, 1), (11, 10)], &[10]);
+        let sockets = vec![end(10, 8787, None), end(11, 50_000, Some(8787))];
+        let mut raised = None;
+        let (done, via_browser) = raise_dsh(
+            &t,
+            &FakeTmux::default(),
+            10,
+            &sockets,
+            |p| {
+                raised = Some(p);
+                true
+            },
+            |_, _| {},
+        );
+        assert!(done.is_ok());
+        assert!(!via_browser);
+        assert_eq!(raised, Some(10));
+    }
+
+    /// curl, or anything else with no window, is connected and still not a
+    /// browser. Raising it would fail the click that should have gone to the
+    /// terminal.
+    #[test]
+    fn a_peer_with_no_window_is_not_a_browser() {
+        let t = Table::new(&[(400, 100), (100, 1), (50, 1)], &[100]);
+        let sockets = vec![end(400, 8787, None), end(50, 50_000, Some(8787))];
+        assert!(browser_apps(&t, 400, &sockets).is_empty());
+    }
+
+    /// Two browsers can both have the page open. The first connection is the
+    /// one brought forward; a later one must not steal it.
+    #[test]
+    fn two_browsers_raise_the_first_connected_one() {
+        let t = Table::new(
+            &[(400, 1), (900, 800), (800, 1), (910, 700), (700, 1)],
+            &[800, 700],
+        );
+        let sockets = vec![
+            end(400, 8787, None),
+            end(900, 50_000, Some(8787)),
+            end(910, 50_001, Some(8787)),
+        ];
+        assert_eq!(browser_apps(&t, 400, &sockets), vec![800, 700]);
+    }
+
+    /// `lsof -F` is the only shape the browser walk reads. A name before a
+    /// pid, or one with no port, must not invent a socket; an IPv6 client
+    /// still has to yield its port.
+    #[test]
+    fn lsof_field_output_names_the_listen_port_and_the_client() {
+        // `f` is the descriptor lsof prints even when it was not asked for.
+        let text = "\
+nnot-yet:1
+p400
+f5
+n*:8787
+nnot-an-address
+p900
+f12
+n127.0.0.1:50000->127.0.0.1:8787
+p901
+n[::1]:50001->[::1]:8787
+";
+        let eps = parse_lsof_endpoints(text);
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].pid, 400);
+        assert_eq!(eps[0].local_port, 8787);
+        assert_eq!(eps[0].remote_port, None);
+        assert_eq!(eps[1].pid, 900);
+        assert_eq!(eps[1].remote_port, Some(8787));
+        assert_eq!(eps[2].pid, 901);
+        assert_eq!(eps[2].local_port, 50_001);
+        assert_eq!(eps[2].remote_port, Some(8787));
     }
 
     #[test]
