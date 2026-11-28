@@ -14,7 +14,8 @@
 //   AGENT_OFFICE_BIN           the agent-office binary (default ~/.cargo/bin/agent-office)
 
 import { execFile } from 'node:child_process';
-import { readFileSync, readdirSync, statSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, statSync, fstatSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join, resolve, basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,7 +26,16 @@ export const ROLES = ['product', 'ux', 'architect', 'frontend', 'backend', 'qa',
 const TASK_MAX = 8000;
 // agent-office rewrites the snapshot at least every 30 s; older than this, it is not running.
 const STALE_MS = 95_000;
-const TRANSCRIPT_TAIL = 2 << 20;
+const TRANSCRIPT_CHUNK = 1 << 20;
+const LONG_LINE = 1 << 20; // longer lines are not parsed, only sniffed
+const LONG_HEAD = 2048;
+const TRANSCRIPT_MAX_READ = 512 << 20; // one backward read stops here, marked truncated
+const TRANSCRIPT_LIMIT = 200;
+// In every `rev`: bump it when the reply's shape changes, or a page holding a
+// rev from the old bridge keeps hearing `unchanged` and shows the old shape.
+export const TRANSCRIPT_FORMAT = 2;
+const TOOL_STEPS = 50; // per folded run: a loop of hundreds of calls stays one screen
+const TRANSCRIPT_BYTES = 900_000; // under the relay's 1 MiB WebSocket message cap, with room for the envelope
 
 const paths = (v) => v.split(':').filter(Boolean).map((p) => resolve(p.replace(/^~(?=\/|$)/, HOME)));
 
@@ -174,20 +184,6 @@ export function checkSay(args, state, ledger = [], roots = [], exclude = []) {
 }
 
 // ── transcripts ──────────────────────────────────────────────────────────
-// The end of a file: a long session's jsonl runs to tens of MB, and the chat
-// shows its last messages only.
-export function readTail(file, max = TRANSCRIPT_TAIL) {
-  const size = statSync(file).size;
-  if (size <= max) return readFileSync(file, 'utf8');
-  const fd = openSync(file, 'r');
-  try {
-    const buf = Buffer.alloc(max);
-    readSync(fd, buf, 0, max, size - max);
-    const text = buf.toString('utf8');
-    return text.slice(text.indexOf('\n') + 1); // the first line is cut
-  } finally { closeSync(fd); }
-}
-
 // Claude Code keeps one jsonl per session under ~/.claude/projects/<slug>/.
 export function findTranscript(sessionId, base = join(process.env.CLAUDE_CONFIG_DIR || join(HOME, '.claude'), 'projects')) {
   if (!/^[0-9a-f-]+$/i.test(sessionId || '')) return null;
@@ -210,43 +206,220 @@ const textOf = (content) => {
 // with a line per tool call so a long silence is not a mystery. Claude Code's
 // jsonl and cursor-agent's stream-json log share this shape. A dispatch's
 // first prompt carries the role card; `task` shows what was asked instead.
-export function parseTranscript(text, limit = 80, task = '') {
-  const msgs = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    if (e.isSidechain || e.isMeta) continue;
-    const m = e.message;
-    if (e.type === 'user' && m) {
-      // Tool results and command echoes (`<command-name>…`) are not something anyone typed.
-      const typed = typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every((c) => c?.type === 'text'));
-      const t = textOf(m.content).trim();
-      if (typed && t && !t.startsWith('<')) msgs.push({ who: 'you', text: task && t.startsWith('[office:') ? task : t, at: e.timestamp || '' });
-    } else if (e.type === 'tool_call' && e.subtype === 'started' && e.tool_call) {
-      const [name, call] = Object.entries(e.tool_call)[0] || [];
-      if (name) msgs.push({ who: 'tool', text: toolLine({ name: name.replace(/ToolCall$/, ''), input: { ...call?.args, description: call?.description } }), at: '' });
-    } else if (e.type === 'assistant' && Array.isArray(m?.content)) {
-      for (const c of m.content) {
-        if (c.type === 'text' && c.text.trim()) msgs.push({ who: 'agent', text: c.text.trim(), at: e.timestamp || '' });
-        else if (c.type === 'tool_use') msgs.push({ who: 'tool', text: toolLine(c), at: e.timestamp || '' });
-      }
-    }
-  }
-  // Runs of tool lines fold into one, so the replies stay on screen.
-  const folded = [];
-  for (const m of msgs) {
-    const last = folded[folded.length - 1];
-    if (m.who === 'tool' && last?.who === 'tool') { last.count = (last.count || 1) + 1; last.text = m.text; }
-    else folded.push({ ...m });
-  }
-  return folded.slice(-limit);
+export function parseTranscript(text, limit = TRANSCRIPT_LIMIT, task = '') {
+  return transcriptReply(text, { limit, task }).messages;
 }
 
-function toolLine(c) {
+// The `transcript` reply for a whole text. `partial` says older messages
+// exist that the page does not get; `truncated` tells the page so.
+export function transcriptReply(text, { limit = TRANSCRIPT_LIMIT, task = '', partial = false, maxBytes = TRANSCRIPT_BYTES } = {}) {
+  const folded = [];
+  for (const line of text.split('\n')) for (const m of lineMsgs(line)) pushMsg(folded, m);
+  return fitReply(folded, { limit, partial, maxBytes, task });
+}
+
+// A session's reply, read from its file. A long session's jsonl runs to
+// hundreds of MB, nearly all of it tool output and images, so the file is
+// read backwards in chunks until it holds `limit` messages. The page polls
+// every few seconds while the session appends: an unchanged file answers
+// from the cache, an appended one reads only the new bytes, backwards too:
+// a session that ran unwatched can append hundreds of MB, and the chat may
+// need only the last of them.
+const transcriptCache = new Map();
+export const transcriptStats = { reads: 0, bytes: 0 }; // for tests: what was read
+export function readTranscript(file, { limit = TRANSCRIPT_LIMIT, task = '', maxBytes = TRANSCRIPT_BYTES, chunk = TRANSCRIPT_CHUNK, longLine = LONG_LINE, maxRead = TRANSCRIPT_MAX_READ } = {}) {
+  const key = JSON.stringify([file, limit, chunk, longLine, maxRead]);
+  const fd = openSync(file, 'r');
+  try {
+    const st = fstatSync(fd);
+    let c = transcriptCache.get(key);
+    if (c && (c.ino !== st.ino || st.size < c.size || (st.size === c.size && st.mtimeMs !== c.mtimeMs) || !readAt(fd, c.endOff - c.mark.length, c.mark.length).equals(c.mark))) c = null; // rewritten
+    if (!c) {
+      const back = readBack(fd, st.size, { limit, chunk, longLine, maxRead });
+      c = { ino: st.ino, endOff: back.endOff, folded: back.folded, head: back.head };
+    } else if (st.size > c.size) {
+      const back = readBack(fd, st.size, { limit, chunk, longLine, maxRead, start: c.endOff });
+      if (back.head) Object.assign(c, { folded: joinFolded(c.folded, back.folded), endOff: back.endOff });
+      else c = { ino: st.ino, endOff: back.endOff, folded: back.folded, head: false }; // enough without the cached part
+      c.reply = null;
+    }
+    // Older entries beyond `limit` are never shown again; one more keeps `truncated` honest.
+    if (c.folded.length > limit + 1) c.folded.splice(0, c.folded.length - limit - 1);
+    c.size = st.size;
+    c.mtimeMs = st.mtimeMs;
+    c.mark = readAt(fd, Math.max(0, c.endOff - 64), Math.min(64, c.endOff));
+    if (!c.reply || c.task !== task || c.maxBytes !== maxBytes) Object.assign(c, { task, maxBytes, reply: fitReply(c.folded, { limit, partial: !c.head, maxBytes, task }) });
+    transcriptCache.delete(key);
+    transcriptCache.set(key, c);
+    if (transcriptCache.size > 16) transcriptCache.delete(transcriptCache.keys().next().value);
+    return c.reply;
+  } finally { closeSync(fd); }
+}
+
+// Names the file state a reply was read from. The page sends it back on its
+// next poll and gets `unchanged` instead of the same messages again. Taken
+// before the read: a write in between makes the next poll fetch again,
+// never skip what it has not seen.
+export function transcriptRev(file, task = '', format = TRANSCRIPT_FORMAT) {
+  const st = statSync(file);
+  return createHash('sha256').update(JSON.stringify([format, file, task, st.ino, st.size, st.mtimeMs])).digest('hex').slice(0, 16);
+}
+
+function readAt(fd, pos, n) {
+  const buf = Buffer.alloc(n);
+  let got = 0;
+  while (got < n) {
+    const k = readSync(fd, buf, got, n - got, pos + got);
+    if (!k) break;
+    got += k;
+  }
+  transcriptStats.reads++;
+  transcriptStats.bytes += got;
+  return got < n ? buf.subarray(0, got) : buf;
+}
+
+// One line's bytes, gathered back to front from chunks. A line over
+// `longLine` is never decoded whole: only its first bytes are kept, to tell
+// what it is.
+class LineBytes {
+  constructor(longLine) { this.longLine = longLine; this.bufs = []; this.len = 0; }
+  prepend(b) {
+    if (!b.length) return;
+    this.len += b.length;
+    this.bufs.unshift(b);
+    if (this.len > this.longLine) this.bufs = [Buffer.concat(this.bufs).subarray(0, LONG_HEAD)];
+  }
+  take() {
+    const out = this.len > this.longLine ? { head: this.bufs[0].toString('utf8') } : Buffer.concat(this.bufs).toString('utf8');
+    this.bufs = []; this.len = 0;
+    return out;
+  }
+}
+
+// Complete lines only: the bytes after the file's last newline are a line
+// still being written, read once it ends.
+function readBack(fd, size, { limit, chunk, longLine, maxRead, start = 0 }) {
+  let pos = size, endOff = null, folded = [], read = 0;
+  const line = new LineBytes(longLine);
+  while (pos > start && folded.length <= limit && read < maxRead) {
+    const n = Math.min(chunk, pos - start);
+    pos -= n;
+    const buf = readAt(fd, pos, n);
+    read += n;
+    const lines = [];
+    let stop = buf.length;
+    for (let i = buf.length - 1; i >= 0; i--) {
+      if (buf[i] !== 10) continue;
+      if (endOff === null) { endOff = pos + i + 1; line.take(); }
+      else { line.prepend(buf.subarray(i + 1, stop)); lines.push(line.take()); }
+      stop = i;
+    }
+    if (endOff !== null) line.prepend(buf.subarray(0, stop)); // else still inside the unfinished last line
+    if (pos === start && endOff !== null && line.len) lines.push(line.take()); // `start` is a line start
+    const part = [];
+    for (const l of lines.reverse()) for (const m of lineMsgs(l)) pushMsg(part, m);
+    folded = joinFolded(part, folded);
+  }
+  return { folded, endOff: endOff ?? start, head: pos === start };
+}
+
+// A line too long to parse is nearly always a tool result or an image. Its
+// first bytes tell the rare reply or typed prompt, which the chat must not
+// silently lose; it shows as a stub.
+const LONG_STUB = '…（这条太长，网页上省略）';
+function longLineMsgs(head) {
+  if (/"is(Sidechain|Meta)":\s*true/.test(head)) return [];
+  if (/"role":\s*"assistant",\s*"content":\s*\[\s*\{\s*"type":\s*"text"/.test(head)) return [{ who: 'agent', text: LONG_STUB, at: '' }];
+  if (/"role":\s*"user",\s*"content":\s*"(?!<)/.test(head)) return [{ who: 'you', text: LONG_STUB, at: '' }];
+  return [];
+}
+
+function lineMsgs(line) {
+  if (typeof line === 'object') return longLineMsgs(line.head);
+  if (!line.trim()) return [];
+  let e;
+  try { e = JSON.parse(line); } catch { return []; }
+  if (e.isSidechain || e.isMeta) return [];
+  const m = e.message;
+  const out = [];
+  if (e.type === 'user' && m) {
+    // Tool results and command echoes (`<command-name>…`) are not something anyone typed.
+    const typed = typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every((c) => c?.type === 'text'));
+    const t = textOf(m.content).trim();
+    if (typed && t && !t.startsWith('<')) out.push({ who: 'you', text: t, at: e.timestamp || '' });
+  } else if (e.type === 'tool_call' && e.subtype === 'started' && e.tool_call) {
+    const [name, call] = Object.entries(e.tool_call)[0] || [];
+    if (name) out.push(toolMsg({ name: name.replace(/ToolCall$/, ''), input: { ...call?.args, description: call?.description } }, ''));
+  } else if (e.type === 'assistant' && Array.isArray(m?.content)) {
+    for (const c of m.content) {
+      if (c.type === 'text' && c.text.trim()) out.push({ who: 'agent', text: c.text.trim(), at: e.timestamp || '' });
+      else if (c.type === 'tool_use') out.push(toolMsg(c, e.timestamp || ''));
+    }
+  }
+  return out;
+}
+
+// Runs of tool calls fold into one entry, so the replies stay on screen;
+// `steps` keeps each call for the page to unfold, `text`/`count` are what
+// pages before `steps` show. Entries are replaced, never changed in place:
+// a cached reply holds them.
+const mergeTool = (a, b) => ({ ...a, count: (a.count || 1) + (b.count || 1), text: b.text, steps: a.steps.concat(b.steps).slice(-TOOL_STEPS) });
+function pushMsg(folded, m) {
+  const last = folded[folded.length - 1];
+  if (m.who === 'tool' && last?.who === 'tool') folded[folded.length - 1] = mergeTool(last, m);
+  else folded.push(m);
+}
+function joinFolded(earlier, later) {
+  if (earlier[earlier.length - 1]?.who === 'tool' && later[0]?.who === 'tool') return [...earlier.slice(0, -1), mergeTool(earlier[earlier.length - 1], later[0]), ...later.slice(1)];
+  return earlier.concat(later);
+}
+
+function fitReply(folded, { limit, partial, maxBytes, task }) {
+  let truncated = partial || folded.length > limit;
+  const out = folded.slice(-limit).map((m) => (task && m.who === 'you' && m.text.startsWith('[office:') ? { ...m, text: task } : m));
+  // The reply crosses the relay's WebSocket as one message, which has a size
+  // cap: drop the oldest messages until the whole reply fits.
+  let bytes = Buffer.byteLength(JSON.stringify({ messages: [], truncated: true, truncated_by: 'bytes', rev: 'x'.repeat(16) }));
+  let keep = out.length;
+  while (keep > 0) {
+    const b = Buffer.byteLength(JSON.stringify(out[keep - 1])) + 1;
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    keep--;
+  }
+  // Why older messages are missing, so the page can say so: too many, too
+  // big for one relay message, or past the most one read goes back.
+  const by = keep > 0 ? 'bytes' : folded.length > limit ? 'count' : partial ? 'read' : null;
+  if (keep > 0) truncated = true;
+  const messages = out.slice(keep);
+  // One message alone over the cap (a pasted log, say): the newest one still
+  // shows, cut short, rather than an empty chat.
+  if (!messages.length && out.length) messages.push(cutToFit(out[out.length - 1], maxBytes - bytes - 1));
+  return truncated ? { messages, truncated, truncated_by: by } : { messages };
+}
+
+const CUT_MARK = '…（太长，后面省略）';
+function cutToFit(m, room) {
+  const size = (t) => Buffer.byteLength(JSON.stringify({ ...m, text: t }));
+  let lo = 0, hi = m.text.length;
+  while (lo < hi) { // the longest prefix that fits
+    const mid = Math.ceil((lo + hi) / 2);
+    if (size(m.text.slice(0, mid) + CUT_MARK) <= room) lo = mid; else hi = mid - 1;
+  }
+  let t = m.text.slice(0, lo);
+  if (/[\ud800-\udbff]$/.test(t)) t = t.slice(0, -1); // not half an emoji
+  return { ...m, text: t + CUT_MARK };
+}
+
+function toolMsg(c, at) {
+  const step = toolStep(c);
+  return { who: 'tool', text: `${step.name}${step.what ? ' · ' + step.what : ''}`, at, steps: [step] };
+}
+
+function toolStep(c) {
   const i = c.input || {};
   const what = i.description || i.command || i.file_path || i.pattern || i.url || i.prompt || '';
-  return `${c.name}${what ? ' · ' + String(what).split('\n')[0].slice(0, 80) : ''}`;
+  return { name: String(c.name || ''), what: String(what).split('\n')[0].slice(0, 80) };
 }
 
 // ── handling a request ───────────────────────────────────────────────────
@@ -296,7 +469,10 @@ export async function handle(op, args, ctx) {
     const f = host === 'claude' ? findTranscript(s.session_id)
       : host === 'cursor' && /^[0-9a-f-]+$/i.test(s.session_id) ? join(dirname(ctx.cfg.state), `cursor-${s.session_id}.log`) : null;
     if (!f || !existsSync(f)) return { messages: [], note: `${s.source} 的对话记录这里读不到，只能看摘要` };
-    return { messages: parseTranscript(readTail(f), 80, s.task || '') };
+    const task = s.task || '';
+    const rev = transcriptRev(f, task);
+    if (args.rev === rev) return { unchanged: true, rev };
+    return { ...readTranscript(f, { task }), rev };
   }
   throw new Error(`不认识的操作：${op}`);
 }
