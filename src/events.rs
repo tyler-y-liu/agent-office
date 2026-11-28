@@ -91,7 +91,7 @@ struct Tracked {
     sent: HashSet<(Kind, String)>,
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     crate::hook::socket_path()
         .parent()
         .map(Path::to_path_buf)
@@ -257,7 +257,7 @@ fn progress_key(status: &str) -> String {
     }
 }
 
-fn strip_clock(status: &str) -> String {
+pub(crate) fn strip_clock(status: &str) -> String {
     let status = status.trim_end();
     let Some((head, tail)) = status.rsplit_once(' ') else {
         return status.to_owned();

@@ -16,18 +16,35 @@ const FAST: Duration = Duration::from_secs(5);
 const DSH_OK: Duration = Duration::from_secs(12);
 const DSH_ABSENT: Duration = Duration::from_secs(15);
 
+/// Acts as the claude CLI does now: `--bg` picks its own session id and
+/// prints the short one; `agents --json` maps it to the full one. Only a
+/// session start counts as an invocation.
 const CLAUDE_STUB: &str = r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn": true}'; exit 0 ;;
+    agents) echo '[{"id":"1a2b3c4d","sessionId":"1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab","kind":"background"}]'; exit 0 ;;
+esac
 echo invoked >> "$STUB_COUNT"
 printf '%s\0' "$@" >> "$STUB_ARGS"
-prev=
 for arg in "$@"; do
-    if [ "$prev" = "--session-id" ]; then
-        printf '%s\n' "$arg"
+    if [ "$arg" = "--bg" ]; then
+        printf 'backgrounded \302\267 1a2b3c4d \302\267 x\n'
         exit 0
     fi
-    prev=$arg
 done
 exit 2
+"#;
+
+/// A CLI whose sign-in expired: it still backgrounds a session, which then
+/// sits blocked on the login screen.
+const CLAUDE_SIGNED_OUT_STUB: &str = r#"#!/bin/sh
+case "$1" in
+    auth) echo '{"loggedIn": false}'; exit 0 ;;
+esac
+echo invoked >> "$STUB_COUNT"
+printf '%s\0' "$@" >> "$STUB_ARGS"
+printf 'backgrounded \302\267 1a2b3c4d \302\267 x\n'
+exit 0
 "#;
 
 const CURSOR_STUB: &str = r#"#!/bin/sh
@@ -548,6 +565,21 @@ fn a_missing_cursor_binary_is_stdout_json_and_does_not_spawn() {
     assert!(!launch.ledger().exists());
 }
 
+/// A signed-out CLI still backgrounds a session, which then waits on a login
+/// screen nobody at the Mac will see. The dispatch must say so and start none.
+#[test]
+fn claude_submit_refuses_while_the_cli_is_signed_out() {
+    let launch = Launch::new("cc-out");
+    write_exe(&launch.path.join("claude"), CLAUDE_SIGNED_OUT_STUB);
+    write_hooks(&launch.claude_config);
+    let _listener = listen(&launch);
+    let finished = launch.run(&submit_cmd("claude", &launch.work), FAST);
+    assert!(!finished.status.success(), "{}", finished.stdout);
+    let error = assert_fail(&one_json(&finished.stdout), "claude");
+    assert!(error.contains("auth login"), "{error}");
+    assert_eq!(launch.invocations(), 0, "a session was started anyway");
+}
+
 /// The process Hermes started has to be the one that returns. The stub records
 /// the argv and exits; an `exec` would make that stub the process stdout
 /// instead of this receipt. Hooks are a stand-in file, not a live Claude.
@@ -575,13 +607,14 @@ fn claude_submit_spawns_the_planned_args_and_prints_a_receipt() {
     assert_eq!(launch.invocations(), 1, "claude was not spawned once");
     let value = one_json(&finished.stdout);
     let session_id = assert_ok(&value, "claude", &launch.work);
-    assert!(is_uuid_v4(&session_id), "{session_id}");
+    // The full id behind the short one `--bg` printed: what hooks report.
+    assert_eq!(session_id, "1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab");
     let args = args_of(&launch.stub_args);
     assert!(
         args.iter().any(|arg| arg == "--bg"),
         "missing --bg: {args:?}"
     );
-    assert!(has_pair(&args, "--session-id", &session_id), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--session-id"), "{args:?}");
     assert!(has_pair(&args, "--agent", "office-backend"), "{args:?}");
     assert!(
         has_pair(&args, "--permission-mode", "bypassPermissions"),

@@ -218,6 +218,9 @@ pub struct Core {
     /// is cleared on the first watch of this process.
     submit_sent: crate::events::Sent,
     submit_log_cleared: bool,
+    /// What `remote-state.json` last said, so an unchanged office is not rewritten.
+    remote_last: Option<String>,
+    remote_at: Option<Instant>,
 }
 
 type Jumped = (AgentId, Arc<SceneState>, Result<&'static str, String>);
@@ -694,6 +697,8 @@ impl Core {
             picked_host: None,
             submit_sent: crate::events::Sent::default(),
             submit_log_cleared: false,
+            remote_last: None,
+            remote_at: None,
         }
     }
 
@@ -807,6 +812,7 @@ impl Core {
         let office = self.live(&views);
         self.watch.observe(&office, &views, SystemTime::now());
         self.record_submit_events(&office, &views);
+        self.record_remote_state(&office, &views);
         let tick = self.notifier.tick(
             &self.scene(),
             &views,
@@ -819,6 +825,26 @@ impl Core {
         }
         if let Some(n) = tick.badge {
             notify::set_badge(n);
+        }
+    }
+
+    /// Keep `remote-state.json` saying what the panel says, for the remote
+    /// bridge. On this clock, like the events: a covered window draws nothing.
+    fn record_remote_state(&mut self, scene: &SceneState, views: &tasks::TaskViews) {
+        let snap = crate::remote::snapshot(scene, views, &self.ui.seen, SystemTime::now());
+        // Rewritten at least this often even when unchanged: the bridge reads
+        // a file that stops being touched as an office that stopped running.
+        let beat = self
+            .remote_at
+            .is_none_or(|at| at.elapsed() >= crate::remote::HEARTBEAT);
+        let last = if beat { None } else { self.remote_last.as_deref() };
+        match crate::remote::write_if_changed(&crate::remote::state_path(), &snap, last) {
+            Ok(Some(body)) => {
+                self.remote_last = Some(body);
+                self.remote_at = Some(Instant::now());
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("agent-office: 写远程状态失败：{e}"),
         }
     }
 
@@ -1695,6 +1721,8 @@ mod tests {
             setup_checked: None,
             submit_sent: crate::events::Sent::default(),
             submit_log_cleared: false,
+            remote_last: None,
+            remote_at: None,
         }
     }
 

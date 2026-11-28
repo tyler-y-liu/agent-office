@@ -19,6 +19,7 @@ mod jump;
 mod notify;
 mod panel;
 mod pipeline;
+mod remote;
 mod roles;
 mod tasks;
 mod text;
@@ -69,6 +70,7 @@ fn main() -> Result<()> {
         Some(&"doctor") => return doctor::run(),
         Some(&"roles") => return roles::cli(&args[1..]),
         Some(&"dispatch") => return roles::dispatch_cli(&args[1..]),
+        Some(&"say") => return remote::say_cli(&args[1..]),
         // Lets `brew test` and bug reports check the install without opening the window.
         Some(&"--version") => {
             println!("agent-office {}", env!("CARGO_PKG_VERSION"));

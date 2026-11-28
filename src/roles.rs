@@ -1157,7 +1157,7 @@ fn session_name(role: Role, task: &str) -> String {
 /// Where `claude` is: on PATH, else where its installers put it, else the
 /// newest Claude Code extension binary. A shell alias or function of the
 /// same name is not seen from here.
-fn claude_bin() -> Option<PathBuf> {
+pub(crate) fn claude_bin() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let known = [".claude/local/claude", ".local/bin/claude"]
         .into_iter()
@@ -1361,11 +1361,10 @@ fn receipt_json(
 
 /// Arguments for `claude --bg`. The agent file brings the card, so the prompt
 /// is the marker and the task. No desktop link, no `--bare`, no `--print`.
-pub(crate) fn claude_submit_args(role: Role, task: &str, session_id: &str) -> Vec<String> {
+/// No `--session-id` either: `--bg` picks the id itself and ignores one given.
+pub(crate) fn claude_submit_args(role: Role, task: &str) -> Vec<String> {
     vec![
         "--bg".into(),
-        "--session-id".into(),
-        session_id.into(),
         "--agent".into(),
         role.agent_name(),
         "-n".into(),
@@ -1376,9 +1375,87 @@ pub(crate) fn claude_submit_args(role: Role, task: &str, session_id: &str) -> Ve
     ]
 }
 
-fn claude_submit_plan(role: Role, task: &str) -> Result<(String, Vec<String>), String> {
-    let id = uuid_v4().map_err(|e| format!("生成会话 id 失败：{e}"))?;
-    Ok((id.clone(), claude_submit_args(role, task, &id)))
+/// `claude --bg` prints `backgrounded · <short id> · <name>`.
+pub(crate) fn bg_short_id(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| {
+        let id = l.trim().strip_prefix("backgrounded · ")?.split(' ').next()?;
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit())).then(|| id.to_owned())
+    })
+}
+
+/// The full session id of the background session `short` names, from
+/// `claude agents --json --all`: hooks and transcripts use the full one.
+pub(crate) fn bg_session_id(agents_json: &str, short: &str) -> Option<String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(agents_json).ok()?;
+    list.iter()
+        .find(|a| a["id"].as_str() == Some(short))
+        .and_then(|a| a["sessionId"].as_str())
+        .map(str::to_owned)
+}
+
+/// A background session started while the CLI is signed out sits blocked on
+/// "Login expired" forever, and nobody is at the Mac to see it. Refuse first.
+pub(crate) fn claude_signed_in(bin: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(bin)
+        .args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+    // Only a clear "no" refuses: an older CLI without `auth status`, or one
+    // that answers in another shape, is let through as before.
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    if status["loggedIn"].as_bool() != Some(false) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Claude CLI 没登录，后台会话会卡在登录上：在 Mac 的终端里运行 {} auth login 登录一次",
+            bin.display()
+        ))
+    }
+}
+
+/// Run `claude <args>` in `dir` as a background session and return its full
+/// session id.
+pub(crate) fn start_bg(bin: &Path, dir: &Path, args: &[String]) -> Result<String, String> {
+    let output = std::process::Command::new(bin)
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let short = match bg_short_id(&stdout) {
+        Some(short) if output.status.success() => short,
+        _ => {
+            let err = last_line(&String::from_utf8_lossy(&output.stderr));
+            let code = output
+                .status
+                .code()
+                .map_or_else(|| "未知".to_owned(), |c| c.to_string());
+            return Err(if err.is_empty() {
+                format!("claude 以退出码 {code} 结束，没有给出会话 id")
+            } else {
+                err
+            });
+        }
+    };
+    // The list can lag the launch by a moment.
+    for _ in 0..10 {
+        let list = std::process::Command::new(bin)
+            .args(["agents", "--json", "--all"])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+        if let Some(id) = bg_session_id(&String::from_utf8_lossy(&list.stdout), &short) {
+            return Ok(id);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // The session is running; a retry would start a second one.
+    Err(format!(
+        "后台会话 {short} 已经开工，但查不到它的完整会话 id，办公室跟不上它的进度。别重派：在 Mac 上用 claude attach {short} 看它"
+    ))
 }
 
 fn cursor_submit_plan(role: Role, task: &str) -> Result<(String, Vec<String>), String> {
@@ -1402,7 +1479,7 @@ fn dsh_request_id(role: Role) -> String {
     )
 }
 
-fn last_line(text: &str) -> String {
+pub(crate) fn last_line(text: &str) -> String {
     let line = text
         .lines()
         .rev()
@@ -1419,32 +1496,8 @@ fn submit_claude(role: Role, dir: &Path, task: &str) -> Result<String, String> {
             "Claude hooks 还没接上，办公室看不到这次会话：先运行 agent-office connect".into(),
         );
     }
-    let (id, args) = claude_submit_plan(role, task)?;
-    let child = std::process::Command::new(&bin)
-        .args(&args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 claude 失败：{e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() && stdout.contains(&id) {
-        return Ok(id);
-    }
-    let err = last_line(&String::from_utf8_lossy(&output.stderr));
-    if err.is_empty() {
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "未知".to_owned(), |c| c.to_string());
-        Err(format!("claude 以退出码 {code} 结束"))
-    } else {
-        Err(err)
-    }
+    claude_signed_in(&bin)?;
+    start_bg(&bin, dir, &claude_submit_args(role, task))
 }
 
 fn open_private_log(path: &Path) -> Result<std::fs::File, String> {
@@ -1470,7 +1523,7 @@ fn open_private_log(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn wait_up_to(
+pub(crate) fn wait_up_to(
     child: &mut std::process::Child,
     limit: std::time::Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -3050,13 +3103,10 @@ mod tests {
     /// would only prefill.
     #[test]
     fn claude_submit_backgrounds_a_session_and_does_not_open_a_link() {
-        let (id, args) = claude_submit_plan(Role::Backend, "写接口").unwrap();
-        assert!(is_uuid_v4(&id), "{id}");
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--bg", "--session-id"] || w[0] == "--bg")
-        );
-        assert!(args.windows(2).any(|w| w == ["--session-id", id.as_str()]));
+        let args = claude_submit_args(Role::Backend, "写接口");
+        assert_eq!(args[0], "--bg");
+        // `--bg` ignores a given id and warns on stderr; the id is read back instead.
+        assert!(!args.iter().any(|a| a == "--session-id"));
         assert!(args.windows(2).any(|w| w == ["--agent", "office-backend"]));
         assert!(
             args.windows(2)
@@ -3071,6 +3121,24 @@ mod tests {
             Some((Role::Backend, Some("写接口")))
         );
         assert!(!prompt.contains(card(Role::Backend)));
+    }
+
+    /// The id `--bg` prints is the short one; the office, the ledger and
+    /// `--resume` all key on the full session id behind it.
+    #[test]
+    fn a_background_session_is_known_by_its_full_id() {
+        let out = "backgrounded · b2b6ec5c · probe\n  claude agents             list sessions\n";
+        assert_eq!(bg_short_id(out).as_deref(), Some("b2b6ec5c"));
+        assert_eq!(bg_short_id("warning: something\n"), None);
+        let list = r#"[{"id":"2e40b521","sessionId":"2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c"},
+            {"sessionId":"38450236-502d-4e8b-a68b-3c2074706bf5","kind":"interactive"},
+            {"id":"b2b6ec5c","sessionId":"b2b6ec5c-f6ed-4c5b-8990-2a214bd2d90f"}]"#;
+        assert_eq!(
+            bg_session_id(list, "b2b6ec5c").as_deref(),
+            Some("b2b6ec5c-f6ed-4c5b-8990-2a214bd2d90f")
+        );
+        assert_eq!(bg_session_id(list, "ffffffff"), None);
+        assert_eq!(bg_session_id("not json", "b2b6ec5c"), None);
     }
 
     /// The version and variant bits are what makes the id a UUIDv4. Raw
