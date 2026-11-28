@@ -322,11 +322,23 @@ function main() {
   // already left the office.
   const pushState = () => send({ type: 'state', state: state && { ...state, recent: parseLedger(ledgerText) }, at: Date.now() });
 
+  // One reconnect per socket, whichever of close, error or the watchdog
+  // notices first. A handshake refused at startup (the relay answering 503)
+  // once left the bridge with neither event and no retry, connected to nothing.
+  const retry = (sock, why) => {
+    if (sock.retried) return;
+    sock.retried = true;
+    try { sock.close(); } catch {}
+    console.log(`bridge: ${why}; retry in ${backoff / 1000}s`);
+    setTimeout(connect, backoff);
+    backoff = Math.min(backoff * 2, 60_000);
+  };
   const connect = () => {
     // Node's WebSocket (undici) takes headers; the token never rides in the URL, where logs keep it.
-    ws = new WebSocket(cfg.url, { headers: { Authorization: `Bearer ${cfg.token}` } });
-    ws.onopen = () => { backoff = 1000; console.log('bridge: connected'); readState(); pushState(); };
-    ws.onmessage = async (ev) => {
+    const sock = (ws = new WebSocket(cfg.url, { headers: { Authorization: `Bearer ${cfg.token}` } }));
+    setTimeout(() => { if (sock.readyState !== 1) retry(sock, 'no connection after 15s'); }, 15_000);
+    sock.onopen = () => { backoff = 1000; console.log('bridge: connected'); readState(); pushState(); };
+    sock.onmessage = async (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type !== 'req') return;
@@ -337,13 +349,11 @@ function main() {
         send({ type: 'res', id: msg.id, ok: false, error: String(e.message || e) });
       }
     };
-    ws.onclose = (ev) => {
-      console.log(`bridge: closed (${ev.code}); retry in ${backoff / 1000}s`);
-      setTimeout(connect, backoff);
-      backoff = Math.min(backoff * 2, 60_000);
-    };
-    ws.onerror = () => {};
+    sock.onclose = (ev) => retry(sock, `closed (${ev.code})`);
+    sock.onerror = () => retry(sock, 'error');
   };
+  // A socket that went quiet-closed without telling anyone is caught here too.
+  setInterval(() => { if (ws && ws.readyState === 3) retry(ws, 'found closed'); }, 30_000);
   setInterval(() => { if (readState()) pushState(); }, 1000);
   // A heartbeat both ways: the relay marks the office offline when these stop.
   setInterval(() => send({ type: 'ping', at: Date.now() }), 25_000);
