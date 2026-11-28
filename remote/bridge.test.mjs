@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { checkDispatch, checkSay, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, readTail, once } from './bridge.mjs';
+import { checkDispatch, checkSay, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, readTail, once, within } from './bridge.mjs';
 
 const dirs = [{ path: '/code/app', name: 'app' }];
 
@@ -118,6 +118,23 @@ test('repositories and their worktrees are offered, other folders are not', () =
     assert.ok(!paths.includes(join(root, 'notes')));
     assert.equal(new Set(paths).size, paths.length);
   });
+});
+
+test('repositories a few levels down are found, named by their path, excluded ones left out', async () => {
+  // With all of ~/code as the root, work repos sit at work/x and work/team/x;
+  // a read-only checkout listed in the exclusions must not be offered.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ao-deep-')));
+  const mk = (rel) => { const d = join(root, rel); mkdirSync(d, { recursive: true }); execFileSync('git', ['-C', d, 'init', '-q']); return d; };
+  mk('personal/app');
+  mk('work/team/api');
+  const ro = mk('work/team/readonly');
+  mkdirSync(join(root, 'work/team/api/node_modules/dep'), { recursive: true });
+  mkdirSync(join(root, 'a/b/c/too-deep'), { recursive: true });
+  execFileSync('git', ['-C', join(root, 'a/b/c/too-deep'), 'init', '-q']);
+  const names = (await listDirs([root], 'git', [ro])).map((d) => d.name).sort();
+  assert.deepEqual(names, ['personal/app', 'work/team/api']);
+  assert.ok(within(join(root, 'work/team/api/src'), [root], [ro]));
+  assert.ok(!within(join(ro, 'src'), [root], [ro]), 'a session in an excluded checkout is not reachable either');
 });
 
 test('worktree list is read branch by branch, bare entries kept apart', () => {

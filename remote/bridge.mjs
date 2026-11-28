@@ -8,7 +8,9 @@
 // Config (env, or ~/.config/agent-office/remote.env as KEY=value lines):
 //   AGENT_OFFICE_REMOTE_URL    wss://…/office-bridge
 //   AGENT_OFFICE_REMOTE_TOKEN  the relay's OFFICE_BRIDGE_TOKEN
-//   AGENT_OFFICE_REMOTE_ROOTS  colon-separated folders whose repos may be used (default ~/code/personal)
+//   AGENT_OFFICE_REMOTE_ROOTS  colon-separated folders whose repos may be used (default ~/code/personal),
+//                              found up to three levels down
+//   AGENT_OFFICE_REMOTE_EXCLUDE colon-separated folders under them that are off limits (read-only checkouts)
 //   AGENT_OFFICE_BIN           the agent-office binary (default ~/.cargo/bin/agent-office)
 
 import { execFile } from 'node:child_process';
@@ -25,6 +27,8 @@ const TASK_MAX = 8000;
 const STALE_MS = 95_000;
 const TRANSCRIPT_TAIL = 2 << 20;
 
+const paths = (v) => v.split(':').filter(Boolean).map((p) => resolve(p.replace(/^~(?=\/|$)/, HOME)));
+
 export function loadConfig(env = process.env, file = join(HOME, '.config/agent-office/remote.env')) {
   const fromFile = {};
   if (existsSync(file)) {
@@ -37,7 +41,8 @@ export function loadConfig(env = process.env, file = join(HOME, '.config/agent-o
   return {
     url: get('AGENT_OFFICE_REMOTE_URL'),
     token: get('AGENT_OFFICE_REMOTE_TOKEN'),
-    roots: (get('AGENT_OFFICE_REMOTE_ROOTS') || join(HOME, 'code/personal')).split(':').filter(Boolean).map((p) => resolve(p.replace(/^~(?=\/|$)/, HOME))),
+    roots: paths(get('AGENT_OFFICE_REMOTE_ROOTS') || join(HOME, 'code/personal')),
+    exclude: paths(get('AGENT_OFFICE_REMOTE_EXCLUDE')),
     bin: get('AGENT_OFFICE_BIN') || join(HOME, '.cargo/bin/agent-office'),
     socket: get('AGENT_OFFICE_SOCKET'),
     state: join(get('AGENT_OFFICE_SOCKET') ? resolve(get('AGENT_OFFICE_SOCKET'), '..') : `/tmp/agent-office-${userInfo().uid}`, 'remote-state.json'),
@@ -51,28 +56,47 @@ function run(bin, args, opts = {}) {
 }
 
 // ── directories ──────────────────────────────────────────────────────────
-// A repository is a folder right under a root with a .git in it; its linked
-// worktrees come along, since a role is often meant to work in one.
-export async function listDirs(roots, git = 'git') {
+// A repository is a folder with a .git in it, up to three levels under a
+// root (~/code/work/hkchat/x); the walk stops at a repository and skips
+// what is excluded. Its linked worktrees come along, since a role is often
+// meant to work in one. Names are the path under the root: with a whole
+// ~/code there are dozens of repos, and `toolhub` alone says too little.
+const DEPTH = 3;
+const SKIP = new Set(['node_modules', 'worktrees', 'target', 'dist', 'build', 'vendor']);
+
+function findRepos(root, exclude) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (exclude.some((x) => dir === x || dir.startsWith(x + '/'))) return;
+    let git = null;
+    try { git = statSync(join(dir, '.git')); } catch {}
+    // A worktree has a .git file; it is listed under its repository instead.
+    if (git?.isDirectory()) return found.push({ path: dir, mtime: git.mtimeMs });
+    if (git || depth === DEPTH) return;
+    let names = [];
+    try { names = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const n of names) if (n.isDirectory() && !n.name.startsWith('.') && !SKIP.has(n.name)) walk(join(dir, n.name), depth + 1);
+  };
+  walk(root, 0);
+  return found;
+}
+
+export async function listDirs(roots, git = 'git', exclude = []) {
   const out = [];
   const seen = new Set();
-  const add = (d) => { if (!seen.has(d.path)) { seen.add(d.path); out.push(d); } };
+  const add = (d) => { if (!seen.has(d.path) && !exclude.some((x) => d.path === x || d.path.startsWith(x + '/'))) { seen.add(d.path); out.push(d); } };
   for (const root of roots) {
-    let names = [];
-    try { names = readdirSync(root); } catch { continue; }
-    for (const name of names) {
-      const repo = join(root, name);
-      if (name.startsWith('.') || !existsSync(join(repo, '.git'))) continue;
-      let mtime = 0;
-      try { mtime = statSync(join(repo, '.git')).mtimeMs; } catch {}
-      const { stdout } = await run(git, ['-C', repo, 'worktree', 'list', '--porcelain'], { timeout: 5000 });
-      const trees = parseWorktrees(stdout);
+    const repos = findRepos(root, exclude);
+    const lists = await Promise.all(repos.map((r) => run(git, ['-C', r.path, 'worktree', 'list', '--porcelain'], { timeout: 5000 })));
+    repos.forEach(({ path: repo, mtime }, i) => {
+      const name = repo === root ? basename(repo) : repo.slice(root.length + 1);
+      const trees = parseWorktrees(lists[i].stdout);
       const main = trees.find((t) => t.path === repo);
       add({ path: repo, name, branch: main?.branch || '', worktree: false, mtime });
       for (const t of trees) {
         if (t.path !== repo && !t.bare && existsSync(t.path)) add({ path: t.path, name: `${name} · ${basename(t.path)}`, branch: t.branch, worktree: true, mtime });
       }
-    }
+    });
   }
   return out.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
 }
@@ -113,7 +137,8 @@ export function parseLedger(text, limit = 30) {
   return rows.slice(-limit).reverse();
 }
 
-export const within = (dir, roots) => typeof dir === 'string' && roots.some((r) => dir === r || dir.startsWith(r + '/'));
+const under = (dir, top) => dir === top || dir.startsWith(top + '/');
+export const within = (dir, roots, exclude = []) => typeof dir === 'string' && roots.some((r) => under(dir, r)) && !exclude.some((x) => under(dir, x));
 
 // A session the page may talk to: a top-level one the office is showing now,
 // or one a dispatch started. Its directory is its own, the one it was
@@ -133,12 +158,12 @@ export function findSession(state, sessionId, ledger = []) {
   };
 }
 
-export function checkSay(args, state, ledger = [], roots = []) {
+export function checkSay(args, state, ledger = [], roots = [], exclude = []) {
   const s = findSession(state, args?.session_id, ledger);
   if (!s) return { error: '办公室里没有这个会话（可能已经结束）' };
   // The same reach as a dispatch: only the repositories under the roots, not
   // a work checkout or a session someone opened elsewhere by hand.
-  if (!within(s.cwd, roots)) return { error: '这个会话不在可派活的仓库里，网页上只能看，不能接着聊' };
+  if (!within(s.cwd, roots, exclude)) return { error: '这个会话不在可派活的仓库里，网页上只能看，不能接着聊' };
   // A second turn on a session mid-turn runs two agents on one context.
   if (s.group === 'working' || s.group === 'stuck') return { error: '它还在干这一轮，等它做完或卡住提醒你之后再说' };
   const host = SAY_HOST[s.source];
@@ -242,11 +267,11 @@ export function once(key, run) {
 }
 
 export async function handle(op, args, ctx) {
-  if (op === 'dirs') return { dirs: (await listDirs(ctx.cfg.roots)).map(({ mtime, ...d }) => d) };
+  if (op === 'dirs') return { dirs: (await listDirs(ctx.cfg.roots, 'git', ctx.cfg.exclude)).map(({ mtime, ...d }) => d) };
   const env = ctx.cfg.socket ? { env: { ...process.env, AGENT_OFFICE_SOCKET: ctx.cfg.socket } } : {};
   if (op === 'dispatch') {
     return once(args?.client_id, async () => {
-      const dirs = await listDirs(ctx.cfg.roots);
+      const dirs = await listDirs(ctx.cfg.roots, 'git', ctx.cfg.exclude);
       const bad = checkDispatch(args, dirs);
       if (bad) throw new Error(bad);
       const roleArgs = args.role === 'auto' ? ['--auto'] : ['--role', args.role];
@@ -256,7 +281,7 @@ export async function handle(op, args, ctx) {
   }
   if (op === 'say') {
     return once(args?.client_id, async () => {
-      const s = checkSay(args, ctx.state(), ctx.ledger(), ctx.cfg.roots);
+      const s = checkSay(args, ctx.state(), ctx.ledger(), ctx.cfg.roots, ctx.cfg.exclude);
       if (s.error) throw new Error(s.error);
       const { err, stdout, stderr } = await run(ctx.cfg.bin, ['say', '--host', s.host, '--session', s.session, '--dir', s.dir, '--', s.text], env);
       if (err) throw new Error(lastLine(stderr) || lastLine(stdout) || '续聊失败');
@@ -266,7 +291,7 @@ export async function handle(op, args, ctx) {
   if (op === 'transcript') {
     const s = findSession(ctx.state(), args?.session_id, ctx.ledger());
     if (!s) throw new Error('办公室里没有这个会话');
-    if (!within(s.cwd, ctx.cfg.roots)) return { messages: [], note: '这个会话不在可派活的仓库里，网页上只看摘要' };
+    if (!within(s.cwd, ctx.cfg.roots, ctx.cfg.exclude)) return { messages: [], note: '这个会话不在可派活的仓库里，网页上只看摘要' };
     const host = SAY_HOST[s.source];
     const f = host === 'claude' ? findTranscript(s.session_id)
       : host === 'cursor' && /^[0-9a-f-]+$/i.test(s.session_id) ? join(dirname(ctx.cfg.state), `cursor-${s.session_id}.log`) : null;
