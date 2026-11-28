@@ -169,20 +169,9 @@ impl Drop for Launch {
 }
 
 fn office_bin() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_agent_office") {
-        let path = PathBuf::from(path);
-        assert!(path.is_file(), "missing {}", path.display());
-        return path;
-    }
-    let exe = std::env::current_exe().unwrap();
-    let candidate = exe.parent().unwrap().parent().unwrap().join("agent-office");
-    assert!(
-        candidate.is_file(),
-        "no CARGO_BIN_EXE_agent_office and {} is missing (test exe {})",
-        candidate.display(),
-        exe.display()
-    );
-    candidate
+    // An integration test, so Cargo builds the binary from the current source
+    // first and hands its path in; a stale binary in target/ cannot stand in.
+    PathBuf::from(env!("CARGO_BIN_EXE_agent-office"))
 }
 
 fn wait_child(child: &mut std::process::Child, timeout: Duration) -> ExitStatus {

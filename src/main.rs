@@ -24,9 +24,6 @@ mod roles;
 mod tasks;
 mod text;
 
-#[cfg(test)]
-mod submit_cli_test;
-
 use anyhow::Result;
 
 fn main() -> Result<()> {
