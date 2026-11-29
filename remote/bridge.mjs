@@ -271,7 +271,7 @@ export function findSession(state, sessionId, ledger = []) {
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TASK_OPS = ['say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel'];
 const WITH_TEXT = new Set(['say', 'redirect']);
-const CAPS = { v: 2, ops: ['dispatch', ...TASK_OPS, 'op', 'queue', 'allow_resume'] };
+const CAPS = { v: 2, ops: ['dispatch', ...TASK_OPS, 'op', 'queue', 'allow_resume', 'expect_turn'] };
 
 // A refusal in the shape of the CLI's failure receipt (the page reads
 // `detail`; a relay from before it passes only the message). `retry` says
@@ -324,16 +324,84 @@ const BLOCKED_BY = new Set(['busy', 'background', 'sibling_busy', 'waiting', 'in
 const waitingFor = (q) => ({ ...q, blocked_by: BLOCKED_BY.has(q.blocked_by) ? q.blocked_by : null, other: q.other ?? null });
 
 // ── transcripts ──────────────────────────────────────────────────────────
-// Claude Code keeps one jsonl per session under ~/.claude/projects/<slug>/.
+// Claude Code keeps one jsonl per session under ~/.claude/projects/<slug>/,
+// and can leave a second with only its closing records under another slug.
+// The same rule as the Rust `find_transcript`: the path, null when there is
+// none, false when that is not sure. With several files, only the one that
+// is certain to be the only conversation; their size or age says nothing. A
+// single file that cannot be judged is used as it is: there is no wrong one
+// to take. A file gone between listing and opening is looked for once more.
 export function findTranscript(sessionId, base = join(process.env.CLAUDE_CONFIG_DIR || join(HOME, '.claude'), 'projects')) {
   if (!/^[0-9a-f-]+$/i.test(sessionId || '')) return null;
-  let dirs = [];
-  try { dirs = readdirSync(base); } catch { return null; }
-  for (const d of dirs) {
-    const f = join(base, d, `${sessionId}.jsonl`);
-    if (existsSync(f)) return f;
+  for (let i = 0; i < 2; i++) {
+    const files = [];
+    try {
+      for (const d of readdirSync(base)) {
+        const f = join(base, d, `${sessionId}.jsonl`);
+        try { if (statSync(f).isFile()) files.push(f); } catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return false; }
+      }
+    } catch (e) { if (e.code === 'ENOENT') continue; return false; }
+    try {
+      const kinds = files.map(judge);
+      const talk = files.filter((f, j) => kinds[j] === 'talk');
+      if (kinds.includes('unsure')) return files.length === 1 ? files[0] : false;
+      return talk.length > 1 ? false : talk[0] || null;
+    } catch (e) { if (e.code !== 'ENOENT') return false; }
   }
-  return null;
+  return false;
+}
+
+const LINE_MAX = 16 << 20; // with its line break, as the CLI counts it
+const JUDGE_MAX = 64 << 20; // real ones talk within the first few KB
+const JUDGE_BLOCK = 64 << 10;
+
+function lineKind(buf) {
+  const text = buf.toString('utf8').trim();
+  if (!text) return 'none';
+  try {
+    const e = JSON.parse(text);
+    if (typeof e?.type !== 'string') return 'unsure';
+    return e.type === 'user' || e.type === 'assistant' ? 'talk' : 'none';
+  } catch { return 'unsure'; }
+}
+
+// Whether a file holds a conversation: the first line that is one, or that
+// cannot be judged, decides. The page polls while the file grows, so an
+// appended file is read on from where the last look stopped, and one that is
+// decided for good is not read again. `mark`, the bytes around that place,
+// tells an append from a rewrite.
+const judged = new Map();
+function judge(file) {
+  const fd = openSync(file, 'r');
+  try {
+    const st = fstatSync(fd);
+    const around = (pos, size) => readAt(fd, Math.max(0, pos - 64), Math.min(size, pos + 64) - Math.max(0, pos - 64));
+    let c = judged.get(file);
+    if (c && c.ino === st.ino && c.size === st.size && c.mtimeMs === st.mtimeMs) return c.kind;
+    if (c && (c.ino !== st.ino || st.size <= c.size || !around(c.pos, c.size).equals(c.mark))) c = null;
+    let { pos = 0, kind = 'none', done = false } = c || {};
+    if (!done) kind = 'none';
+    for (let want = JUDGE_BLOCK; !done && pos < st.size;) {
+      if (pos >= JUDGE_MAX) { kind = 'unsure'; done = true; break; }
+      const n = Math.min(want, st.size - pos);
+      const buf = readAt(fd, pos, n);
+      if (buf.length < n) throw new Error('shrank while being read');
+      let from = 0;
+      for (let nl; !done && (nl = buf.indexOf(10, from)) >= 0;) {
+        kind = nl + 1 - from > LINE_MAX ? 'unsure' : lineKind(buf.subarray(from, nl));
+        if (kind === 'none') from = nl + 1; else done = true;
+      }
+      pos += from;
+      if (from) want = JUDGE_BLOCK;
+      else if (!done && n > LINE_MAX) { kind = 'unsure'; done = true; }
+      else if (!done && pos + n === st.size) { kind = lineKind(buf); break; } // may still grow
+      else want = Math.min(want * 4, LINE_MAX + 1);
+    }
+    judged.delete(file);
+    judged.set(file, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, pos, kind, done, mark: around(pos, st.size) });
+    if (judged.size > 64) judged.delete(judged.keys().next().value);
+    return kind;
+  } finally { closeSync(fd); }
 }
 
 const textOf = (content) => {
@@ -906,19 +974,42 @@ export function noResend(r, id) {
 // Which ids a message was handed to the CLI under, kept on disk: after a
 // restart, a request refused before the CLI starts may be a retry of one that
 // ran. The CLI's log cannot answer for it: the old one keeps none, and the new
-// one starts some time before its first line. `+id` goes in before the CLI is
-// started, `-id` when it could not be. Each starts on a new line, whatever was
-// left half written.
+// one starts some time before its first line. `+id <unix seconds>` goes in
+// before the CLI is started, `-id` when it could not be. Each starts on a new
+// line, whatever was left half written.
 const launchedFile = (cfg) => join(cfg.stateDirs[0], 'bridge-launched.log');
 function noteLaunch(cfg, sign, id) {
   mkdirSync(cfg.stateDirs[0], { recursive: true, mode: 0o700 });
   const fd = openSync(launchedFile(cfg), 'a', 0o600);
   try {
-    const line = Buffer.from(`\n${sign}${id.toLowerCase()}\n`);
+    const line = Buffer.from(`\n${sign}${id.toLowerCase()}${sign === '+' ? ` ${unixNow()}` : ''}\n`);
     if (writeSync(fd, line) !== line.length) throw new Error('short write');
     fsyncSync(fd);
   } finally { closeSync(fd); }
 }
+
+const unixNow = () => Math.floor(Date.now() / 1000);
+
+// When the CLI was started under this id, leaving out the starts that failed:
+// a `-` takes back the latest before it, so what is left is never too recent.
+// NaN where the line does not say. Throws when the file cannot be read.
+function launches(cfg, id) {
+  const k = id.toLowerCase();
+  const times = [];
+  for (const l of readOr(launchedFile(cfg), '').split('\n')) {
+    if (l === `-${k}`) times.pop();
+    else if (l.startsWith(`+${k}`)) times.push(Number(l.slice(k.length + 1).match(/^ (\d{10})$/)?.[1] ?? NaN));
+  }
+  return times;
+}
+
+// The CLI's log forgets an operation after 30 days and would then run it
+// again as new. Well before that, its "no such operation" stops counting. So
+// does one whose time is missing or still to come: it may be as old. Within
+// this, a retry under the same id stays possible, for a CLI that died before
+// its first line.
+const LAUNCH_TRUST_S = 20 * 86400;
+const launchedLongAgo = (cfg, id) => launches(cfg, id).some((t) => { const age = unixNow() - t; return !(age >= 0 && age <= LAUNCH_TRUST_S); });
 
 // Proof that nothing was ever started under this id. What cannot be read, and
 // another request with the id that is not over, prove nothing.
@@ -928,9 +1019,7 @@ function neverLaunched(cfg, id) {
   if (inFlight.get(k) > 1) return false; // one is the request being answered
   try {
     if (readOr(join(cfg.stateDirs[0], 'ops.jsonl'), '').toLowerCase().includes(k)) return false;
-    let n = 0;
-    for (const l of readOr(launchedFile(cfg), '').split('\n')) n += l === `+${k}` ? 1 : l === `-${k}` ? -1 : 0;
-    return n <= 0;
+    return !launches(cfg, id).length;
   } catch { return false; }
 }
 
@@ -956,6 +1045,10 @@ async function mutate(op, args, ctx) {
     if (args.allow_resume !== undefined && !(resume && WITH_TEXT.has(op))) no('bad_request', 'allow_resume 只能是 true，而且只能用于续聊和改方向');
     if (resume && args.queue === true) no('bad_request', '排队的消息不能同时允许恢复子代理');
     if (resume && !id) no('bad_request', '允许恢复子代理的请求要有编号，请刷新页面再试');
+    // The turn the person was answering. Refused, not dropped, for the same
+    // reason: without it, the message could answer another question.
+    const turn = args.expect_turn;
+    if (turn !== undefined && !(Number.isSafeInteger(turn) && turn > 0 && WITH_TEXT.has(op))) no('bad_request', 'expect_turn 只能是正整数，而且只能用于续聊和改方向');
     if (op === 'cancel' && !(typeof args.target === 'string' && UUID.test(args.target))) no('bad_request', '要取消的消息编号不对');
     let dir, row;
     if (op === 'dispatch') {
@@ -968,9 +1061,12 @@ async function mutate(op, args, ctx) {
       const bad = WITH_TEXT.has(op) && badText(args.text, '消息');
       if (bad) no('bad_request', bad);
     }
+    const kept = id && WITH_TEXT.has(op);
+    const onDisk = (f) => { try { return f(); } catch (e) { return no('office_down', `Mac 上记不下这次请求（${e.code || '原因不明'}），这次没有执行`, 'same_op'); } };
+    if (kept && onDisk(() => launchedLongAgo(cfg, id))) no('unknown', `这个编号以前启动过，时间太久或无法确认，查不到当时的结果。${UNSURE}`, 'check');
     const v = await cliVersion(cfg);
     if (v === null) no('office_down', '启动不了 agent-office，或者认不出它的版本', id ? 'same_op' : 'new_op');
-    if (v === 1 && (queue || resume || (op !== 'dispatch' && op !== 'say'))) no('unsupported', 'Mac 上的 agent-office 还不支持这个操作，先更新它');
+    if (v === 1 && (queue || resume || turn || (op !== 'dispatch' && op !== 'say'))) no('unsupported', 'Mac 上的 agent-office 还不支持这个操作，先更新它');
     // The old one resumes a Claude session as a copy with every permission.
     if (v === 1 && row?.host === 'claude') no('unsupported', 'Mac 上的 agent-office 是旧版，续聊会另开副本，先更新它');
     if (v === 1 && row?.host === 'dsh') no('unsupported', 'DSH 的会话要更新 Mac 上的 agent-office 才能续聊');
@@ -980,7 +1076,8 @@ async function mutate(op, args, ctx) {
     const argv = op === 'dispatch'
       ? ['dispatch', '--submit', ...opId, '--agent', args.host, ...(args.role === 'auto' ? ['--auto'] : ['--role', args.role]), '--dir', dir, '--', args.task]
       : [op, ...(v === 2 ? ['--task', row.session_id] : ['--host', row.host, '--session', row.session_id, '--dir', dir]), ...opId,
-        ...(op === 'cancel' ? ['--target', args.target] : []), ...(queue ? ['--queue'] : []), ...(resume ? ['--allow-resume'] : []), ...(WITH_TEXT.has(op) ? ['--', args.text] : [])];
+        ...(op === 'cancel' ? ['--target', args.target] : []), ...(queue ? ['--queue'] : []), ...(resume ? ['--allow-resume'] : []),
+        ...(turn ? ['--expect-turn', String(turn)] : []), ...(WITH_TEXT.has(op) ? ['--', args.text] : [])];
     // Keyed by the whole command: an id reused for something else must reach
     // the CLI and be refused, not get the first command's success.
     const r = await once(id && JSON.stringify([op, id, argv]), async () => {
@@ -989,10 +1086,7 @@ async function mutate(op, args, ctx) {
       // message, and must not hear "not sent".
       const live = (v === 1 || !id) && op === 'say' && findSession(ctx.state(), args.session_id, [row]);
       if (live && ['working', 'stuck'].includes(live.group)) no('busy', '它还在干这一轮，等它做完或卡住提醒你之后再说', id ? 'same_op' : 'new_op');
-      const kept = id && WITH_TEXT.has(op);
-      if (kept) {
-        try { noteLaunch(cfg, '+', id); } catch (e) { no('office_down', `Mac 上记不下这次请求（${e.code || '原因不明'}），这次没有执行`, 'same_op'); }
-      }
+      if (kept) onDisk(() => noteLaunch(cfg, '+', id));
       const began = Date.now();
       const running = track(id);
       launched = true;
@@ -1050,6 +1144,11 @@ async function queryOp(args, ctx) {
   const whole = r?.ok === true && r.op === 'op' && sameId(r.op_id, id) && ['none', 'running', 'queued', 'done', 'unknown'].includes(r.state)
     && ((r.state !== 'done' && !(r.state === 'queued' && rec)) || (rec && typeof rec === 'object' && typeof rec.ok === 'boolean' && (rec.op_id == null || sameId(rec.op_id, id))));
   if (!whole) no('unknown', '查不到这次操作的结果，稍后再查，不要重发', 'check');
+  if (r.state === 'none') {
+    let old = true; // also when that cannot be read
+    try { old = launchedLongAgo(ctx.cfg, id); } catch {}
+    if (old) r.state = 'unknown';
+  }
   // Queued, the receipt is the one that said so; what it waits for now is
   // beside it.
   const { blocked_by, other } = r.state === 'queued' ? hideOther(waitingFor({ blocked_by: r.blocked_by ?? rec?.blocked_by, other: r.other ?? rec?.other }), ctx) : {};
@@ -1078,6 +1177,7 @@ function transcript(args, ctx) {
   if (s.source === 'claude-code') f = findTranscript(s.session_id);
   else if (s.source === 'cursor' && /^[0-9a-f-]+$/i.test(s.session_id)) f = cfg.stateDirs.map((d) => join(d, `cursor-${s.session_id}.log`)).find((x) => existsSync(x));
   else if (s.source === 'dsh') f = dshLog(cfg.dshHome, s.session_id);
+  if (f === false) return { messages: [], note: '这个会话的对话记录读不到：文件打不开，或者不止一份、没法确认是哪一份' };
   if (!f || !existsSync(f)) return { messages: [], note: `${s.source} 的对话记录这里读不到，只能看摘要` };
   if (s.source === 'dsh') lost = ['working', 'stuck', 'waiting'].includes(s.group) || Date.now() - statSync(f).mtimeMs < DSH_QUIET_MS ? 'past' : 'all';
   const task = s.task || '';
@@ -1139,15 +1239,33 @@ export function stateMessage(state, { ledger = [], archived = new Map(), cfg, cl
   if (!state) return wrap(null);
   const { caps, recent, truncated, ...rest } = state;
   const ctx = { cfg, state: () => state, ledger: () => ledger };
-  const s = { ...rest, agents: Array.isArray(state.agents) ? state.agents : [], recent: recentRows(ledger, Array.isArray(state.tasks) ? state.tasks : [], archived) };
+  const rows = new Map(ledger.map((r) => [r.session_id, r]));
+  const dirs = new Map();
+  const reachable = (dir) => { if (!dirs.has(dir)) dirs.set(dir, allowedDir(dir, cfg.roots, cfg.exclude)); return dirs.get(dir); };
+  const all = Array.isArray(state.agents) ? state.agents : [];
+  const figures = new Map(all.map((a) => [a.session_id, a]));
+  // What was said in a session off limits here stays on the Mac: replies,
+  // questions, messages not sent yet. A dispatched one is judged by the folder
+  // it was sent to, whatever its live one is, and a subagent also by its
+  // parents: it works for them.
+  const mayShow = (id, dir) => reachable(rows.has(id) ? rows.get(id).dir : figures.has(id) ? figures.get(id).cwd : dir);
+  const mayShowFigure = (a) => {
+    const seen = new Set();
+    for (let id = a.session_id; id; id = figures.get(id)?.parent) {
+      if (seen.has(id) || !mayShow(id)) return false;
+      seen.add(id);
+    }
+    return true;
+  };
+  const agents = all.map((a) => { if (a.ask === undefined || mayShowFigure(a)) return a; const { ask, ...b } = a; return b; });
+  const shownRow = (r) => (reachable(r.dir) ? r : { session_id: r.session_id, host: r.host, role: r.role, dir: r.dir, task: r.task });
+  const s = { ...rest, agents, recent: recentRows(ledger, Array.isArray(state.tasks) ? state.tasks : [], archived).map(shownRow) };
   if (cli === 2) s.caps = CAPS;
   const cut = { agents: 0, ended: 0, archived: 0, ...truncated };
   const older = (a, b) => (a.since || a.at || 0) - (b.since || b.at || 0);
   if (Array.isArray(state.tasks)) {
-    const rows = new Map(ledger.map((r) => [r.session_id, r]));
-    const dirs = new Map();
-    const reachable = (dir) => { if (!dirs.has(dir)) dirs.set(dir, allowedDir(dir, cfg.roots, cfg.exclude)); return dirs.get(dir); };
-    s.tasks = state.tasks.map((t) => (cli === 2 && rows.has(t.session_id) && reachable(rows.get(t.session_id).dir) ? t : { ...t, can: [] }))
+    s.tasks = state.tasks.map((t) => (mayShow(t.session_id, t.dir) ? t : { ...t, text: '', ask: null, ...(t.queued && { queued: { ...t.queued, text: '' } }) }))
+      .map((t) => (cli === 2 && rows.has(t.session_id) && reachable(rows.get(t.session_id).dir) ? t : { ...t, can: [] }))
       .map((t) => (t.queued ? { ...t, queued: hideOther(waitingFor(t.queued), ctx) } : t)).map((t) => hideOther(t, ctx));
     const old = s.tasks.filter((t) => t.archived && !isActive(t)).sort(older);
     const extra = new Set(old.slice(0, Math.max(0, old.length - ARCHIVED_MAX)));

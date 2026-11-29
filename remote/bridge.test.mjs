@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import childProcess, { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 
 // Before the bridge loads, so that a default path can only name something in
@@ -583,6 +584,73 @@ test('old subagents may run again only on an exact, well-placed consent', async 
   assert.deepEqual(old.calls(), []);
 });
 
+test('the turn a message answers goes to the CLI, and a bad one sends nothing', async () => {
+  // It keeps an answer to an old question from reaching a new turn. Dropped
+  // or rounded, the message would go out without that check.
+  const queue = { queue: true }, consent = { allow_resume: true };
+  for (const [op, extra, flags] of [['say', {}, []], ['say', queue, ['--queue']], ['say', consent, ['--allow-resume']], ['redirect', {}, []], ['redirect', consent, ['--allow-resume']]]) {
+    const o = office();
+    const r = await o.ask(op, argsFor(op, { ...extra, expect_turn: 3, text: '--expect-turn 9' }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.deepEqual(o.calls(), [[op, '--task', SID, '--op-id', OP1, ...flags, '--expect-turn', '3', '--', '--expect-turn 9']]);
+    const plain = office();
+    await plain.ask(op, argsFor(op, extra));
+    assert.ok(!plain.calls()[0].includes('--expect-turn'), 'never on its own');
+  }
+  const o = office();
+  assert.equal((await o.ask('say', argsFor('say', { expect_turn: Number.MAX_SAFE_INTEGER, client_id: undefined }))).ok, true);
+  assert.deepEqual(o.calls()[0].slice(-4), ['--expect-turn', '9007199254740991', '--', '继续']);
+  const no = office();
+  for (const op of MESSAGES) {
+    for (const expect_turn of [0, -1, 1.5, '3', '', null, true, [3], {}, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      const { ok, detail } = await no.ask(op, argsFor(op, { expect_turn }));
+      assert.deepEqual([ok, detail?.code, detail?.retry, detail?.sent], [false, 'bad_request', 'never', false], `${op} ${String(expect_turn)}`);
+    }
+  }
+  for (const op of ['stop', 'finish', 'unarchive', 'cancel']) assert.equal((await no.ask(op, argsFor(op, { expect_turn: 3 }))).detail?.code, 'bad_request', op);
+  assert.equal((await no.ask('dispatch', { host: 'claude', role: 'qa', dir: no.at('root/app'), task: 'x', client_id: OP1, expect_turn: 3 })).detail?.code, 'bad_request');
+  assert.deepEqual(no.calls(), []);
+  const old = office({ version: 1 });
+  old.writeLedger([old.row(SID, { host: 'cursor' })]);
+  const refused = (await old.ask('say', argsFor('say', { expect_turn: 3 }))).detail;
+  assert.deepEqual([refused?.code, refused?.sent], ['unsupported', false], 'not sent without the check');
+  assert.deepEqual(old.calls(), []);
+  const want = { ok: false, op: 'say', op_id: '$id', task: 17, session_id: SID, code: 'stale', error: '已经到了新的一轮', retry: 'new_op', sent: false, final: null };
+  const stale = office({ receipt: want });
+  assert.deepEqual((await stale.ask('say', argsFor('say', { expect_turn: 3 }))).detail, { ...want, op_id: OP1 });
+});
+
+test('the turn a message answers is part of the request: kept on every retry, and another one is another request', async () => {
+  // Answered from memory, a reply meant for turn 4 would get the success of
+  // the one for turn 3; a retry that lost its turn would go unchecked.
+  for (const op of MESSAGES) {
+    const o = office({ receipt: { ok: true, op, op_id: '$id', session_id: SID, sent: true, final: { run: 'running' } } });
+    const turns = () => o.calls().map((c) => (c.includes('--expect-turn') ? c[c.indexOf('--expect-turn') + 1] : null));
+    const ask = (expect_turn, bridge) => o.ask(op, argsFor(op, expect_turn === undefined ? {} : { expect_turn }), bridge);
+    assert.equal((await ask(1e3)).ok, true);
+    assert.deepEqual(turns(), ['1000'], 'plain digits, however it was written');
+    assert.equal((await ask(1000)).ok, true);
+    assert.deepEqual(turns(), ['1000'], 'the same request, from memory');
+    assert.equal((await ask(1000, (await restarted()).respond)).data.replayed, true);
+    assert.deepEqual(o.calls()[1], o.calls()[0], 'the same command after a restart');
+    // Each of these must reach the CLI, whose word on it reaches the page.
+    const conflict = { ok: false, op, op_id: OP1, task: 17, session_id: SID, code: 'op_conflict', error: '编号用过了', retry: 'never', sent: null, final: null };
+    writeFileSync(o.at('bin', `op-${OP1}`), JSON.stringify(conflict));
+    for (const other of [1001, undefined]) {
+      const r = await ask(other);
+      assert.deepEqual([r.ok, r.detail], [false, { ...conflict, replayed: true }], `${op} ${other}`);
+    }
+    assert.deepEqual(turns(), ['1000', '1000', '1001', null], 'and none is made up for one without');
+    assert.deepEqual(o.effects(), [op]);
+  }
+  // One whose result was not known is asked again as it was.
+  const o = office({ raw: '', journal: false });
+  for (let i = 0; i < 2; i++) await o.ask('say', argsFor('say', { queue: true, expect_turn: 7 }));
+  assert.equal(o.calls().length, 2);
+  assert.deepEqual(o.calls()[1], o.calls()[0]);
+  assert.ok(o.calls()[0].includes('--expect-turn'));
+});
+
 test('the warning that old subagents would run again reaches the page whole', async () => {
   // The page asks for consent on this code; a changed `retry` or a lost note
   // would leave the person unable to go on, or going on unwarned.
@@ -904,7 +972,7 @@ test('a message that was or may have been sent never comes with `new_op`, whatev
     for (const [why, [set, args = {}]] of Object.entries(cases)) {
       for (const id of ['new', 'ran', 'begun', ...(op === 'say' && why !== 'cannot note it' ? ['none'] : [])]) { // without an id nothing is noted
         const o = office();
-        if (id === 'ran') writeFileSync(o.at('state/bridge-launched.log'), `\n+${OP1}\n`);
+        if (id === 'ran') writeFileSync(o.at('state/bridge-launched.log'), `\n+${OP1} ${Math.floor(Date.now() / 1000)}\n`);
         if (id === 'begun') writeFileSync(o.at('state/ops.jsonl'), jl([{ op_id: OP1, kind: op, phase: 'begin' }]));
         set(o);
         check(await o.ask(op, argsFor(op, { ...args, ...(id === 'none' && { client_id: undefined }) })), `${op}, ${why}, id ${id}`);
@@ -963,7 +1031,11 @@ test('a message is only started once that is on disk, and a failed start is take
   const log = o.at('state/bridge-launched.log');
   writeFileSync(log, '+half a li'); // the Mac lost power mid-line
   assert.equal((await o.ask('say', argsFor('say'))).ok, true);
-  assert.deepEqual(readFileSync(log, 'utf8').split('\n').filter(Boolean), ['+half a li', `+${OP1}`], 'ids only, never the text');
+  const noted = readFileSync(log, 'utf8').split('\n').filter(Boolean);
+  assert.equal(noted.length, 2, 'ids and times only, never the text');
+  assert.equal(noted[0], '+half a li');
+  assert.match(noted[1], new RegExp(`^\\+${OP1} \\d{10}$`));
+  assert.ok(Math.abs(Number(noted[1].slice(-10)) - Date.now() / 1000) < 60, 'when it was started');
   const first = office();
   first.cfg.stateDirs = [first.at('not/there/yet')];
   first.ctx.ledger = () => [first.row(SID)];
@@ -991,6 +1063,108 @@ test('a message is only started once that is on disk, and a failed start is take
     const r = await gone.ask('say', argsFor('say', { client_id: '33333333-3333-4333-8333-333333333333' }));
     assert.deepEqual([r.detail.code, r.detail.sent], ['office_down', false], JSON.stringify(r));
   }
+});
+
+const DAY = 86400;
+const NOW = 1_800_000_000; // the tests below hold the clock here
+const launchLog = (o, ...lines) => writeFileSync(o.at('state/bridge-launched.log'), lines.map((l) => `\n${l.replace('ID', OP1)}\n`).join(''));
+
+test('a message started too long ago is neither called missing nor started again', async (t) => {
+  // The CLI's log forgets an operation after 30 days. From then on it knows
+  // of no such id, and would send a message from last month as a new one.
+  t.mock.timers.enable({ apis: ['Date'], now: NOW * 1000 });
+  const at = (days, seconds = 0) => `+ID ${NOW - days * DAY - seconds}`;
+  const cases = [
+    ['never started', false], ['just now', false, at(0)], ['19 days', false, at(19)], ['exactly 20 days', false, at(20)],
+    ['20 days and a second', true, at(20, 1)], ['21 days', true, at(21)], ['31 days', true, at(31)],
+    ['no time', true, '+ID'], ['in the future', true, at(0, -1)], ['far in the future', true, at(-30)],
+    ...['+ID ', '+ID x', `+ID ${NOW}x`, `+ID  ${NOW}`, `+ID ${NOW} 1`, `+ID\t${NOW}`, `+ID ${NOW}000`, `+ID -${NOW}`, '+ID 17999', `+ID ${NOW}.5`, '+IDx'].map((l) => [`unreadable: ${l}`, true, l]),
+    ['several: the earliest counts', true, at(21), at(1)], ['several, out of order', true, at(1), at(21)], ['several, all recent', false, at(19), at(1)],
+    ['several, one with no time', true, at(1), '+ID'], ['several, no time first', true, '+ID', at(1)],
+    ['taken back', false, at(21), '-ID'], ['no time, taken back', false, '+ID', '-ID'], ['old one taken back, then a recent one', false, at(21), '-ID', at(1)],
+    ['only the recent one taken back', true, at(21), at(1), '-ID'], ['both taken back', false, at(21), at(1), '-ID', '-ID'],
+    ['a stray take-back cancels nothing later', true, '-ID', at(21)],
+    ['someone else’s', false, `+${OP2} ${NOW - 30 * DAY}`], ['half a line, then a recent one', false, '+half', at(1)],
+  ];
+  for (const [why, old, ...lines] of cases) {
+    for (const bridge of [respond, (await restarted()).respond]) {
+      for (const op of MESSAGES) {
+        const o = office();
+        launchLog(o, ...lines);
+        const before = readFileSync(o.at('state/bridge-launched.log'), 'utf8');
+        const id = OP1.toUpperCase();
+        const looked = await o.ask('op', { client_id: id, session_id: SID }, bridge);
+        assert.deepEqual(looked.data, { op_id: id, state: old ? 'unknown' : 'none', receipt: null }, why);
+        rmSync(o.at('bin/calls.jsonl'));
+        const r = await o.ask(op, argsFor(op, { client_id: id }), bridge);
+        if (old) {
+          assert.deepEqual([r.ok, r.detail.code, r.detail.retry, r.detail.sent], [false, 'unknown', 'check', null], `${op}: ${why}`);
+          assert.match(r.error, /不要重发/);
+          assert.deepEqual([o.calls(), o.effects()], [[], []], `${op}: ${why}`);
+          assert.equal(readFileSync(o.at('state/bridge-launched.log'), 'utf8'), before, 'nothing was started, so nothing is noted');
+        } else {
+          assert.equal(r.ok, true, `${op}: ${why}: ${JSON.stringify(r)}`);
+          assert.deepEqual(o.effects(), [op], why);
+        }
+      }
+    }
+  }
+});
+
+test('a message started too long ago does not start the binary at all, not even to ask its version', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW * 1000 });
+  for (const op of MESSAGES) {
+    const o = office();
+    launchLog(o, `+ID ${NOW - 21 * DAY}`);
+    o.cfg.bin = o.at('bin/never'); // starting anything would be `office_down`
+    const r = await o.ask(op, argsFor(op));
+    assert.deepEqual([r.detail.code, r.detail.retry, r.detail.sent], ['unknown', 'check', null], op);
+  }
+});
+
+test('a message’s own note ages: sent once, its id stops working after 20 days', async (t) => {
+  // As it really happens: the CLI died before its first log line.
+  t.mock.timers.enable({ apis: ['Date'], now: NOW * 1000 });
+  const o = office({ raw: '', journal: false });
+  const tries = async () => [(await o.ask('say', argsFor('say'), (await restarted()).respond)).detail.code, o.calls().filter((c) => c[0] === 'say').length];
+  assert.deepEqual(await tries(), ['unknown', 1]);
+  t.mock.timers.setTime((NOW + 20 * DAY) * 1000);
+  assert.deepEqual(await tries(), ['unknown', 2], 'still tried again under the same id');
+  // That try does not make the first one any younger.
+  t.mock.timers.setTime((NOW + 20 * DAY + 1) * 1000);
+  assert.deepEqual(await tries(), ['unknown', 2]);
+  assert.equal((await o.ask('op', { client_id: OP1 })).data.state, 'unknown');
+});
+
+test('a message started long ago: what is known about it still stands, and other operations are not held up', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW * 1000 });
+  const old = (plan) => { const o = office(plan); launchLog(o, `+ID ${NOW - 25 * DAY}`); return o; };
+  // Its log still has the end: that is the answer, not "unknown".
+  const o = old();
+  const receipt = { ok: true, op: 'say', op_id: OP1, session_id: SID, sent: true, final: { run: 'idle' } };
+  writeFileSync(o.at('bin', `op-${OP1}`), JSON.stringify(receipt));
+  assert.deepEqual((await o.ask('op', { client_id: OP1 })).data, { op_id: OP1, state: 'done', receipt });
+  for (const state of ['running', 'queued', 'unknown']) {
+    const q = old();
+    q.setPlan({ query: { ok: true, op: 'op', op_id: OP1, state, receipt: null } });
+    assert.equal((await q.ask('op', { client_id: OP1 })).data.state, state);
+  }
+  // They send no message and have no note of their own.
+  assert.equal((await old().ask('stop', argsFor('stop'))).ok, true);
+  // Still being handled in this bridge: running, whatever the file says.
+  const going = office({ sleep: 400 });
+  const answer = going.ask('say', argsFor('say'));
+  await until(() => going.calls().length, 'the CLI to start');
+  launchLog(going, `+ID ${NOW - 25 * DAY}`);
+  assert.equal((await going.ask('op', { client_id: OP1 })).data.state, 'running');
+  const again = await going.ask('say', argsFor('say', { text: '换了内容' }));
+  assert.deepEqual([again.detail.code, again.detail.sent], ['unknown', null]);
+  assert.equal((await answer).ok, true);
+  assert.equal(going.calls().filter((c) => c[0] === 'say').length, 1);
+  // A file that cannot be read proves nothing either way.
+  const broken = office();
+  mkdirSync(broken.at('state/bridge-launched.log'));
+  assert.equal((await broken.ask('op', { client_id: OP1 })).data.state, 'unknown');
 });
 
 test('other operations say nothing about a message', async () => {
@@ -1372,12 +1546,187 @@ test('worktree list is read branch by branch, bare entries kept apart', () => {
   assert.deepEqual(t, [{ path: '/a', branch: 'main', bare: false }, { path: '/b', branch: '', bare: true }]);
 });
 
+const TALK = '{"type":"user","message":{"content":"你好"}}\n';
+const CLOSING = '{"type":"last-prompt"}\n\n{"type":"cost-state"}\n';
+// Session `ab-12`'s files, one per project folder, in both orders: which one
+// the folder listing gives first is chance.
+const bothWays = (files, check) => {
+  for (const names of [files, [...files].reverse()]) {
+    const base = tmpDir('ao-proj-');
+    const paths = names.map((text, i) => {
+      mkdirSync(join(base, `-p${i}`));
+      const f = join(base, `-p${i}`, 'ab-12.jsonl');
+      writeFileSync(f, text);
+      return f;
+    });
+    mkdirSync(join(base, '-other'));
+    writeFileSync(join(base, 'not-a-folder'), '');
+    check((text) => paths[names.indexOf(text)], base, () => findTranscript('ab-12', base));
+  }
+};
+
 test('a transcript is looked up by a session id only, never a path', () => {
+  bothWays([TALK], (at, base, find) => {
+    assert.equal(find(), at(TALK));
+    assert.equal(findTranscript('../../etc/passwd', base), null);
+    assert.equal(findTranscript('ab-13', base), null);
+    assert.equal(findTranscript('ab-12', join(base, 'none')), false, 'no projects folder: it may be elsewhere');
+  });
+});
+
+test('of several files for one session, the one that holds the conversation is read', () => {
+  // Claude Code can leave a second file with only its closing records in
+  // another project folder. Taking whichever came first showed an empty chat
+  // for a session that has one.
+  for (const stub of ['', '\n \n', CLOSING, '{"type":"note","message":{"type":"user"}}\n', CLOSING.trimEnd()]) {
+    bothWays([TALK, stub], (at, base, find) => assert.equal(find(), at(TALK), JSON.stringify(stub)));
+    bothWays([stub], (at, base, find) => assert.equal(find(), null, `alone: ${JSON.stringify(stub)}`));
+    bothWays([stub, CLOSING + '\n'], (at, base, find) => assert.equal(find(), null, 'none of them has one'));
+  }
+  const reply = CLOSING + '{"message":{},"type":"assistant"}';
+  bothWays([reply, CLOSING], (at, base, find) => assert.equal(find(), at(reply), 'a reply counts, and so does a last line with no line break'));
+});
+
+test('when it is not sure which file is the session’s, none is guessed', () => {
+  // The bigger or newer one may be another conversation: shown as this one,
+  // the person would answer something the agent never said.
+  bothWays([TALK, TALK + TALK], (at, base, find) => {
+    utimesSync(at(TALK), 1000, 1000);
+    assert.equal(find(), false);
+  });
+  bothWays([TALK, TALK.trim(), CLOSING], (at, base, find) => assert.equal(find(), false));
+  // What cannot be judged may be the conversation, when there is a choice.
+  // Alone, there is no wrong one to take.
+  for (const odd of ['not json\n', CLOSING + '{"type":"us', 'not json\n' + TALK, '[1]\n', 'null\n', '{"message":{"type":"user"}}\n', '{"type":1}\n', '{"type":null}\n']) {
+    bothWays([odd, TALK], (at, base, find) => assert.equal(find(), false, odd));
+    bothWays([odd, CLOSING], (at, base, find) => assert.equal(find(), false, odd));
+    bothWays([odd], (at, base, find) => assert.equal(find(), at(odd), `alone: ${odd}`));
+  }
+  // Once it has talked, what follows does not matter.
+  const then = TALK + 'not json\n';
+  bothWays([then, CLOSING], (at, base, find) => assert.equal(find(), at(then)));
+});
+
+test('a first message as long as a pasted picture is still a conversation, up to 16 MiB a line', () => {
+  const line = (n, type = 'user') => { const l = (t) => `{"message":"${t}","type":"${type}"}`; return l('x'.repeat(n - l('').length)); };
+  const max = 16 << 20;
+  // The line break counts, as it does for the CLI: both must pick the same file.
+  for (const text of [line(max - 1) + '\n', line(max), line(3 << 20, 'note') + '\n' + TALK]) {
+    bothWays([text, CLOSING], (at, base, find) => assert.equal(find(), at(text)));
+  }
+  for (const text of [line(max) + '\n', line(max + 1), line(max, 'note') + '\n' + TALK]) {
+    bothWays([text, CLOSING], (at, base, find) => assert.equal(find(), false, 'too long to judge'));
+    bothWays([text], (at, base, find) => assert.equal(find(), at(text), 'alone'));
+  }
+  bothWays([line(max - 1, 'note') + '\n', TALK], (at, base, find) => assert.equal(find(), at(TALK)));
+});
+
+test('judging a transcript file stops somewhere', () => {
+  // It runs while the bridge can do nothing else.
   const base = tmpDir('ao-proj-');
-  mkdirSync(join(base, '-code-app'));
-  writeFileSync(join(base, '-code-app', 'ab-12.jsonl'), '');
-  assert.equal(findTranscript('ab-12', base), join(base, '-code-app', 'ab-12.jsonl'));
-  assert.equal(findTranscript('../../etc/passwd', base), null);
+  for (const d of ['-a', '-b']) mkdirSync(join(base, d));
+  const big = join(base, '-a', 'ab-12.jsonl');
+  for (let i = 0; i < 9; i++) appendFileSync(big, `{"type":"note","x":"${'x'.repeat(8 << 20)}"}\n`);
+  appendFileSync(big, TALK);
+  const [alone, cost] = bytesRead(() => findTranscript('ab-12', base));
+  assert.equal(alone, big, 'alone, there is no wrong one');
+  assert.ok(cost < 200 << 20, `${cost}`);
+  writeFileSync(join(base, '-b', 'ab-12.jsonl'), CLOSING);
+  const [both, again] = bytesRead(() => findTranscript('ab-12', base));
+  assert.equal(both, false);
+  assert.ok(again < 1000);
+});
+
+test('a transcript that cannot be read is not called missing', async () => {
+  // "No record" reads as if the session never said anything.
+  bothWays([TALK, CLOSING], (at, base, find) => {
+    for (const text of [TALK, CLOSING]) {
+      chmodSync(at(text), 0);
+      assert.equal(find(), false);
+      chmodSync(at(text), 0o600);
+    }
+    assert.equal(find(), at(TALK));
+    chmodSync(join(base, '-p1'), 0);
+    assert.equal(find(), false, 'a folder that may hold another');
+    chmodSync(join(base, '-p1'), 0o700);
+    chmodSync(base, 0);
+    assert.equal(find(), false);
+    chmodSync(base, 0o700);
+  });
+  bothWays([TALK], (at, base, find) => { chmodSync(at(TALK), 0); assert.equal(find(), false, 'also alone'); });
+  const o = office();
+  const projects = join(tmpDir('ao-proj-'), 'projects');
+  for (const d of ['-a', '-b']) { mkdirSync(join(projects, d), { recursive: true }); writeFileSync(join(projects, d, `${SID}.jsonl`), TALK); }
+  process.env.CLAUDE_CONFIG_DIR = join(projects, '..');
+  try {
+    const r = await o.ask('transcript', { session_id: SID });
+    assert.deepEqual([r.ok, r.data.messages, r.data.rev], [true, [], undefined]);
+    assert.match(r.data.note, /对话记录读不到/);
+    rmSync(join(projects, '-a'), { recursive: true });
+    rmSync(join(projects, '-b'), { recursive: true });
+    const none = await o.ask('transcript', { session_id: SID });
+    assert.notEqual(none.data.note, r.data.note);
+  } finally { delete process.env.CLAUDE_CONFIG_DIR; }
+});
+
+// Runs `hook(path)` each time the bridge is about to open a file.
+const onOpen = (hook, run) => {
+  const real = fs.openSync;
+  fs.openSync = (f, ...rest) => { hook(String(f)); return real(f, ...rest); };
+  syncBuiltinESMExports();
+  try { return run(); } finally { fs.openSync = real; syncBuiltinESMExports(); }
+};
+
+test('a transcript file that vanishes while being looked at is looked for once more', () => {
+  // Claude Code may be moving it. Found again, it is the answer; if it keeps
+  // vanishing, "no record" would be a guess.
+  bothWays([TALK, CLOSING], (at, base, find) => {
+    let gone = false;
+    assert.equal(onOpen((f) => { if (!gone && f === at(CLOSING)) { gone = true; rmSync(f); } }, find), at(TALK));
+    assert.ok(gone);
+  });
+  bothWays([TALK], (at, base, find) => {
+    let opened = 0;
+    const vanish = () => { opened++; throw Object.assign(new Error('gone'), { code: 'ENOENT' }); };
+    assert.equal(onOpen(vanish, find), false);
+    assert.equal(opened, 2);
+  });
+});
+
+test('polling a transcript does not judge its files all over again', () => {
+  // The page polls every few seconds and the session appends each time.
+  const long = CLOSING.repeat(20_000);
+  bothWays([long + TALK, long], (at, base, find) => {
+    assert.equal(find(), at(long + TALK));
+    const cost = (run) => bytesRead(run)[1];
+    assert.equal(cost(find), 0, 'nothing changed');
+    appendFileSync(at(long + TALK), TALK);
+    appendFileSync(at(long), CLOSING);
+    assert.ok(cost(find) < 1000, 'only what was added');
+    assert.equal(find(), at(long + TALK));
+    appendFileSync(at(long), '{"type":"us');
+    assert.equal(find(), false);
+    appendFileSync(at(long), 'er"}\n');
+    assert.equal(find(), false, 'now there are two');
+    writeFileSync(at(long), CLOSING);
+    assert.equal(find(), at(long + TALK), 'rewritten shorter');
+    writeFileSync(at(long + TALK), long + CLOSING.repeat(20));
+    assert.equal(find(), null, 'rewritten in place, no shorter');
+  });
+  // The same size and the same beginning, where the type comes last.
+  const of = (type) => `{"message":"${'x'.repeat(500)}","type":"${type}"}\n`;
+  bothWays([of('user')], (at, base, find) => {
+    const f = at(of('user'));
+    utimesSync(f, 1000, 1000);
+    assert.equal(find(), f);
+    writeFileSync(f, of('note'));
+    assert.equal(find(), null);
+  });
+  bothWays([TALK, 'bad\n' + long], (at, base, find) => {
+    assert.equal(find(), false);
+    appendFileSync(at('bad\n' + long), CLOSING);
+    assert.ok(bytesRead(find)[1] < 1000, 'what cannot be judged stays so');
+  });
 });
 
 test('a retried call with the same client id runs once', async () => {
@@ -1482,8 +1831,76 @@ test('an old snapshot goes out as before, and only a new agent-office is announc
   const old = { agents: [{ session_id: 'a', group: 'working' }], stale: false, caps: { v: 2, ops: ['stop'] } };
   const sent = (cli) => JSON.parse(stateMessage(old, { ledger: o.ctx.ledger(), cfg: o.cfg, cli, at: 5 }));
   assert.deepEqual(sent(1), { type: 'state', state: { agents: old.agents, stale: false, recent: [o.row(SID)] }, at: 5 });
-  assert.deepEqual(sent(2).state.caps, { v: 2, ops: ['dispatch', 'say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'queue', 'allow_resume'] });
+  assert.deepEqual(sent(2).state.caps, { v: 2, ops: ['dispatch', 'say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'queue', 'allow_resume', 'expect_turn'] });
   assert.equal(JSON.parse(stateMessage(null, { cfg: o.cfg })).state, null);
+});
+
+test('what was said in a folder off limits is not uploaded', () => {
+  // Such a session may be listed, and its replies, questions and unsent
+  // messages must stay on the Mac: they quote a checkout that is not for the
+  // web. Each thing said has a marker of its own, looked for in the whole
+  // message, so that no field can carry it out unnoticed.
+  const o = office();
+  symlinkSync(o.at('outside'), o.at('root/link-out'));
+  symlinkSync(o.at('root/ro'), o.at('root/link-ro'));
+  symlinkSync(o.at('root/app'), o.at('outside/link-in'));
+  const [IN, OUT] = [o.at('root/app'), o.at('outside')];
+  // id: the ledger's folder (none: not dispatched), the live folder, its parent, whether it may be read
+  const sessions = {
+    inside: [IN, IN, null, true], outside: [OUT, OUT, null, false], excluded: [o.at('root/ro'), IN, null, false],
+    linkout: [o.at('root/link-out'), IN, null, false], linkro: [o.at('root/link-ro'), IN, null, false], linkin: [o.at('outside/link-in'), OUT, null, true],
+    deleted: [o.at('root/gone'), IN, null, false], moved: [IN, OUT, null, true], nodir: [undefined, IN, null, false],
+    handin: [null, IN, null, true], handout: [null, OUT, null, false], handgone: [null, o.at('root/gone'), null, false], handnone: [null, undefined, null, false],
+    subin: [null, IN, 'inside', true], subout: [null, OUT, 'inside', false], subofout: [null, IN, 'excluded', false], subsub: [null, IN, 'subofout', false], suboflost: [null, IN, 'unlisted', false],
+    loop: [null, IN, 'loop', false],
+  };
+  const said = (id) => Object.fromEntries(['text', 'question', 'label', 'queued', 'agent', 'reason'].map((k) => [k, `SAID-${id}-${k}.`]));
+  const ask = (id, ...words) => ({ id: `ask-${id}`, questions: words.map((w) => ({ header: w, question: w, multi: false, options: [{ label: w, description: w }] })) });
+  const ledger = [o.row('unlisted', { dir: OUT })];
+  const state = { agents: [], tasks: [] };
+  for (const [id, [dir, cwd, parent]] of Object.entries(sessions)) {
+    const m = said(id);
+    state.agents.push({ session_id: id, parent, source: 'claude-code', cwd, label: `label-${id}`, group: 'waiting', status: 's', since: 1, line: `line-${id}`, outcome: null, todos: [], ask: ask(id, m.agent) });
+    if (dir === null) continue;
+    ledger.push(o.row(id, { dir, task: `title-${id}`, note: `SAID-${id}-row.` }));
+    state.tasks.push(bigTask(o, id, { dir, title: `title-${id}`, group: 'waiting', run: 'waiting', can: ['say'], text: m.text, ask: ask(id, m.question, m.label),
+      queued: { op_id: `op-${id}`, text: m.queued, at: 1, blocked_by: 'busy', other: null } }));
+  }
+  // Seen by the window and not on the ledger yet: judged by where it is now.
+  state.tasks.push(bigTask(o, 'handout', { dir: IN, text: 'SAID-handout-late.' }), bigTask(o, 'handin', { dir: OUT, text: 'SAID-handin-late.' }),
+    bigTask(o, 'noagent', { dir: OUT, text: 'SAID-noagent-late.' }));
+  const before = JSON.stringify(state);
+  for (const cli of [2, 1, null]) {
+    for (const max of [STATE_BYTES, before.length - 2000]) {
+      const text = stateMessage(state, { ledger, cfg: o.cfg, cli, max });
+      const sent = JSON.parse(text).state;
+      for (const [id, [dir, , , open]] of Object.entries(sessions)) {
+        const leaked = text.match(new RegExp(`SAID-${id}-\\w+`, 'g')) || [];
+        const a = sent.agents.find((x) => x.session_id === id);
+        if (!open) {
+          assert.deepEqual(leaked, [], `${id}, cli ${cli}, max ${max}`);
+          assert.ok(!Object.hasOwn(a, 'ask'), id);
+        } else if (max === STATE_BYTES) {
+          assert.ok(leaked.includes(`SAID-${id}-agent`), id);
+          assert.equal(leaked.includes(`SAID-${id}-text`), dir !== null, id);
+          assert.equal(leaked.includes(`SAID-${id}-queued`), dir !== null, id);
+          assert.equal(leaked.includes(`SAID-${id}-question`), dir !== null, id);
+        }
+        assert.equal(a.line, `line-${id}`, 'what was shown before still is');
+        const t = sent.tasks.find((x) => x.session_id === id);
+        if (dir === null || !t) { assert.ok(dir === null, id); continue; }
+        assert.deepEqual([t.task, t.title, t.group, t.run, t.queued.op_id, t.queued.blocked_by], [1, `title-${id}`, 'waiting', 'waiting', `op-${id}`, 'busy'], id);
+        assert.deepEqual(t.can, open && cli === 2 ? ['say'] : [], id);
+        if (!open) assert.deepEqual([t.text, t.ask, t.queued.text], ['', null, ''], id);
+      }
+      assert.ok(!text.includes('SAID-noagent'));
+    }
+  }
+  assert.equal(JSON.stringify(state), before, 'the next push starts from the same snapshot');
+  // With no ledger to tell, a dispatched session is judged by where it is;
+  // and a snapshot from before tasks has only its figures.
+  const bare = stateMessage({ agents: state.agents }, { cfg: o.cfg });
+  assert.ok(bare.includes('SAID-inside-agent') && !bare.includes('SAID-outside-agent') && !bare.includes('SAID-handout-agent'));
 });
 
 const bigTask = (o, id, extra = {}) => ({ task: 1, session_id: id, host: 'claude', role: 'qa', dir: o.at('root/app'), title: '任务', at: 1, turn: 1, group: 'ended', run: 'exited', outcome: 'done', since: 1, text: '好'.repeat(1000), wait: null, ask: null, background: false, archived: false, copy_of: null, lineage: [], can: ['say'], ...extra });
@@ -1500,7 +1917,7 @@ test('a snapshot over the limit in bytes loses what is finished, never what is g
   const queued = { op_id: OP2, text: '字'.repeat(200), at: 1, blocked_by: 'background', other: null };
   const odd = [bigTask(o, 'archived-but-running', { archived: true, run: 'running' }), bigTask(o, 'queued-ended', { queued, since: 0 }), bigTask(o, 'queued-archived', { queued, archived: true, since: 0 }), bigTask(o, 'done-1', { group: 'done' }), bigTask(o, 'idle-1', { group: 'idle' })];
   const state = {
-    agents: [{ session_id: 'waiting-0', group: 'waiting', outcome: emoji }, { session_id: 'idle-agent', group: 'idle', since: 1, line: '一句', outcome: emoji, todos: [] }],
+    agents: [{ session_id: 'waiting-0', cwd: o.at('root/app'), group: 'waiting', outcome: emoji }, { session_id: 'idle-agent', group: 'idle', since: 1, line: '一句', outcome: emoji, todos: [] }],
     tasks: [...many(80, (i) => bigTask(o, `archived-${i}`, { archived: true, since: 100 + i })), ...many(150, (i) => bigTask(o, `ended-${i}`, { since: 100 + i })), ...busy, ...odd],
     truncated: { agents: 0, ended: 2, archived: 7 },
   };
@@ -1557,7 +1974,7 @@ test('as a last resort texts and questions are shortened, and then nothing is se
   const ask = { id: 'q', questions: [{ header: '头', question: '🎉'.repeat(300), multi: false, options: [{ label: '甲', description: '乙'.repeat(400) }] }] };
   const short = { id: 'q', questions: [{ header: '头', question: '选哪个', multi: true, options: [{ label: '甲', description: '长' }, { label: '乙'.repeat(300), description: '' }] }] };
   const tasks = Array.from({ length: 20 }, (_, i) => bigTask(o, `w${i}`, { group: 'waiting', text: emoji, ask: i ? ask : short }));
-  const text = stateMessage({ agents: [{ session_id: 'w0', group: 'waiting', ask }], tasks }, { cfg: o.cfg, max: 60_000 });
+  const text = stateMessage({ agents: [{ session_id: 'w0', cwd: o.at('root/app'), group: 'waiting', ask }], tasks }, { cfg: o.cfg, max: 60_000 });
   assert.ok(Buffer.byteLength(text) <= 60_000);
   assert.ok(!text.includes('�') && !/\\ud[89a-f]/.test(text), 'no half emoji');
   const { state: s } = JSON.parse(text);
