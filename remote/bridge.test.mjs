@@ -48,7 +48,7 @@ async function clean() {
 afterEach(clean);
 after(async () => { await clean(); rmSync(HOME, { recursive: true, force: true }); });
 
-const { checkDispatch, checkTask, allowedDir, readLedger, parseArchived, recentRows, pickSnapshot, stateMessage, STATE_BYTES, respond, startBridge, Refusal, hideOther, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, once, within, transcriptReply, readTranscript, transcriptStats, handle, transcriptRev, TRANSCRIPT_FORMAT } = await import('./bridge.mjs');
+const { checkDispatch, checkTask, allowedDir, readLedger, parseArchived, recentRows, pickSnapshot, stateMessage, STATE_BYTES, respond, startBridge, Refusal, hideOther, noResend, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, once, within, transcriptReply, readTranscript, transcriptStats, handle, transcriptRev, TRANSCRIPT_FORMAT } = await import('./bridge.mjs');
 
 const dirs = [{ path: '/code/app', name: 'app' }];
 
@@ -861,6 +861,90 @@ test('a message that ran earlier under the same id is never called unsent, also 
   const other = office();
   writeFileSync(other.at('state/ops.jsonl'), jl([{ op_id: OP1, kind: 'say', phase: 'begin' }]));
   assert.equal((await other.ask('say', argsFor('say', { text: ' ' }))).detail.sent, null);
+});
+
+// What the page may be told to do after each answer to whether it was sent.
+const MAY = { true: ['check', 'never'], null: ['check', 'never', 'same_op'], false: ['check', 'never', 'same_op', 'new_op'] };
+const errorLines = async (run) => {
+  const lines = [], real = console.error;
+  console.error = (l) => lines.push(String(l));
+  try { await run(); } finally { console.error = real; }
+  return lines;
+};
+
+test('a message that was or may have been sent never comes with `new_op`, whatever the error', async () => {
+  // The page puts a button to send again on `new_op`.
+  const codes = ['bad_request', 'no_such_task', 'not_dispatched', 'wrong_host', 'interactive', 'unsupported', 'busy', 'waiting', 'background', 'sibling_busy', 'locked', 'office_down', 'host_down', 'host_archived',
+    'queue_pending', 'queue_full', 'stale', 'already_sent', 'cancelled', 'resumes_agents', 'identity', 'stop_timeout', 'raced', 'leftover', 'copy_stopped', 'copy_running', 'wake_failed', 'still_running', 'op_running', 'op_conflict', 'unknown', undefined];
+  await errorLines(() => {
+    for (const op of [...MESSAGES, undefined]) for (const code of codes) for (const sent of [true, false, null]) for (const retry of MAY.false) {
+      const r = { op, code, sent, retry };
+      assert.deepEqual(noResend(r, OP1), { ...r, retry: MAY[sent].includes(retry) ? retry : 'check' }, JSON.stringify(r));
+    }
+  });
+  // And every error the bridge makes itself: before the CLI and after it, with
+  // no id, a new one, one that ran before, and one the CLI's log has begun.
+  const seen = new Set();
+  const check = ({ ok, detail }, why) => {
+    assert.equal(ok, false, why);
+    assert.ok(MAY[detail.sent].includes(detail.retry), `${why}: ${JSON.stringify(detail)}`);
+    seen.add(`${detail.sent} ${detail.retry}`);
+  };
+  const cases = {
+    ...STOPPED,
+    'unknown version': [(o) => o.setPlan({ version: 0 })],
+    'old version': [(o) => o.setPlan({ version: 1 })],
+    'cannot note it': [(o) => { rmSync(o.at('state/bridge-launched.log'), { force: true }); mkdirSync(o.at('state/bridge-launched.log')); }],
+    'no receipt': [(o) => o.setPlan({ raw: '', journal: false })],
+    'a copy': [(o) => o.setPlan({ journal: false, receipt: { ok: true, op: 'say', op_id: '$id', session_id: 'b', copy: true, sent: true, final: {} } })],
+    'timed out': [(o) => { o.setPlan({ sleep: 400 }); o.cfg.cliWaitMs = 100; }],
+    busy: [(o) => { o.live.agents = [{ session_id: SID, source: 'claude-code', cwd: o.at('root/app'), parent: null, group: 'working' }]; o.setPlan({ raw: '', journal: false }); }],
+  };
+  for (const op of MESSAGES) {
+    for (const [why, [set, args = {}]] of Object.entries(cases)) {
+      for (const id of ['new', 'ran', 'begun', ...(op === 'say' && why !== 'cannot note it' ? ['none'] : [])]) { // without an id nothing is noted
+        const o = office();
+        if (id === 'ran') writeFileSync(o.at('state/bridge-launched.log'), `\n+${OP1}\n`);
+        if (id === 'begun') writeFileSync(o.at('state/ops.jsonl'), jl([{ op_id: OP1, kind: op, phase: 'begin' }]));
+        set(o);
+        check(await o.ask(op, argsFor(op, { ...args, ...(id === 'none' && { client_id: undefined }) })), `${op}, ${why}, id ${id}`);
+      }
+    }
+  }
+  for (const want of ['false new_op', 'false same_op', 'false never', 'null same_op', 'null never', 'null check']) assert.ok(seen.has(want), `${want} among ${[...seen]}`);
+});
+
+test('a message receipt that contradicts itself is corrected wherever it shows, and logged', async () => {
+  // An older or broken CLI may write one; its log keeps it for good, so the
+  // replay and the lookup say it again.
+  const final = { run: 'idle' };
+  for (const op of MESSAGES) {
+    for (const [sent, retry] of [true, null, false, undefined, 'false', 0].flatMap((x) => MAY.false.map((y) => [x, y]))) {
+      const receipt = { ok: false, op, op_id: '$id', task: 17, session_id: SID, code: 'wake_failed', error: 'x', retry, final, ...(sent !== undefined && { sent }) };
+      const kept = sent === undefined || (MAY[sent === true || sent === false ? sent : null]).includes(retry);
+      const o = office({ receipt });
+      const want = { ...receipt, op_id: OP1, retry: kept ? retry : 'check' };
+      let replies;
+      const lines = await errorLines(async () => {
+        replies = [(await o.ask(op, argsFor(op))).detail, (await o.ask(op, argsFor(op))).detail, (await o.ask('op', { client_id: OP1, session_id: SID })).data.receipt];
+      });
+      assert.deepEqual(replies, [want, { ...want, replayed: true }, want], `${op} ${JSON.stringify(sent)} ${retry}`);
+      assert.equal(lines.length, kept ? 0 : 3, 'one line each');
+      for (const l of lines) assert.ok(l.includes(OP1) && l.includes(retry) && !l.includes('\n'), l);
+    }
+  }
+  // A success too, remembered or not, and none gets a `retry` it did not have.
+  await errorLines(async () => {
+    for (const [extra, want] of [[{ sent: true, retry: 'new_op' }, 'check'], [{ sent: true }, undefined], [{ retry: 'new_op' }, 'new_op'], [{ sent: false, queued: true, retry: 'new_op' }, 'new_op']]) {
+      const o = office({ receipt: { ok: true, op: 'say', op_id: '$id', session_id: SID, final, ...extra } });
+      for (let i = 0; i < 2; i++) assert.equal((await o.ask('say', argsFor('say'))).data.retry, want);
+      assert.equal((await o.ask('op', { client_id: OP1 })).data.receipt.retry, want);
+    }
+    // Other operations send no message: theirs are left alone.
+    const o = office({ receipt: { ok: false, op: 'stop', op_id: '$id', session_id: SID, code: 'busy', error: 'x', retry: 'new_op', sent: null, final } });
+    assert.equal((await o.ask('stop', argsFor('stop'))).detail.retry, 'new_op');
+    assert.equal((await o.ask('op', { client_id: OP1 })).data.receipt.retry, 'new_op');
+  });
 });
 
 test('a message still being handled elsewhere is not called unsent', async () => {

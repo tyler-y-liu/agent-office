@@ -892,6 +892,17 @@ function track(id) {
   };
 }
 
+// The page offers to send again on `new_op`. That must never stand beside a
+// message that was sent, or may have been, whoever wrote the two: a CLI that
+// contradicts itself would have it sent twice. Once sent, there is nothing to
+// ask again under the same id either. Receipts with no `sent` stay as they are.
+export function noResend(r, id) {
+  if (r.sent === undefined || r.sent === false || (r.op != null && !WITH_TEXT.has(r.op))) return r;
+  if (r.retry !== 'new_op' && !(r.sent === true && r.retry === 'same_op')) return r;
+  console.error(`bridge: ${r.op || 'receipt'} ${id || '-'} has retry ${r.retry} but was ${r.sent === true ? '' : 'maybe '}sent; answered check`);
+  return { ...r, retry: 'check' };
+}
+
 // Which ids a message was handed to the CLI under, kept on disk: after a
 // restart, a request refused before the CLI starts may be a retry of one that
 // ran. The CLI's log cannot answer for it: the old one keeps none, and the new
@@ -1006,14 +1017,15 @@ async function mutate(op, args, ctx) {
         throw e;
       }
     });
-    return hideOther(r, ctx);
+    return noResend(hideOther(r, ctx), valid && id);
   } catch (e) {
     const known = asRefusal(op, args, e);
     // Judged on every reply, remembered ones too: what is allowed can change.
-    const d = { ...hideOther(known.detail, ctx) };
+    let d = { ...hideOther(known.detail, ctx) };
     // For a message, whether it was sent: no only when nothing can have been
     // started for it, under this id or now. Anything else is not known.
     if (WITH_TEXT.has(op) && !known.fromCli) d.sent = !launched && neverLaunched(cfg, valid && id) ? false : null;
+    d = noResend(d, valid && id);
     throw new Refusal(op, args, d.code, d.error, d.retry, d);
   } finally { release(); }
 }
@@ -1049,7 +1061,7 @@ async function queryOp(args, ctx) {
   const row = rec.session_id && ctx.ledger().find((x) => x.session_id === rec.session_id);
   if (args.session_id != null && rec.session_id !== args.session_id) no('bad_request', '这个编号不是这个会话的操作');
   if (!allowedDir(row ? row.dir : rec.dir, roots, exclude)) no('unsupported', '这次操作的会话不在可派活的仓库里');
-  return { op_id: id, state: r.state, receipt: hideOther(queued ? waitingFor(rec) : rec, ctx), ...queued };
+  return { op_id: id, state: r.state, receipt: noResend(hideOther(queued ? waitingFor(rec) : rec, ctx), id), ...queued };
 }
 
 // The name DSH's plugin gives a session's log (`task_log` in tasks/mod.rs).
