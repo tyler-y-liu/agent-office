@@ -210,7 +210,7 @@ All settings are environment variables. The three summary variables and `AGENT_O
 | `AGENT_OFFICE_THEME` | Theme: `harbour` (default) or `paper`, plus pixtuoid's `normal`, `cyberpunk`, `dracula`, `tokyo-night`, `catppuccin` and `gruvbox` |
 | `AGENT_OFFICE_UTC_OFFSET` | Time zone for the sky, lunch, overtime and holidays, in seconds (default `28800`, Hong Kong) |
 | `AGENT_OFFICE_WEATHER=hko` | Weather and typhoon signals from the Hong Kong Observatory's open data (one request every 10 minutes; sends nothing of yours) |
-| `AGENT_OFFICE_SOCKET` | Hook socket path (default `/tmp/agent-office-<uid>/agent-office.sock`) |
+| `AGENT_OFFICE_SOCKET` | Hook socket path (default `/tmp/agent-office-<uid>/agent-office.sock`). Setting it also moves the dispatch ledger, operation journal, events and snapshot beside the socket (default `~/.config/agent-office/state/`) |
 | `AGENT_OFFICE_DEBUG=<file>` | Append every summary result to this file |
 
 ## Privacy

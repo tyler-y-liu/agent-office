@@ -1,31 +1,72 @@
-//! The office as one JSON file beside the hook socket, for the remote bridge
+//! The office as one JSON file in the state directory, for the remote bridge
 //! (`remote/bridge.mjs`) to carry to the web page. Written only when what it
 //! says changes, so the bridge uploads news, not the panel's ticking clock.
+//!
+//! [`Office`] keeps it, off the window's thread: it asks `claude` about its
+//! sessions, reads what the hosts recorded, tells what is new
+//! ([`crate::events`]) and has queued messages sent. The window only leaves
+//! what it sees there and takes the latest answer back.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pixtuoid_core::{AgentId, SceneState};
+use pixtuoid_core::{ActivityState, AgentId, AgentSlot, SceneState};
 use serde::Serialize;
+use serde_json::Value;
 
+use crate::claude_cli::{self, Field, Session};
+use crate::claude_state::{self, Known, Takes, Text, Turn, Wait};
+use crate::control::{BlockedBy, Code, Other};
+use crate::events::{Failure, Log, Look, Observation, Phase, Process, Tracked};
 use crate::panel::{self, Group};
-use crate::tasks::{TaskViews, extract::TodoState};
+use crate::store::{
+    Action, Ask, LedgerRow, OpKind, OpPhase, OpRow, OpRun, OpState, Outcome, QueuedMessage,
+    RunState, SessionOps, StoppedBy, Store, Task, TaskGroup, WaitKind,
+};
+use crate::tasks::extract::{KEEP_REPLY, Tail, TodoState, Transcript};
+use crate::tasks::{Stuck, TaskView, TaskViews, stuck_at_work};
 
 /// How often the snapshot is rewritten when nothing changed; the bridge takes
 /// a file older than three of these for an office that is not running.
-pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
-pub fn state_path() -> PathBuf {
-    crate::events::state_dir().join("remote-state.json")
-}
+/// How often `claude` is asked: more while a task or a wait depends on it.
+const POLL_OFTEN: Duration = Duration::from_secs(10);
+const POLL_SELDOM: Duration = Duration::from_secs(60);
+const POLL_TIMEOUT: Duration = Duration::from_secs(5);
+/// An answer older than this changes nothing any more.
+const POLL_STALE: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Serialize, PartialEq)]
-pub struct Snapshot {
-    pub agents: Vec<Agent>,
-}
+const TICK: Duration = Duration::from_secs(1);
+/// The window looks every second. One that has not for this long is stuck or
+/// gone, and its snapshot must not be kept looking alive.
+const WINDOW_GONE: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Serialize, PartialEq)]
+/// The most archived tasks a snapshot lists.
+const ARCHIVED_MAX: usize = 50;
+/// How often an archived conversation is checked for having gone on.
+const ARCHIVED_EVERY: Duration = Duration::from_secs(60);
+/// How long one is still followed after it was archived: ending a task stops
+/// it first, and an answer about that can take a while to come.
+const ARCHIVED_AFTER: u64 = 60;
+
+/// How long a delivery is expected to take. Past it only the waiting is said
+/// to be over: stopping it could cut off a stop or a wake part way.
+const DELIVER_WAIT: Duration = Duration::from_secs(120);
+/// How often a message is tried again: one that looks ready, and one whose
+/// session looks the same as when it last had to wait.
+const DELIVER_READY: Duration = Duration::from_secs(10);
+const DELIVER_AGAIN: Duration = Duration::from_secs(60);
+
+// ── what the window sees ─────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Agent {
     /// The host's own session id: what `--resume` and the transcript take.
     pub session_id: String,
@@ -44,16 +85,74 @@ pub struct Agent {
     pub line: Option<String>,
     pub outcome: Option<String>,
     pub todos: Vec<Todo>,
+    /// Its task's number, when it was dispatched and has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_ref: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Todo {
     pub state: &'static str,
     pub text: String,
 }
 
+/// How many of each were left out.
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct Truncated {
+    pub agents: usize,
+    pub ended: usize,
+    pub archived: usize,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Snapshot {
+    pub agents: Vec<Agent>,
+    pub tasks: Vec<Task>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<Truncated>,
+}
+
+/// What the hooks last said a session is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hook {
+    Idle,
+    Running,
+    Waiting(Option<String>),
+}
+
+/// What the window knows about one top-level session and no file says.
+#[derive(Debug, Clone)]
+struct Fact {
+    hook: Hook,
+    hook_at: SystemTime,
+    stuck: Option<Stuck>,
+    group: TaskGroup,
+    claude: bool,
+    /// The reply its summary calls a question, on one line.
+    asks: Option<String>,
+    summarizing: bool,
+}
+
+/// What the window saw at one moment.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    at: Instant,
+    agents: Vec<Agent>,
+    facts: HashMap<String, Fact>,
+    waiting: bool,
+}
+
 fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn unix_ms(t: SystemTime) -> u64 {
+    let ms = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
 fn group_id(g: Group) -> &'static str {
@@ -66,12 +165,88 @@ fn group_id(g: Group) -> &'static str {
     }
 }
 
-pub fn snapshot(
+fn task_group(g: Group) -> TaskGroup {
+    match g {
+        Group::Waiting => TaskGroup::Waiting,
+        Group::Stuck => TaskGroup::Stuck,
+        Group::Done => TaskGroup::Done,
+        Group::Working => TaskGroup::Working,
+        Group::Idle => TaskGroup::Idle,
+    }
+}
+
+/// `status` without the time at its end (`5s`, `12m`, `1h09m`, `3h`): the
+/// page counts for itself, and a changing clock is not a changed office.
+fn strip_clock(status: &str) -> String {
+    let status = status.trim_end();
+    match status.rsplit_once(' ') {
+        Some((head, tail)) if clock_token(tail) => head.to_owned(),
+        _ => status.to_owned(),
+    }
+}
+
+fn clock_token(s: &str) -> bool {
+    let count = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match s.split_once('h') {
+        Some((h, "")) => count(h),
+        Some((h, m)) => count(h) && m.strip_suffix('m').is_some_and(count),
+        None => s.strip_suffix(['s', 'm']).is_some_and(count),
+    }
+}
+
+/// What the window leaves for [`Office`]. `raw` is the scene as the hooks have
+/// it, `scene` the same as the panel lists it.
+pub fn seen(
+    raw: &SceneState,
+    scene: &SceneState,
+    views: &TaskViews,
+    read: &HashMap<AgentId, SystemTime>,
+    now: SystemTime,
+) -> Seen {
+    let mut facts = HashMap::new();
+    for slot in raw.agents.values() {
+        // A subagent can carry its parent's session id.
+        if slot.parent_id.is_none() && slot.exiting_at.is_none() {
+            let live = scene.agents.get(&slot.agent_id).unwrap_or(slot);
+            let fact = fact(slot, live, views.get(&slot.agent_id), now);
+            facts.insert(slot.session_id.to_string(), fact);
+        }
+    }
+    let agents = agents(scene, views, read, now);
+    Seen {
+        at: Instant::now(),
+        waiting: agents.iter().any(|a| a.group == "waiting"),
+        agents,
+        facts,
+    }
+}
+
+fn fact(raw: &AgentSlot, live: &AgentSlot, view: Option<&TaskView>, now: SystemTime) -> Fact {
+    Fact {
+        hook: match &raw.state {
+            ActivityState::Idle => Hook::Idle,
+            ActivityState::Running { .. } => Hook::Running,
+            ActivityState::RequiresAction { reason } => {
+                Hook::Waiting(reason.as_deref().map(str::to_owned))
+            }
+        },
+        hook_at: raw.last_event_at.max(raw.state_started_at),
+        stuck: stuck_at_work(live, view),
+        group: task_group(Group::of(live, view, now, false)),
+        claude: &*raw.source == crate::pipeline::CC_SOURCE,
+        asks: view
+            .filter(|v| v.summary_asks())
+            .and_then(|v| v.reply.clone()),
+        summarizing: view.is_some_and(|v| v.summarizing),
+    }
+}
+
+fn agents(
     scene: &SceneState,
     views: &TaskViews,
     seen: &HashMap<AgentId, SystemTime>,
     now: SystemTime,
-) -> Snapshot {
+) -> Vec<Agent> {
     let mut agents: Vec<Agent> = scene
         .agents
         .values()
@@ -79,6 +254,7 @@ pub fn snapshot(
             let view = views.get(&slot.agent_id);
             let read = panel::read_since_idle(slot, seen);
             let (status, _) = panel::status(slot, view, read, now);
+            let group = Group::of(slot, view, now, read);
             Agent {
                 session_id: slot.session_id.to_string(),
                 parent: slot
@@ -88,8 +264,8 @@ pub fn snapshot(
                 source: slot.source.to_string(),
                 label: slot.label.text().to_string(),
                 cwd: slot.cwd.display().to_string(),
-                group: group_id(Group::of(slot, view, now, read)),
-                status: crate::events::strip_clock(&status),
+                group: group_id(group),
+                status: strip_clock(&status),
                 since: unix(slot.state_started_at),
                 role: view.and_then(|v| v.role).map(|r| r.post().id),
                 line: view.and_then(|v| v.line.clone()),
@@ -109,22 +285,808 @@ pub fn snapshot(
                             .collect()
                     })
                     .unwrap_or_default(),
+                task_ref: None,
+                background: view.is_some_and(|v| v.background),
+                ask: view
+                    .filter(|_| group == Group::Waiting)
+                    .and_then(|v| v.ask.clone()),
             }
         })
         .collect();
     // A stable order, so an unchanged office writes the same bytes.
     agents.sort_by(|a, b| a.session_id.cmp(&b.session_id).then(a.label.cmp(&b.label)));
-    Snapshot { agents }
+    agents
+}
+
+// ── what `claude` says, put into the scene ───────────────────────────────
+
+/// What one session is drawn as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pose {
+    /// Waiting on a prompt, for this.
+    Prompt(String),
+    /// Its turn ended on a question to you.
+    Asks,
+    /// Waiting on nothing, at work or not.
+    Working,
+    Resting,
+}
+
+/// What `claude` said, as the window draws it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Calibration {
+    /// When it was asked: whatever a hook said later is newer.
+    at: Option<SystemTime>,
+    /// With when each last wrote anything.
+    poses: HashMap<String, (Pose, Option<SystemTime>)>,
+}
+
+/// `scene` with each Claude session waiting on you, or not, as `claude` says.
+/// The hooks say when a wait starts but not always when it ends, and after a
+/// restart they have not said anything.
+pub fn calibrate(scene: &Arc<SceneState>, cal: &Calibration, now: SystemTime) -> Arc<SceneState> {
+    let Some(at) = cal.at.filter(|at| fresh(*at, now)) else {
+        return Arc::clone(scene);
+    };
+    let mut changed: Vec<(AgentId, ActivityState, SystemTime)> = Vec::new();
+    for slot in scene.agents.values() {
+        if &*slot.source != crate::pipeline::CC_SOURCE
+            || slot.parent_id.is_some()
+            || slot.exiting_at.is_some()
+            || at <= slot.last_event_at.max(slot.state_started_at)
+        {
+            continue;
+        }
+        let Some((pose, wrote)) = cal.poses.get(&*slot.session_id) else {
+            continue;
+        };
+        let waits = matches!(slot.state, ActivityState::RequiresAction { .. });
+        let state = match pose {
+            // Its subagent's prompt is its own too, and already counted.
+            Pose::Prompt(_) if waits || child_waits(scene, slot.agent_id) => continue,
+            Pose::Prompt(reason) => ActivityState::RequiresAction {
+                reason: Some(reason.as_str().into()),
+            },
+            Pose::Asks if slot.state != ActivityState::Idle => ActivityState::Idle,
+            Pose::Resting if waits => ActivityState::Idle,
+            Pose::Working if waits => ActivityState::Running { item: None },
+            Pose::Asks | Pose::Resting | Pose::Working => continue,
+        };
+        // It wrote nothing while it waited, so that is when the wait began.
+        let since = match pose {
+            Pose::Working => slot.state_started_at,
+            _ => wrote.unwrap_or(slot.state_started_at),
+        };
+        changed.push((slot.agent_id, state, since));
+    }
+    if changed.is_empty() {
+        return Arc::clone(scene);
+    }
+    let mut drawn = (**scene).clone();
+    for (id, state, since) in changed {
+        if let Some(slot) = drawn.agents.get_mut(&id) {
+            (slot.state, slot.state_started_at) = (state, since);
+        }
+    }
+    Arc::new(drawn)
+}
+
+fn child_waits(scene: &SceneState, parent: AgentId) -> bool {
+    scene.agents.values().any(|s| {
+        s.parent_id == Some(parent) && matches!(s.state, ActivityState::RequiresAction { .. })
+    })
+}
+
+fn fresh(at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(at).map_or(true, |age| age <= POLL_STALE)
+}
+
+fn pose(phase: &claude_state::Phase, session: &Session, turn: &Turn) -> Option<Pose> {
+    Some(match phase {
+        claude_state::Phase::Unknown => return None,
+        claude_state::Phase::Waiting(Wait::Input) => {
+            Pose::Prompt(match (&turn.ask, &session.waiting_for) {
+                (Some(ask), _) if !ask.questions.is_empty() => ask.questions[0].question.clone(),
+                (_, Field::Is(what)) if what.contains("permission") => "permission".into(),
+                // The panel words these two reasons itself.
+                _ => "waiting for your input".into(),
+            })
+        }
+        claude_state::Phase::Waiting(Wait::Attention(text)) => Pose::Prompt(crate::tr!(
+            "需要你处理：{}",
+            "Needs you: {}",
+            crate::text::one_line(&text.text)
+        )),
+        claude_state::Phase::Waiting(Wait::Question(_)) => Pose::Asks,
+        claude_state::Phase::Working => Pose::Working,
+        claude_state::Phase::TurnDone
+        | claude_state::Phase::Stopped
+        | claude_state::Phase::Crashed => Pose::Resting,
+    })
+}
+
+// ── each host's session, as one look ─────────────────────────────────────
+
+/// Whether a message could be sent to a session now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Free {
+    Yes,
+    /// Not yet: it can be queued.
+    Later,
+    /// Nor queued: it is not known whether there is a session.
+    No,
+}
+
+/// One session as its host has it now.
+#[derive(Debug, Clone, PartialEq)]
+struct Live {
+    obs: Observation,
+    run: RunState,
+    background: bool,
+    free: Free,
+    stoppable: bool,
+    /// Waiting with its process gone. A message stops it first, as a redirect
+    /// does, so both are offered.
+    asleep: bool,
+    /// Whether a stop could go on to a redirect. With no process to ask, a
+    /// command may still be at work that the stop would leave behind.
+    redirectable: bool,
+    /// Whether ending it can be offered: never for one open on the Mac.
+    closable: bool,
+    /// At work, which holds up the sessions related to it.
+    busy: bool,
+}
+
+impl Live {
+    fn unknown() -> Self {
+        Self {
+            obs: Observation::default(),
+            run: RunState::Unknown,
+            background: false,
+            free: Free::No,
+            stoppable: false,
+            asleep: false,
+            redirectable: false,
+            closable: false,
+            busy: false,
+        }
+    }
+}
+
+/// Everything a Claude session is judged from.
+struct ClaudeLook<'a> {
+    session: &'a Session,
+    turn: &'a Turn,
+    phase: claude_state::Phase,
+    polled: SystemTime,
+    fact: Option<&'a Fact>,
+    ops: &'a SessionOps,
+    /// The session's own rows.
+    rows: &'a [&'a OpRow],
+}
+
+/// What made a session `stopped`.
+#[derive(Debug, PartialEq, Eq)]
+enum StopCause<'a> {
+    Remote,
+    Local,
+    /// A `say`, to wake it again with the message, which then failed. It was
+    /// like this before.
+    Say(&'a crate::store::StopSnapshot),
+}
+
+fn stop_cause<'a>(look: &ClaudeLook<'a>) -> StopCause<'a> {
+    let last = look
+        .rows
+        .iter()
+        .rev()
+        .find_map(|r| Some((*r, r.before.as_ref()?)));
+    let Some((begin, before)) = last.filter(|_| look.ops.before_stop.is_some()) else {
+        return StopCause::Local;
+    };
+    let (_, over) = span(look.rows, look.ops, &begin.op_id);
+    let spoke = look
+        .turn
+        .turn_key
+        .as_deref()
+        .and_then(|k| k.parse::<u64>().ok());
+    if spoke.is_some_and(|ms| ms / 1000 > over) {
+        // Someone took it up again since, and it was stopped after that.
+        return StopCause::Local;
+    }
+    match begin.kind {
+        OpKind::Say => StopCause::Say(before),
+        _ => StopCause::Remote,
+    }
+}
+
+/// When an operation began and was over. One cut off part way may have gone
+/// on for a while after its last word.
+fn span(rows: &[&OpRow], ops: &SessionOps, op_id: &str) -> (u64, u64) {
+    let times = || rows.iter().filter(|r| r.op_id == op_id).map(|r| r.at);
+    let grace = if ops.unfinished.iter().any(|id| id == op_id) {
+        60
+    } else {
+        0
+    };
+    (
+        times().min().unwrap_or(0),
+        times().max().unwrap_or(0) + grace,
+    )
+}
+
+fn last_op(rows: &[&OpRow]) -> u64 {
+    rows.iter()
+        .filter(|r| r.phase != OpPhase::Queued)
+        .map(|r| r.at)
+        .max()
+        .unwrap_or(0)
+}
+
+fn is(field: &Field<String>, value: &str) -> bool {
+    matches!(field, Field::Is(v) if v == value)
+}
+
+fn attention(text: &claude_state::Text) -> Phase {
+    let needs = crate::i18n::t("需要你处理", "Needs you");
+    Phase::attention(&text.key, &format!("{needs}\n{}", text.text))
+}
+
+fn working(fact: Option<&Fact>) -> Phase {
+    match fact.and_then(|f| f.stuck) {
+        Some(stuck) => Phase::Stuck {
+            key: match stuck {
+                Stuck::Failing(_) => "failing",
+                Stuck::Quiet(_) => "quiet",
+            }
+            .into(),
+            text: stuck.describe(),
+        },
+        None => Phase::Working,
+    }
+}
+
+/// A turn that ended on `reply`, unless its summary calls that a question.
+fn finished(key: &str, reply: &str, fact: Option<&Fact>) -> Phase {
+    let line = crate::text::one_line(reply);
+    // The window's copy may be of the reply before this one, which this one
+    // can end like. It has the whole of any but a long one.
+    let same =
+        |said: &str| line == said || (said.chars().count() == KEEP_REPLY && line.ends_with(said));
+    if fact.and_then(|f| f.asks.as_deref()).is_some_and(same) {
+        Phase::question(key, reply)
+    } else {
+        Phase::done(key, reply)
+    }
+}
+
+fn claude_live(look: &ClaudeLook) -> Live {
+    let ClaudeLook {
+        session,
+        turn,
+        fact,
+        ..
+    } = *look;
+    let background_kind = session.kind == "background";
+    let wrote = turn.last_write.map(|ms| ms / 1000);
+    let reply = turn.reply.as_ref();
+    let said = reply.map_or("", |r| r.text.as_str());
+    let hook_newer = |f: &&Fact| f.hook_at > look.polled;
+    let contradicted = fact.filter(hook_newer).is_some_and(|f| {
+        let cli_waits = look.phase == claude_state::Phase::Waiting(Wait::Input);
+        cli_waits != matches!(f.hook, Hook::Waiting(_))
+            // A prompt, unlike the rest, is nowhere but in the hook.
+            && (cli_waits || !matches!(look.phase, claude_state::Phase::Waiting(_)))
+    });
+    let mut since = wrote;
+    let last_op = last_op(look.rows);
+    let phase = match &look.phase {
+        _ if contradicted => Phase::Unknown,
+        claude_state::Phase::Unknown => Phase::Unknown,
+        claude_state::Phase::Working => {
+            since = turn
+                .turn_key
+                .as_deref()
+                .and_then(|k| k.parse::<u64>().ok())
+                .map(|ms| ms / 1000);
+            working(fact)
+        }
+        claude_state::Phase::Waiting(Wait::Input) => input(session, turn),
+        claude_state::Phase::Waiting(Wait::Question(q)) => Phase::question(&q.key, &q.text),
+        claude_state::Phase::Waiting(Wait::Attention(text)) => attention(text),
+        claude_state::Phase::TurnDone => match reply {
+            Some(reply) => finished(&reply.key, &reply.text, fact),
+            None if turn.ended == Known::Yes && turn.turn_key.is_some() => Phase::done("", ""),
+            None => Phase::Unknown,
+        },
+        claude_state::Phase::Crashed => Phase::failed(&crate::tr!(
+            "进程异常退出，没有自动恢复。\n{}",
+            "Its process crashed and did not come back.\n{}",
+            said
+        )),
+        claude_state::Phase::Stopped => match stop_cause(look) {
+            StopCause::Remote => {
+                since = since.max(Some(last_op));
+                Phase::stopped(StoppedBy::Remote, said)
+            }
+            StopCause::Local => Phase::stopped(StoppedBy::Local, said),
+            StopCause::Say(before) => match (&turn.question, reply) {
+                (Some(q), _) if turn.ended == Known::Yes => Phase::question(&q.key, &q.text),
+                (_, Some(reply)) if before.state.as_deref() == Some("blocked") => attention(reply),
+                _ => Phase::Unknown,
+            },
+        },
+    };
+    let mid = is(&session.state, "working") || is(&session.state, "blocked");
+    let over = is(&session.state, "done") || is(&session.state, "stopped");
+    let process = match &session.pid {
+        Field::Is(pid) => Some(Process::At {
+            pid: *pid,
+            working: is(&session.state, "working"),
+        }),
+        Field::Missing if is(&session.state, "working") => Some(Process::Lost),
+        Field::Missing if over => Some(Process::Ended),
+        _ => None,
+    };
+    let free = match claude_state::takes(session, turn) {
+        _ if !background_kind || contradicted => Free::Later,
+        Takes::Now => Free::Yes,
+        Takes::Busy | Takes::Background | Takes::Waiting => Free::Later,
+    };
+    let asleep = session.pid == Field::Missing && is(&session.state, "blocked");
+    let run = match (&look.phase, &session.pid) {
+        _ if contradicted => RunState::Unknown,
+        (claude_state::Phase::Crashed, _) => RunState::Exited,
+        (claude_state::Phase::Stopped, _) => RunState::Stopped,
+        (claude_state::Phase::Unknown, _) => RunState::Unknown,
+        // Also when its last words are a question, as the CLI's receipts say.
+        (_, Field::Missing) if is(&session.state, "done") => RunState::Exited,
+        (_, Field::Missing | Field::Unreadable) => RunState::Unknown,
+        (claude_state::Phase::Waiting(Wait::Input), _) => RunState::Waiting,
+        (claude_state::Phase::Working, _) => RunState::Running,
+        _ if is(&session.status, "busy") => RunState::Running,
+        _ => RunState::Idle,
+    };
+    Live {
+        run,
+        background: session.pid != Field::Missing
+            && (turn.shells == Known::Yes || turn.agents_running == Known::Yes),
+        free,
+        stoppable: background_kind
+            && match session.pid {
+                Field::Is(_) => true,
+                Field::Missing => mid,
+                Field::Unreadable => false,
+            },
+        asleep,
+        redirectable: background_kind
+            && match session.pid {
+                Field::Is(_) => true,
+                Field::Missing => mid && turn.shells == Known::No,
+                Field::Unreadable => false,
+            },
+        closable: background_kind,
+        busy: is(&session.status, "busy") || look.phase == claude_state::Phase::Working,
+        obs: Observation {
+            turn_key: turn.turn_key.clone(),
+            phase,
+            since,
+            summarizing: fact.is_some_and(|f| f.summarizing),
+            asleep,
+            process,
+            last_op,
+        },
+    }
+}
+
+/// A session `claude` no longer lists. Its conversation, if it is still
+/// there, can be taken up again. Not listed says nothing about how it
+/// ended.
+fn unlisted(turn: &Turn, ops: &SessionOps) -> (Live, Option<bool>) {
+    let live = Live {
+        free: match turn.transcript_at {
+            Some(_) => Free::Yes,
+            None => Free::No,
+        },
+        closable: true,
+        obs: Observation {
+            turn_key: turn.turn_key.clone(),
+            ..Observation::default()
+        },
+        ..Live::unknown()
+    };
+    (live, Some(claude_state::resumes_agents(ops, None, turn)))
+}
+
+/// Waiting on something only the Mac can answer.
+fn input(session: &Session, turn: &Turn) -> Phase {
+    if let Some(ask) = &turn.ask {
+        let text: Vec<&str> = ask.questions.iter().map(|q| q.question.as_str()).collect();
+        return Phase::Waiting {
+            key: format!("ask:{}", ask.id),
+            wait: WaitKind::Prompt,
+            text: text.join("\n"),
+            ask: Some(ask.clone()),
+        };
+    }
+    let what = match &session.waiting_for {
+        Field::Is(what) => what.as_str(),
+        Field::Missing | Field::Unreadable => "",
+    };
+    let tool = turn.tool.as_deref().unwrap_or_default();
+    prompt(what, tool)
+}
+
+fn prompt(what: &str, tool: &str) -> Phase {
+    let shown = if tool.is_empty() { what } else { tool };
+    Phase::Waiting {
+        key: format!("input:{what}:{tool}"),
+        wait: WaitKind::Prompt,
+        text: if shown.is_empty() {
+            crate::i18n::t("等你在 Mac 上确认", "Waiting for you on the Mac").to_owned()
+        } else {
+            crate::tr!(
+                "等你在 Mac 上确认：{}",
+                "Waiting for you on the Mac: {}",
+                shown
+            )
+        },
+        ask: None,
+    }
+}
+
+/// What a host that keeps no state of its own ended a turn on.
+fn replied(reply: &str, fact: Option<&Fact>) -> Phase {
+    match claude_state::question_in(reply) {
+        Some(question) => Phase::question(&Text::new(question).key, question),
+        None => finished(&Text::new(reply).key, reply, fact),
+    }
+}
+
+/// How one run of cursor-agent ended, from its own output.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CursorEnd {
+    /// Its `result` line: whether it failed, and what it said.
+    result: Option<(bool, String)>,
+    /// The last line that is no event, which is where an error is.
+    stray: String,
+}
+
+/// Reads what a growing log gained, from where one run's output begins.
+#[derive(Debug)]
+struct CursorLog {
+    op_id: String,
+    offset: u64,
+    partial: Vec<u8>,
+    end: CursorEnd,
+}
+
+impl CursorLog {
+    fn new(op_id: &str, from: u64) -> Self {
+        Self {
+            op_id: op_id.to_owned(),
+            offset: from,
+            partial: Vec::new(),
+            end: CursorEnd::default(),
+        }
+    }
+
+    fn poll(&mut self, path: &Path) -> io::Result<()> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len < self.offset {
+            return Err(io::Error::other("日志比这一轮的开头还短"));
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut more = Vec::new();
+        file.take(len - self.offset).read_to_end(&mut more)?;
+        self.offset += more.len() as u64;
+        self.partial.extend_from_slice(&more);
+        let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else {
+            return Ok(());
+        };
+        let rest = self.partial.split_off(end + 1);
+        let lines = std::mem::replace(&mut self.partial, rest);
+        for line in lines.split(|b| *b == b'\n') {
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<Value>(line) {
+                Ok(v) if v["type"] == "result" => {
+                    let said = v["result"].as_str().unwrap_or_default().to_owned();
+                    // Anything but a plain "no error" is not a success.
+                    self.end.result = Some((v["is_error"] != false, said));
+                }
+                Ok(v) if v.is_object() => {}
+                _ => {
+                    let line = crate::text::one_line(&String::from_utf8_lossy(line));
+                    self.end.stray = line.chars().take(300).collect();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `run` is the last one recorded, `alive` whether its process still is. Its
+/// process must be looked at before its log is read: the other way round, one
+/// that says its last word in between would count as a crash.
+fn cursor_live(
+    op_id: &str,
+    end: &CursorEnd,
+    alive: bool,
+    rows: &[&OpRow],
+    fact: Option<&Fact>,
+) -> Live {
+    let started = rows.iter().rposition(|r| r.run.is_some());
+    let stopped = rows[started.map_or(0, |i| i + 1)..].iter().find(|r| {
+        matches!(r.kind, OpKind::Stop | OpKind::Finish | OpKind::Redirect) && r.before.is_some()
+    });
+    let mut since = None;
+    let phase = match &end.result {
+        Some((false, said)) => replied(said, fact),
+        Some((true, said)) => Phase::failed(&crate::tr!(
+            "Cursor 报告这一轮失败。\n{}",
+            "Cursor reported a failed turn.\n{}",
+            said
+        )),
+        None if alive => working(fact),
+        None => match stopped {
+            Some(stop) => {
+                since = Some(stop.at);
+                Phase::stopped(StoppedBy::Remote, "")
+            }
+            None => Phase::failed(&crate::tr!(
+                "进程退出了，没有给出结果。\n{}",
+                "Its process exited without a result.\n{}",
+                end.stray
+            )),
+        },
+    };
+    Live {
+        run: match (&phase, alive) {
+            (_, true) => RunState::Running,
+            (
+                Phase::Finished {
+                    outcome: Outcome::Stopped,
+                    ..
+                },
+                false,
+            ) => RunState::Stopped,
+            (_, false) => RunState::Exited,
+        },
+        background: false,
+        free: if alive { Free::Later } else { Free::Yes },
+        stoppable: alive,
+        asleep: false,
+        redirectable: alive,
+        closable: true,
+        busy: alive,
+        obs: Observation {
+            turn_key: Some(op_id.to_owned()),
+            phase,
+            since,
+            summarizing: fact.is_some_and(|f| f.summarizing),
+            asleep: false,
+            process: None,
+            last_op: last_op(rows),
+        },
+    }
+}
+
+/// A DSH session, from its plugin's log. The log says how a turn ended; only
+/// the window knows of a question DSH itself is asking.
+fn dsh_live(t: &Transcript, rows: &[&OpRow], ops: &SessionOps, fact: Option<&Fact>) -> Live {
+    let turn_key = t.turn_started.map(|at| unix_ms(at).to_string());
+    let began = t.turn_started.map(unix);
+    let said = t.reply_text.as_deref().unwrap_or_default();
+    let ended = t.turn_end.as_ref();
+    let ended_at = ended.and_then(|e| e.at);
+    let since = ended_at.map(unix).or(began);
+    // A turn begun after that one: its first line is not written yet.
+    let again =
+        ended_at.is_some_and(|at| fact.is_some_and(|f| f.hook == Hook::Running && f.hook_at > at));
+    let remote = |at: SystemTime| {
+        let at = unix(at);
+        rows.iter().any(|row| {
+            let (began, over) = span(rows, ops, &row.op_id);
+            matches!(row.kind, OpKind::Stop | OpKind::Finish | OpKind::Redirect)
+                && (began..=over + 1).contains(&at)
+        })
+    };
+    let phase = match ended.map(|e| (e.reason.as_str(), e.cause.as_deref())) {
+        _ if again => Phase::Unknown,
+        Some(("completed", _)) => replied(said, fact),
+        Some(("max-tokens", _)) => Phase::done(
+            &Text::new(said).key,
+            &crate::tr!(
+                "{}\n\n（输出达到长度上限，被截断了）",
+                "{}\n\n(The output hit its length limit and was cut off.)",
+                said
+            ),
+        ),
+        // Its Host went away under it: nobody stopped it.
+        Some(("aborted", cause)) if cause.is_none_or(|c| c == "user") => {
+            let by = if ended_at.is_some_and(remote) {
+                StoppedBy::Remote
+            } else {
+                StoppedBy::Local
+            };
+            Phase::stopped(by, said)
+        }
+        Some((reason, cause)) => Phase::failed(&crate::tr!(
+            "这一轮异常结束（{}）。\n{}",
+            "The turn ended abnormally ({}).\n{}",
+            cause.unwrap_or(reason),
+            said
+        )),
+        None => match fact.map(|f| &f.hook) {
+            Some(Hook::Waiting(reason)) => prompt(reason.as_deref().unwrap_or_default(), ""),
+            Some(Hook::Running) => working(fact),
+            Some(Hook::Idle) | None => Phase::Unknown,
+        },
+    };
+    let busy = matches!(phase, Phase::Working | Phase::Stuck { .. });
+    let asking = matches!(
+        phase,
+        Phase::Waiting {
+            wait: WaitKind::Prompt,
+            ..
+        }
+    );
+    Live {
+        run: match &phase {
+            Phase::Unknown => RunState::Unknown,
+            _ if busy => RunState::Running,
+            _ if asking => RunState::Waiting,
+            Phase::Finished {
+                outcome: Outcome::Stopped,
+                ..
+            } => RunState::Stopped,
+            _ => RunState::Idle,
+        },
+        background: false,
+        free: match &phase {
+            Phase::Unknown => Free::No,
+            _ if busy || asking => Free::Later,
+            _ => Free::Yes,
+        },
+        stoppable: busy || asking,
+        asleep: false,
+        redirectable: busy || asking,
+        closable: true,
+        busy,
+        obs: Observation {
+            turn_key,
+            phase,
+            since,
+            summarizing: fact.is_some_and(|f| f.summarizing),
+            asleep: false,
+            process: None,
+            last_op: last_op(rows),
+        },
+    }
+}
+
+// ── one task, put together ───────────────────────────────────────────────
+
+/// What the page may offer. Only a hint: every operation checks again.
+/// `resumes` offers a redirect beside the `say`, as that is refused until its
+/// owner accepts that subagents may come back.
+fn can(
+    live: &Live,
+    archived: bool,
+    queued: bool,
+    sibling_busy: bool,
+    resumes: bool,
+) -> Vec<Action> {
+    let free = match live.free {
+        Free::Yes if sibling_busy => Free::Later,
+        free => free,
+    };
+    let offers = [
+        // One message at a time: a second is refused whatever it comes with.
+        (Action::Say, free == Free::Yes && !queued),
+        (Action::Queue, free == Free::Later && !queued),
+        (Action::Stop, live.stoppable),
+        (
+            Action::Redirect,
+            live.redirectable && !sibling_busy && (free == Free::Later || resumes || live.asleep),
+        ),
+        (Action::Finish, live.closable && !archived),
+        (Action::Unarchive, archived),
+        (Action::Cancel, queued),
+    ];
+    offers
+        .into_iter()
+        .filter_map(|(action, offered)| offered.then_some(action))
+        .collect()
+}
+
+/// Whether two sessions are copies of one another, or of the same one.
+fn related(a: &LedgerRow, b: &LedgerRow) -> bool {
+    let family = |r: &LedgerRow, id: &str| r.session_id == id || r.lineage.iter().any(|l| l == id);
+    a.session_id != b.session_id
+        && (family(b, &a.session_id) || a.lineage.iter().any(|id| family(b, id)))
+}
+
+fn has_process(run: RunState) -> bool {
+    matches!(run, RunState::Running | RunState::Idle | RunState::Waiting)
+}
+
+/// Fill in what the files do not know. While its host cannot be asked, a task
+/// keeps what it was last known to be doing, and says so in `run`.
+fn fill(task: &mut Task, live: &Live, tracked: Option<&Tracked>, fact: Option<&Fact>, now: u64) {
+    task.run = live.run;
+    task.background = live.background;
+    let closed = task.archived && !has_process(live.run);
+    let Some(tracked) = tracked.filter(|t| t.phase != Phase::Unknown) else {
+        if let Some(fact) = fact.filter(|_| !closed) {
+            task.group = fact.group;
+        }
+        return;
+    };
+    task.turn = tracked.turn;
+    task.since = tracked.since;
+    task.text = tracked.text();
+    if closed {
+        // Its owner is done with it, whatever it still asks.
+        if let Phase::Finished { outcome, by, .. } = &tracked.phase {
+            (task.outcome, task.by) = (Some(*outcome), *by);
+        }
+        return;
+    }
+    let unread = now.saturating_sub(task.since) < pixtuoid_scene::waiting::DONE_WAITS_MS / 1000;
+    task.group = match &tracked.phase {
+        Phase::Unknown | Phase::Working => TaskGroup::Working,
+        Phase::Waiting { wait, ask, .. } => {
+            task.wait = Some(*wait);
+            task.ask.clone_from(ask);
+            TaskGroup::Waiting
+        }
+        Phase::Stuck { .. } => TaskGroup::Stuck,
+        Phase::Finished { outcome, by, .. } => {
+            (task.outcome, task.by) = (Some(*outcome), *by);
+            match outcome {
+                Outcome::Done if unread => TaskGroup::Done,
+                _ if has_process(live.run) => TaskGroup::Idle,
+                _ => TaskGroup::Ended,
+            }
+        }
+    };
+}
+
+/// `op_id` as a message that failed to reach its session, or may have. `None`
+/// when it was sent, whatever went wrong after, or was cancelled, and when whoever sent it directly was
+/// answered and nothing had been done to the session. `rows` are the session's,
+/// `receipt` how it ended if it did.
+fn failure(rows: &[&OpRow], op_id: &str, receipt: Option<Value>) -> Option<Failure> {
+    let mine = || rows.iter().filter(|r| r.op_id == op_id);
+    let queued = mine().any(|r| r.phase == OpPhase::Queued);
+    let stopped = mine().any(|r| r.before.is_some());
+    if let Some(receipt) = &receipt {
+        let cancelled = serde_json::to_value(Code::Cancelled).is_ok_and(|c| receipt["code"] == c);
+        let matters = queued || stopped || receipt["retry"] != "new_op";
+        if receipt["ok"] == true || receipt["sent"] == true || cancelled || !matters {
+            return None;
+        }
+    }
+    Some(Failure {
+        op_id: op_id.to_owned(),
+        queued,
+        receipt,
+        at: mine().map(|r| r.at).max()?,
+    })
 }
 
 /// Write `snap` unless it says what `last` already said. Returns the bytes
 /// now on disk, for the next call to compare against.
-pub fn write_if_changed(
-    path: &std::path::Path,
+fn write_if_changed(
+    path: &Path,
     snap: &Snapshot,
     last: Option<&str>,
-) -> std::io::Result<Option<String>> {
-    let body = serde_json::to_string(snap).map_err(std::io::Error::other)?;
+) -> io::Result<Option<String>> {
+    let body = serde_json::to_string(snap).map_err(io::Error::other)?;
     if last == Some(body.as_str()) {
         return Ok(None);
     }
@@ -133,32 +1095,2445 @@ pub fn write_if_changed(
     Ok(Some(body))
 }
 
+// ── sending what is queued ───────────────────────────────────────────────
+
+/// Which build of a program a path names.
+type Build = (u64, u64, SystemTime);
+
+fn build_of(path: &Path) -> io::Result<Build> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Ok((ino, meta.len(), meta.modified()?))
+}
+
+/// How every version before `--deliver` answers it. That is why it is an
+/// option of `say` and not a command: the program can be replaced by an older
+/// one at any moment, which opens a window on a command it does not know, but
+/// gives up on the first option of `say` it does not.
+const OLD_USAGE: &str = "用法：agent-office say --host claude|cursor";
+
+#[derive(Debug, PartialEq)]
+enum NoAnswer {
+    /// The program is this build, from before `--deliver`. Nothing was done.
+    TooOld(Build),
+    Failed(String),
+}
+
+impl From<String> for NoAnswer {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A file only this process can reach: a child can write to it whether or not
+/// anyone is left to read, which a pipe does not allow.
+fn unlinked_file() -> io::Result<File> {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("agent-office-out-{}-{n}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// Have `exe` send `op_id` if it is still queued, wait for it to end, and
+/// return the line it answered with. It is never killed, and in its own
+/// process group so that nothing that ends the window ends it: it may be
+/// between stopping a session and waking it.
+fn deliver(store: &Store, exe: &Path, op_id: &str) -> Result<Value, NoAnswer> {
+    // The journal was read a while ago, and a try before this one may have
+    // sent it without being able to say so.
+    match store.op_status(op_id) {
+        Ok((OpState::Queued, _)) => {}
+        Ok(_) => return Ok(serde_json::json!({ "ok": true, "queued": false })),
+        Err(e) => return Err(format!("查操作状态失败：{e}").into()),
+    }
+    let build = || build_of(exe).map_err(|e| format!("找不到 {}：{e}", exe.display()));
+    let before = build()?;
+    let file = || unlinked_file().map_err(|e| format!("准备输出文件失败：{e}"));
+    let (out, err) = (file()?, file()?);
+    let mut cmd = Command::new(exe);
+    cmd.args(["say", "--deliver", "--op-id", op_id])
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(|e| e.to_string())?)
+        .stderr(err.try_clone().map_err(|e| e.to_string())?);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
+    let start = Instant::now();
+    let mut late = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("等待失败：{e}"))? {
+            break status;
+        }
+        if !late && start.elapsed() >= DELIVER_WAIT {
+            late = true;
+            eprintln!("agent-office: 送达排队消息 {op_id} 超时，等它自己退出后再试");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let said = |mut file: File| {
+        let mut text = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut text))
+            .map(|_| String::from_utf8_lossy(&text).into_owned())
+            .map_err(|e| format!("读它的结果失败：{e}"))
+    };
+    let (out, err) = (said(out)?, said(err)?);
+    if let Ok(answer) = serde_json::from_str::<Value>(out.lines().last().unwrap_or_default())
+        && answer.is_object()
+    {
+        return Ok(answer);
+    }
+    if !status.success() && (out.contains(OLD_USAGE) || err.contains(OLD_USAGE)) {
+        // Replaced meanwhile, this says nothing about the one there now.
+        return Err(match build() {
+            Ok(after) if after == before => NoAnswer::TooOld(before),
+            _ => NoAnswer::Failed(format!("{} 正在更新", exe.display())),
+        });
+    }
+    Err(format!("没有给出结果（{status}）").into())
+}
+
+struct Delivered {
+    session_id: String,
+    op_id: String,
+    answer: Result<Value, NoAnswer>,
+}
+
+/// When a message was last tried, and how its session looked.
+struct Tried {
+    at: Instant,
+    looked: String,
+}
+
+struct Deliveries {
+    store: Store,
+    exe: PathBuf,
+    /// The build found to be too old. It is not run again until it changes.
+    too_old: Option<Build>,
+    /// The sessions with one running: a second would only wait for its locks.
+    out: HashSet<String>,
+    tried: HashMap<String, Tried>,
+    /// What each message was last found to wait for. Not kept: its queued
+    /// receipt says what that was at first.
+    blocked: HashMap<String, (BlockedBy, Option<Other>)>,
+    tx: mpsc::Sender<Delivered>,
+    rx: mpsc::Receiver<Delivered>,
+}
+
+impl Deliveries {
+    fn new(store: Store, exe: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            store,
+            exe,
+            too_old: None,
+            out: HashSet::new(),
+            tried: HashMap::new(),
+            blocked: HashMap::new(),
+            tx,
+            rx,
+        }
+    }
+
+    fn land(&mut self) {
+        while let Ok(done) = self.rx.try_recv() {
+            self.out.remove(&done.session_id);
+            let Delivered { op_id, answer, .. } = done;
+            match answer {
+                Ok(v) if v["queued"] == true => {
+                    if let Ok(by) = serde_json::from_value(v["blocked_by"].clone()) {
+                        let other = serde_json::from_value(v["other"].clone()).unwrap_or_default();
+                        self.blocked.insert(op_id, (by, other));
+                    }
+                }
+                // Its owner hears of it through the journal, which outlives
+                // this window.
+                Ok(v) => {
+                    if v["ok"] != true {
+                        eprintln!("agent-office: 排队消息 {op_id} 没送到：{}", v["code"]);
+                    }
+                }
+                Err(NoAnswer::TooOld(build)) => {
+                    let exe = self.exe.display();
+                    eprintln!("agent-office: {exe} 不支持排队送达，换成新版后再送");
+                    self.too_old = Some(build);
+                }
+                Err(NoAnswer::Failed(e)) => {
+                    eprintln!("agent-office: 送达排队消息 {op_id} 没有结果：{e}");
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, session_id: &str, op_id: &str, looked: String, ready: bool) {
+        let due = match self.tried.get(op_id) {
+            None => true,
+            Some(tried) if tried.at.elapsed() < Duration::from_secs(2) => false,
+            Some(tried) if tried.looked != looked => true,
+            Some(tried) if ready => tried.at.elapsed() >= DELIVER_READY,
+            Some(tried) => tried.at.elapsed() >= DELIVER_AGAIN,
+        };
+        let unchanged = |old| build_of(&self.exe).is_ok_and(|now| now == old);
+        if !due || self.too_old.is_some_and(unchanged) || !self.out.insert(session_id.to_owned()) {
+            return;
+        }
+        let at = Instant::now();
+        self.tried.insert(op_id.to_owned(), Tried { at, looked });
+        let (store, exe, tx) = (self.store.clone(), self.exe.clone(), self.tx.clone());
+        let (session_id, op_id) = (session_id.to_owned(), op_id.to_owned());
+        std::thread::spawn(move || {
+            let answer = deliver(&store, &exe, &op_id);
+            let _ = tx.send(Delivered {
+                session_id,
+                op_id,
+                answer,
+            });
+        });
+    }
+
+    fn forget_all_but(&mut self, waiting: &HashSet<String>) {
+        self.tried.retain(|op_id, _| waiting.contains(op_id));
+        self.blocked.retain(|op_id, _| waiting.contains(op_id));
+    }
+}
+
+// ── the background threads ───────────────────────────────────────────────
+
+/// One answer from `claude agents`, dated by when it was asked: whatever
+/// happened after that may not be in it.
+struct Poll {
+    at: SystemTime,
+    sessions: HashMap<String, Session>,
+}
+
+/// What the threads and the window pass each other. Held only to swap one
+/// value for another, so the window never waits for a thread's work.
+#[derive(Default)]
+struct Shared {
+    seen: Mutex<Option<Arc<Seen>>>,
+    cal: Mutex<Arc<Calibration>>,
+    poll: Mutex<Option<Arc<Poll>>>,
+    often: AtomicBool,
+    quit: AtomicBool,
+}
+
+/// The programs and folders outside the state directory, each a stand-in in a
+/// test.
+struct Outside {
+    claude: Box<dyn Fn() -> Option<PathBuf> + Send>,
+    exe: PathBuf,
+    dsh_logs: Option<PathBuf>,
+    inspect: Box<dyn Fn(&str, Option<&str>) -> Turn + Send>,
+    /// When a Claude conversation was last written to.
+    written: Box<dyn Fn(&str) -> Option<SystemTime> + Send>,
+}
+
+/// The window's end of it. Dropping it ends the threads.
+pub struct Office {
+    shared: Arc<Shared>,
+}
+
+impl Office {
+    pub fn start() -> Self {
+        // Looked for each time, so one that is gone only delays things.
+        Self::start_as(std::env::current_exe().unwrap_or_else(|_| "agent-office".into()))
+    }
+
+    /// `exe` is what sends queued messages.
+    fn start_as(exe: PathBuf) -> Self {
+        let outside = Outside {
+            claude: Box::new(crate::roles::claude_bin),
+            exe,
+            dsh_logs: crate::dsh::transcripts_dir(),
+            inspect: Box::new(claude_state::inspect),
+            written: Box::new(|session_id| {
+                let log = claude_cli::transcript(session_id)?;
+                std::fs::metadata(log).ok()?.modified().ok()
+            }),
+        };
+        Self::start_with(Store::from_env(), outside)
+    }
+
+    fn start_with(store: Store, outside: Outside) -> Self {
+        let shared = Arc::new(Shared::default());
+        let Outside {
+            claude,
+            exe,
+            dsh_logs,
+            inspect,
+            written,
+        } = outside;
+        let polls = Arc::clone(&shared);
+        std::thread::spawn(move || poll_claude(&polls, &*claude));
+        let mut desk = Desk::new(Arc::clone(&shared), store, exe, dsh_logs, inspect, written);
+        std::thread::spawn(move || {
+            while !desk.shared.quit.load(Ordering::Relaxed) {
+                desk.tick(SystemTime::now());
+                std::thread::sleep(TICK);
+            }
+        });
+        Self { shared }
+    }
+
+    /// One whose `claude` and delivery never answer, and whose conversations
+    /// take forever to read.
+    #[cfg(test)]
+    pub(crate) fn stuck(dir: &Path) -> Self {
+        let forever = || std::thread::sleep(Duration::from_secs(60 * 60));
+        let outside = Outside {
+            claude: Box::new(move || {
+                forever();
+                None
+            }),
+            exe: "/nonexistent/agent-office".into(),
+            dsh_logs: None,
+            inspect: Box::new(move |_, _| {
+                forever();
+                Turn::default()
+            }),
+            written: Box::new(|_| None),
+        };
+        Self::start_with(Store::at(dir), outside)
+    }
+
+    pub fn show(&self, seen: Seen) {
+        *lock(&self.shared.seen) = Some(Arc::new(seen));
+    }
+
+    pub fn calibration(&self) -> Arc<Calibration> {
+        Arc::clone(&lock(&self.shared.cal))
+    }
+}
+
+impl Drop for Office {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Keeps `shared.poll` current. A failed query leaves the last answer, which
+/// [`POLL_STALE`] then retires.
+fn poll_claude(shared: &Shared, claude: &dyn Fn() -> Option<PathBuf>) {
+    let mut failed = String::new();
+    while !shared.quit.load(Ordering::Relaxed) {
+        let start = Instant::now();
+        let at = SystemTime::now();
+        let listed = claude()
+            .ok_or_else(|| "找不到 claude 命令".to_owned())
+            .and_then(|bin| claude_cli::list(&bin, POLL_TIMEOUT));
+        match listed {
+            Ok(list) => {
+                failed.clear();
+                let sessions = list.into_iter().map(|s| (s.session_id.clone(), s));
+                *lock(&shared.poll) = Some(Arc::new(Poll {
+                    at,
+                    sessions: sessions.collect(),
+                }));
+            }
+            Err(e) if e != failed => {
+                eprintln!("agent-office: 查询 Claude 会话失败：{e}");
+                failed = e;
+            }
+            Err(_) => {}
+        }
+        let every = || match shared.often.load(Ordering::Relaxed) {
+            true => POLL_OFTEN,
+            false => POLL_SELDOM,
+        };
+        while start.elapsed() < every() && !shared.quit.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// A file read again only when it changed.
+struct Cached<T> {
+    stamp: Option<(Build, PathBuf)>,
+    value: Arc<Vec<T>>,
+}
+
+impl<T> Default for Cached<T> {
+    fn default() -> Self {
+        Self {
+            stamp: None,
+            value: Arc::default(),
+        }
+    }
+}
+
+impl<T> Cached<T> {
+    fn read(
+        &mut self,
+        path: PathBuf,
+        read: impl FnOnce() -> io::Result<Vec<T>>,
+    ) -> io::Result<Arc<Vec<T>>> {
+        // Taken first: a line added meanwhile is then read again, not missed.
+        let stamp = match build_of(&path) {
+            Ok(build) => Some((build, path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if stamp.is_none() || self.stamp != stamp {
+            self.value = Arc::new(read()?);
+            self.stamp = stamp;
+        }
+        Ok(Arc::clone(&self.value))
+    }
+}
+
+type Inspect = Box<dyn Fn(&str, Option<&str>) -> Turn + Send>;
+type Written = Box<dyn Fn(&str) -> Option<SystemTime> + Send>;
+
+/// Everything the worker thread keeps between ticks.
+struct Desk {
+    shared: Arc<Shared>,
+    store: Store,
+    dsh_logs: Option<PathBuf>,
+    inspect: Inspect,
+    written: Written,
+    ledger: Cached<LedgerRow>,
+    ops: Cached<OpRow>,
+    log: Option<Log>,
+    /// Operations that are over, and how they ended: `None` was cut off part
+    /// way. Neither changes again, and asking reads the whole journal.
+    over: HashMap<String, Option<Value>>,
+    /// The answer last worked from, and each conversation as it was then.
+    polled: Option<SystemTime>,
+    turns: HashMap<String, Turn>,
+    /// When each session was first answered without a process.
+    no_pid: HashMap<String, SystemTime>,
+    cursor: HashMap<String, CursorLog>,
+    dsh: HashMap<String, (Tail, Transcript)>,
+    /// When each archived conversation was last checked, and whether it had
+    /// been written to.
+    archived: HashMap<String, (Instant, bool)>,
+    deliveries: Deliveries,
+    tasks: Vec<Task>,
+    cut: usize,
+    last: Option<String>,
+    written_at: Option<Instant>,
+    /// What is failing: this runs every second.
+    reported: HashMap<&'static str, String>,
+}
+
+impl Desk {
+    fn new(
+        shared: Arc<Shared>,
+        store: Store,
+        exe: PathBuf,
+        dsh_logs: Option<PathBuf>,
+        inspect: Inspect,
+        written: Written,
+    ) -> Self {
+        Self {
+            deliveries: Deliveries::new(store.clone(), exe),
+            shared,
+            store,
+            dsh_logs,
+            inspect,
+            written,
+            ledger: Cached::default(),
+            ops: Cached::default(),
+            log: None,
+            over: HashMap::new(),
+            polled: None,
+            turns: HashMap::new(),
+            no_pid: HashMap::new(),
+            cursor: HashMap::new(),
+            dsh: HashMap::new(),
+            archived: HashMap::new(),
+            tasks: Vec::new(),
+            cut: 0,
+            last: None,
+            written_at: None,
+            reported: HashMap::new(),
+        }
+    }
+
+    /// Say that `what` failed, once until the reason changes.
+    fn report<T>(&mut self, what: &'static str, result: io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.reported.remove(what);
+                Some(value)
+            }
+            Err(e) => {
+                let e = e.to_string();
+                if self.reported.get(what) != Some(&e) {
+                    eprintln!("agent-office: {what}失败：{e}");
+                    self.reported.insert(what, e);
+                }
+                None
+            }
+        }
+    }
+
+    fn tick(&mut self, now: SystemTime) {
+        self.deliveries.land();
+        let seen = lock(&self.shared.seen).clone();
+        // Before the journal: a session it shows stopped then has the row of
+        // whatever stopped it.
+        let poll = lock(&self.shared.poll).clone();
+        let store = self.store.clone();
+        let ledger = self.ledger.read(store.ledger_path(), || store.ledger());
+        let ledger = self.report("读派活台账", ledger);
+        let ops = self.ops.read(store.ops_path(), || store.ops());
+        let ops = self.report("读操作日志", ops);
+        if let (Some(ledger), Some(ops)) = (ledger, ops) {
+            self.look_at_tasks(&ledger, &ops, poll.as_deref(), seen.as_deref(), now);
+        }
+        self.publish_calibration(poll.as_deref(), seen.as_deref(), now);
+        if let Some(seen) = seen.filter(|s| s.at.elapsed() < WINDOW_GONE) {
+            self.write_snapshot(&seen);
+        }
+    }
+
+    /// Take in a new answer: what is known of each session as of then.
+    fn take_poll(&mut self, poll: &Poll) {
+        if self.polled == Some(poll.at) {
+            return;
+        }
+        // Nobody looked in between, so "without a process all along" is not
+        // known any more.
+        if self.polled.is_some_and(|last| !fresh(last, poll.at)) {
+            self.no_pid.clear();
+        }
+        self.no_pid.retain(|id, _| {
+            poll.sessions
+                .get(id)
+                .is_some_and(|s| s.pid == Field::Missing)
+        });
+        for session in poll.sessions.values() {
+            if session.pid == Field::Missing {
+                self.no_pid
+                    .entry(session.session_id.clone())
+                    .or_insert(poll.at);
+            }
+        }
+        self.turns.clear();
+        self.polled = Some(poll.at);
+    }
+
+    /// A conversation as it is, read again every tick while it has a process
+    /// to add to it, and otherwise once per answer.
+    fn turn_of(&mut self, session_id: &str, session: Option<&Session>) -> Turn {
+        let grows = session.is_some_and(|s| s.pid != Field::Missing);
+        if !grows && let Some(turn) = self.turns.get(session_id) {
+            return turn.clone();
+        }
+        let short_id = session.and_then(|s| s.id.as_deref());
+        let turn = (self.inspect)(session_id, short_id);
+        self.turns.insert(session_id.to_owned(), turn.clone());
+        turn
+    }
+
+    fn phase_of(&self, session: &Session, turn: &Turn, poll: &Poll) -> claude_state::Phase {
+        let no_pid_for = self
+            .no_pid
+            .get(&session.session_id)
+            .map(|since| poll.at.duration_since(*since).unwrap_or_default());
+        claude_state::phase(session, turn, no_pid_for)
+    }
+
+    /// How `op_id` ended, `Some(None)` when it was cut off part way. `None`
+    /// while it is queued or under way, or that cannot be told.
+    fn outcome(&mut self, op_id: &str) -> Option<Option<Value>> {
+        if let Some(over) = self.over.get(op_id) {
+            return Some(over.clone());
+        }
+        let status = self.store.op_status(op_id);
+        let over = match self.report("查操作状态", status)? {
+            (OpState::Done, receipt) => receipt,
+            (OpState::Unknown, _) => None,
+            (OpState::None | OpState::Queued | OpState::Running, _) => return None,
+        };
+        self.over.insert(op_id.to_owned(), over.clone());
+        Some(over)
+    }
+
+    /// Whether an archived conversation may have gone on since.
+    fn went_on(&mut self, row: &LedgerRow, archived_at: u64) -> bool {
+        if let Some((at, went_on)) = self.archived.get(&row.session_id)
+            && at.elapsed() < ARCHIVED_EVERY
+        {
+            return *went_on;
+        }
+        let written = match row.host.as_str() {
+            "claude" => (self.written)(&row.session_id),
+            "dsh" => self
+                .dsh_log(row)
+                .and_then(|p| p.metadata().ok()?.modified().ok()),
+            // Only a run of ours goes on with it, and the journal has those.
+            _ => None,
+        };
+        let went_on = written.is_some_and(|at| unix(at) > archived_at);
+        let checked = (Instant::now(), went_on);
+        self.archived.insert(row.session_id.clone(), checked);
+        went_on
+    }
+
+    /// `name` in the state directory.
+    fn file(&self, name: &str) -> PathBuf {
+        self.store.ledger_path().with_file_name(name)
+    }
+
+    /// The whole text of a message still queued. `None` once it is gone, and
+    /// when it cannot be read: what was remembered of it is kept then.
+    fn queued_text(&self, op: &OpRow) -> Option<String> {
+        let body = self.file("queue").join(format!("{}.json", op.op_id));
+        let message: QueuedMessage = serde_json::from_slice(&std::fs::read(body).ok()?).ok()?;
+        Some(message.text)
+    }
+
+    fn dsh_log(&self, row: &LedgerRow) -> Option<PathBuf> {
+        Some(crate::tasks::task_log(
+            self.dsh_logs.as_ref()?,
+            &row.session_id,
+        ))
+    }
+
+    fn live(
+        &mut self,
+        row: &LedgerRow,
+        rows: &[&OpRow],
+        ops: &SessionOps,
+        poll: Option<&Poll>,
+        fact: Option<&Fact>,
+    ) -> (Live, Option<bool>) {
+        let unknown = (Live::unknown(), None);
+        match row.host.as_str() {
+            "claude" => {
+                let Some(poll) = poll else { return unknown };
+                // Asked before the last operation was over, so about a session
+                // that has changed since.
+                if unix(poll.at) <= last_op(rows) {
+                    let free = Free::Later;
+                    return (Live { free, ..unknown.0 }, None);
+                }
+                let Some(session) = poll.sessions.get(&row.session_id) else {
+                    let turn = self.turn_of(&row.session_id, None);
+                    return unlisted(&turn, ops);
+                };
+                let turn = self.turn_of(&row.session_id, Some(session));
+                let phase = self.phase_of(session, &turn, poll);
+                let resumes = claude_state::resumes_agents(ops, Some(session), &turn);
+                let live = claude_live(&ClaudeLook {
+                    session,
+                    turn: &turn,
+                    phase,
+                    polled: poll.at,
+                    fact,
+                    ops,
+                    rows,
+                });
+                (live, Some(resumes))
+            }
+            "cursor" => {
+                let run = rows.iter().rev().find_map(|r| Some((*r, r.run.as_ref()?)));
+                let Some((begin, run)) = run else {
+                    return unknown;
+                };
+                let alive = is_alive(run);
+                let path = self.file(&format!("cursor-{}.log", row.session_id));
+                let log = self
+                    .cursor
+                    .entry(row.session_id.clone())
+                    .or_insert_with(|| CursorLog::new(&begin.op_id, run.log_from));
+                if log.op_id != begin.op_id {
+                    *log = CursorLog::new(&begin.op_id, run.log_from);
+                }
+                let read = log.poll(&path);
+                let end = log.end.clone();
+                if self.report("读 Cursor 输出", read).is_none() {
+                    return unknown;
+                }
+                (cursor_live(&begin.op_id, &end, alive, rows, fact), None)
+            }
+            "dsh" => {
+                let Some(path) = self.dsh_log(row) else {
+                    return unknown;
+                };
+                let (tail, transcript) = self
+                    .dsh
+                    .entry(row.session_id.clone())
+                    .or_insert_with(|| (Tail::new(path), Transcript::default()));
+                match tail.poll(transcript) {
+                    Ok(_) => (dsh_live(transcript, rows, ops, fact), None),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => unknown,
+                    Err(e) => {
+                        self.report::<()>("读 DSH 记录", Err(e));
+                        unknown
+                    }
+                }
+            }
+            _ => unknown,
+        }
+    }
+
+    fn look_at_tasks(
+        &mut self,
+        ledger: &[LedgerRow],
+        all_ops: &[OpRow],
+        poll: Option<&Poll>,
+        seen: Option<&Seen>,
+        now: SystemTime,
+    ) {
+        if let Some(poll) = poll {
+            self.take_poll(poll);
+        }
+        let poll = poll.filter(|p| fresh(p.at, now));
+        let mut by_session: HashMap<&str, Vec<&OpRow>> = HashMap::new();
+        for op in all_ops {
+            if let Some(id) = &op.session_id {
+                by_session.entry(id).or_default().push(op);
+            }
+        }
+        let mut often = seen.is_some_and(|s| s.waiting);
+        let mut waiting = HashSet::new();
+        let mut lives = Vec::new();
+        let mut looks = Vec::new();
+        for row in ledger {
+            let rows = by_session.get(row.session_id.as_str());
+            let rows: &[&OpRow] = rows.map_or(&[], Vec::as_slice);
+            let ops = crate::store::session_ops(all_ops, &row.session_id);
+            let fact = seen.and_then(|s| s.facts.get(&row.session_id));
+            let mut task = Task::from_files(&self.store, row, ledger, all_ops);
+            let running = poll
+                .and_then(|p| p.sessions.get(&row.session_id))
+                .is_some_and(|s| s.pid != Field::Missing);
+            let closed = ops
+                .archived_at
+                .filter(|at| fact.is_none() && !running && at + ARCHIVED_AFTER < unix(now))
+                .is_some_and(|at| !self.went_on(row, at));
+            // One cut off part way is not: it would keep its session unknown
+            // for good. One that has ended since the journal was read is,
+            // until the next tick reads how.
+            let mut under_way = false;
+            for op_id in &ops.unfinished {
+                under_way |= self.outcome(op_id) != Some(None);
+            }
+            let (mut live, resumes) = if closed {
+                // Nothing has happened to it, so nothing is read for it: there
+                // can be hundreds.
+                let free = Free::No;
+                (
+                    Live {
+                        free,
+                        ..Live::unknown()
+                    },
+                    None,
+                )
+            } else {
+                self.live(row, rows, &ops, poll, fact)
+            };
+            if under_way {
+                let turn_key = None;
+                live = Live {
+                    free: Free::Later,
+                    obs: Observation {
+                        turn_key,
+                        ..Observation::default()
+                    },
+                    ..Live::unknown()
+                };
+            }
+            // Someone wrote to it since, which takes it out of the archive.
+            let spoke = live
+                .obs
+                .turn_key
+                .as_deref()
+                .and_then(|k| k.parse::<u64>().ok());
+            if row.host != "cursor"
+                && let (Some(at), Some(ms)) = (ops.archived_at, spoke)
+                && ms / 1000 > at
+            {
+                task.archived = false;
+            }
+            often |= row.host == "claude" && !task.archived;
+            if let Some(resumes) = resumes {
+                task.resumes_agents = resumes;
+            }
+            let mut failures = Vec::new();
+            let mut queued = BTreeMap::new();
+            let mut asked = HashSet::new();
+            for op in rows.iter().filter(|r| r.kind == OpKind::Say) {
+                if !asked.insert(&op.op_id) {
+                    continue;
+                }
+                match self.outcome(&op.op_id) {
+                    Some(receipt) => failures.extend(failure(rows, &op.op_id, receipt)),
+                    None if op.phase == OpPhase::Queued => {
+                        queued.insert(op.op_id.clone(), self.queued_text(op));
+                    }
+                    None => {}
+                }
+            }
+            waiting.extend(queued.keys().cloned());
+            looks.push(Look {
+                row: row.clone(),
+                obs: live.obs.clone(),
+                failures,
+                queued,
+            });
+            lives.push((task, live));
+        }
+        self.shared.often.store(often, Ordering::Relaxed);
+        self.tell(&looks, now);
+
+        let siblings: Vec<bool> = ledger
+            .iter()
+            .map(|row| {
+                row.host == "claude"
+                    && ledger
+                        .iter()
+                        .zip(&lives)
+                        .any(|(other, (_, live))| live.busy && related(row, other))
+            })
+            .collect();
+        self.deliveries.forget_all_but(&waiting);
+        for ((task, live), sibling) in lives.iter_mut().zip(siblings) {
+            let tracked = self.log.as_ref().and_then(|l| l.tracked(&task.session_id));
+            let fact = seen.and_then(|s| s.facts.get(&task.session_id));
+            fill(task, live, tracked, fact, unix(now));
+            task.can = can(
+                live,
+                task.archived,
+                task.queued.is_some(),
+                sibling,
+                task.resumes_agents,
+            );
+            let Some(queued) = &mut task.queued else {
+                continue;
+            };
+            let ready = live.free == Free::Yes && !sibling;
+            let looked = format!("{:?}", (live.free, sibling, &live.obs.turn_key, live.run));
+            let has_text = |l: &Log| l.has_text(&queued.op_id);
+            if self.log.as_ref().is_some_and(has_text) {
+                self.deliveries
+                    .start(&task.session_id, &queued.op_id, looked, ready);
+            }
+            if let Some((by, other)) = self.deliveries.blocked.get(&queued.op_id) {
+                (queued.blocked_by, queued.other) = (*by, other.clone());
+            }
+        }
+        let (archived, mut tasks): (Vec<Task>, Vec<Task>) = lives
+            .into_iter()
+            .map(|(task, _)| task)
+            .partition(|t| t.archived && t.queued.is_none());
+        let mut archived = archived;
+        archived.sort_by_key(|t| std::cmp::Reverse(t.since));
+        self.cut = archived.len().saturating_sub(ARCHIVED_MAX);
+        archived.truncate(ARCHIVED_MAX);
+        tasks.extend(archived);
+        tasks.sort_by_key(|t| t.task);
+        self.tasks = tasks;
+    }
+
+    /// Write what is new. Until it can be, nothing is told or forgotten.
+    fn tell(&mut self, looks: &[Look], now: SystemTime) {
+        if self.log.is_none() {
+            let ledger = self.store.ledger_path();
+            let dir = ledger.parent().unwrap_or(Path::new("."));
+            let opened = self
+                .store
+                .cutover_at()
+                .and_then(|cutover| Log::open(dir, cutover, unix(now)));
+            self.log = self.report("读事件和提醒状态", opened);
+        }
+        if let Some(mut log) = self.log.take() {
+            let step = log.step(looks, unix_ms(now));
+            self.report("写事件", step);
+            self.log = Some(log);
+        }
+    }
+
+    fn publish_calibration(&mut self, poll: Option<&Poll>, seen: Option<&Seen>, now: SystemTime) {
+        let mut cal = Calibration::default();
+        if let (Some(poll), Some(seen)) = (poll.filter(|p| fresh(p.at, now)), seen) {
+            cal.at = Some(poll.at);
+            for (id, _) in seen.facts.iter().filter(|(_, f)| f.claude) {
+                let Some(session) = poll.sessions.get(id) else {
+                    continue;
+                };
+                let turn = match self.turns.get(id) {
+                    Some(turn) => turn.clone(),
+                    None => self.turn_of(id, Some(session)),
+                };
+                let phase = self.phase_of(session, &turn, poll);
+                if let Some(pose) = pose(&phase, session, &turn) {
+                    let wrote = turn
+                        .last_write
+                        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+                    cal.poses.insert(id.clone(), (pose, wrote));
+                }
+            }
+        }
+        *lock(&self.shared.cal) = Arc::new(cal);
+    }
+
+    fn write_snapshot(&mut self, seen: &Seen) {
+        let mut agents = seen.agents.clone();
+        for agent in agents.iter_mut().filter(|a| a.parent.is_none()) {
+            if let Some(task) = self.tasks.iter().find(|t| t.session_id == agent.session_id) {
+                agent.task_ref = Some(task.task).filter(|n| *n > 0);
+                agent.background = task.background;
+            }
+        }
+        let snap = Snapshot {
+            agents,
+            tasks: self.tasks.clone(),
+            truncated: (self.cut > 0).then(|| Truncated {
+                archived: self.cut,
+                ..Truncated::default()
+            }),
+        };
+        // Rewritten at least this often even when unchanged: the bridge reads
+        // a file that stops being touched as an office that stopped running.
+        let beat = self.written_at.is_none_or(|at| at.elapsed() >= HEARTBEAT);
+        let last = if beat { None } else { self.last.as_deref() };
+        let wrote = write_if_changed(&self.store.snapshot_path(), &snap, last);
+        if let Some(Some(body)) = self.report("写远程状态", wrote) {
+            self.last = Some(body);
+            self.written_at = Some(Instant::now());
+        }
+    }
+}
+
+fn is_alive(run: &OpRun) -> bool {
+    pixtuoid_core::source::pid_start_marker(run.pid) == Some(run.start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic::tests::scratch;
+    use crate::events::{Kind, OfficeEvent};
+    use crate::store::{StopSnapshot, TaskKey, append_jsonl, find_task, read_jsonl};
+    use pixtuoid_core::Reducer;
+    use pixtuoid_core::source::{AgentEvent, Transport};
+    use serde_json::json;
 
+    const OP: &str = "00000000-0000-4000-8000-000000000001";
+    const OP2: &str = "00000000-0000-4000-8000-000000000002";
+
+    type Turns = Arc<Mutex<HashMap<String, Turn>>>;
+
+    /// The worker thread's side of an office, run by hand, with a clock and a
+    /// `claude` of the test's own. `claude_state::phase` is the real one.
+    struct Room {
+        dir: PathBuf,
+        desk: Desk,
+        turns: Turns,
+        sessions: HashMap<String, Session>,
+        facts: HashMap<String, Fact>,
+        agents: Vec<Agent>,
+        now: SystemTime,
+        /// Ticks since `claude` last answered; it does every ten.
+        since_poll: u32,
+        answers: bool,
+    }
+
+    fn desk(dir: &Path, turns: &Turns, exe: PathBuf) -> Desk {
+        let (turns, written) = (Arc::clone(turns), Arc::clone(turns));
+        let dsh = dir.join("dsh");
+        Desk::new(
+            Arc::default(),
+            Store::at(dir),
+            exe,
+            Some(dsh),
+            Box::new(move |id, _| lock(&turns).get(id).cloned().unwrap_or_default()),
+            Box::new(move |id| {
+                let wrote = lock(&written).get(id)?.last_write?;
+                Some(UNIX_EPOCH + Duration::from_millis(wrote))
+            }),
+        )
+    }
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            // One started just now may not have got to its first line yet.
+            let _ = std::fs::write(self.dir.join("closed"), "");
+            let _ = std::fs::write(self.dir.join("go"), "");
+            let start = Instant::now();
+            while !self.desk.deliveries.out.is_empty() && start.elapsed() < Duration::from_secs(30)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                self.desk.deliveries.land();
+            }
+            close(&self.dir);
+            let out = &self.desk.deliveries.out;
+            assert!(out.is_empty() || std::thread::panicking(), "{out:?}");
+        }
+    }
+
+    impl Room {
+        fn new(name: &str) -> Self {
+            let dir = scratch(&format!("desk-{name}"));
+            let turns = Turns::default();
+            let desk = desk(&dir, &turns, dir.join("no-program"));
+            Self {
+                dir,
+                desk,
+                turns,
+                sessions: HashMap::new(),
+                facts: HashMap::new(),
+                agents: Vec::new(),
+                // Whole seconds, past everything the store dates by its own clock.
+                now: UNIX_EPOCH + Duration::from_secs(crate::store::now() + 100),
+                since_poll: 0,
+                answers: true,
+            }
+        }
+
+        fn dispatched(&self, host: &str, sid: &str, lineage: &[&str]) {
+            let row = LedgerRow {
+                lineage: lineage.iter().map(|id| (*id).to_owned()).collect(),
+                copy_of: lineage.last().map(|id| (*id).to_owned()),
+                ..LedgerRow::new(sid, host, "backend", "/abs", "写接口")
+            };
+            Store::at(&self.dir).append_ledger(row).unwrap();
+        }
+
+        fn claude(name: &str) -> Self {
+            let room = Self::new(name);
+            room.dispatched("claude", "sid", &[]);
+            room
+        }
+
+        /// What `claude agents` says of `sid` from the next answer on.
+        fn cli(&mut self, sid: &str, fields: Value) {
+            let mut row = json!({"id": "abc", "sessionId": sid, "kind": "background"});
+            for (key, value) in fields.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            let parsed = claude_cli::parse_sessions(&json!([row]).to_string()).unwrap();
+            self.sessions
+                .insert(sid.to_owned(), parsed.into_iter().next().unwrap());
+            self.since_poll = 0;
+        }
+
+        fn turn(&self, sid: &str, turn: Turn) {
+            lock(&self.turns).insert(sid.to_owned(), turn);
+        }
+
+        fn run(&mut self, secs: u32) {
+            for _ in 0..secs {
+                if self.since_poll == 0 && self.answers {
+                    *lock(&self.desk.shared.poll) = Some(Arc::new(Poll {
+                        at: self.now,
+                        sessions: self.sessions.clone(),
+                    }));
+                }
+                self.since_poll = (self.since_poll + 1) % 10;
+                *lock(&self.desk.shared.seen) = Some(Arc::new(Seen {
+                    at: Instant::now(),
+                    agents: self.agents.clone(),
+                    facts: self.facts.clone(),
+                    waiting: false,
+                }));
+                self.desk.tick(self.now);
+                self.now += Duration::from_secs(1);
+            }
+        }
+
+        fn restart(&mut self) {
+            let exe = self.desk.deliveries.exe.clone();
+            self.desk = desk(&self.dir, &self.turns, exe);
+            self.since_poll = 0;
+        }
+
+        /// The operation log as the CLI writes it, `at` seconds from now.
+        fn op(&self, kind: OpKind, phase: OpPhase, op_id: &str, more: OpRow) {
+            let row = OpRow {
+                op_id: op_id.to_owned(),
+                kind,
+                phase,
+                ..more
+            };
+            append_jsonl(&self.dir.join("ops.jsonl"), &[row], true).unwrap();
+        }
+
+        fn row(&self) -> OpRow {
+            OpRow {
+                v: 1,
+                at: unix(self.now),
+                op_id: OP.into(),
+                kind: OpKind::Say,
+                phase: OpPhase::Begin,
+                session_id: Some("sid".into()),
+                fp: "fp".into(),
+                run: None,
+                before: None,
+                copies: Vec::new(),
+                receipt: None,
+            }
+        }
+
+        fn begin(&self, kind: OpKind, before: StopSnapshot) {
+            let before = Some(before);
+            let more = OpRow {
+                before,
+                ..self.row()
+            };
+            self.op(kind, OpPhase::Begin, OP, more);
+        }
+
+        fn end(&self, kind: OpKind, receipt: Value) {
+            let more = OpRow {
+                receipt: Some(receipt),
+                ..self.row()
+            };
+            self.op(kind, OpPhase::End, OP, more);
+        }
+
+        fn queue(&self, op_id: &str, sid: &str, text: &str) {
+            let message = QueuedMessage {
+                v: 1,
+                op_id: op_id.into(),
+                session_id: sid.into(),
+                text: text.into(),
+                turn_key: None,
+                question_key: None,
+            };
+            let queue = self.dir.join("queue");
+            std::fs::create_dir_all(&queue).unwrap();
+            let body = serde_json::to_vec(&message).unwrap();
+            std::fs::write(queue.join(format!("{op_id}.json")), body).unwrap();
+            let more = OpRow {
+                session_id: Some(sid.into()),
+                receipt: Some(json!({"ok":true,"queued":true,"blocked_by":"busy","other":null})),
+                ..self.row()
+            };
+            self.op(OpKind::Say, OpPhase::Queued, op_id, more);
+        }
+
+        fn events(&self) -> Vec<OfficeEvent> {
+            read_jsonl(&self.dir.join("events.jsonl")).unwrap()
+        }
+
+        fn ids(&self) -> Vec<String> {
+            let events = self.events();
+            events.iter().map(|e| e.id.replace("sid:", "")).collect()
+        }
+
+        /// As `tasks --json` and the bridge get it: through the file.
+        fn task(&self, sid: &str) -> Task {
+            let key = |t: &&Task| t.session_id == sid;
+            self.tasks().iter().find(key).expect(sid).clone()
+        }
+
+        fn tasks(&self) -> Vec<Task> {
+            serde_json::from_value(self.snapshot()["tasks"].clone()).unwrap()
+        }
+
+        fn snapshot(&self) -> Value {
+            let text = std::fs::read(self.dir.join("remote-state.json")).unwrap();
+            serde_json::from_slice(&text).unwrap()
+        }
+    }
+
+    fn turn(key: u64, reply: &str) -> Turn {
+        Turn {
+            turn_key: Some(key.to_string()),
+            ended: Known::Yes,
+            question: claude_state::question_in(reply).map(Text::new),
+            reply: Some(Text::new(reply)).filter(|r| !r.text.is_empty()),
+            shells: Known::No,
+            agents: Known::No,
+            agents_running: Known::No,
+            recorded_agents: Known::No,
+            last_write: Some(key + 1000),
+            transcript_at: Some(100),
+            ..Turn::default()
+        }
+    }
+
+    fn mid_turn(key: u64) -> Turn {
+        Turn {
+            ended: Known::No,
+            ..turn(key, "")
+        }
+    }
+
+    fn hooked(hook: Hook, hook_at: SystemTime) -> Fact {
+        Fact {
+            hook,
+            hook_at,
+            stuck: None,
+            group: TaskGroup::Idle,
+            claude: true,
+            asks: None,
+            summarizing: false,
+        }
+    }
+
+    const BUSY: &str = r#"{"status":"busy","state":"working","pid":10}"#;
+    const IDLE: &str = r#"{"status":"idle","state":"done","pid":10}"#;
+
+    fn cli(json: &str) -> Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// From what `claude` and its transcript say to what is pushed: three
+    /// turns tell three results and three questions tell three waits. Neither
+    /// the flips of a busy session nor three restarts add one, and what
+    /// changed while the window was down is told once.
     #[test]
-    fn unchanged_office_is_not_rewritten() {
-        // The bridge uploads on every write; rewriting an unchanged office
-        // each tick would push the same state to the phone once a second.
-        let dir = std::env::temp_dir().join(format!("ao-remote-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("remote-state.json");
-        let snap = Snapshot { agents: vec![] };
-        let first = write_if_changed(&path, &snap, None).unwrap();
-        assert!(first.is_some());
-        std::fs::remove_file(&path).unwrap();
-        assert!(write_if_changed(&path, &snap, first.as_deref()).unwrap().is_none());
-        assert!(!path.exists(), "an unchanged office must not touch the file");
-        let changed = Snapshot { agents: vec![agent("a")] };
-        assert!(write_if_changed(&path, &changed, first.as_deref()).unwrap().is_some());
-        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""session_id":"a""#));
+    fn a_claude_task_is_told_once_per_turn_and_wait_across_restarts() {
+        let mut room = Room::claude("replay");
+        for key in 1..=3 {
+            let key = key * 100_000;
+            room.cli("sid", cli(BUSY));
+            room.turn("sid", mid_turn(key));
+            room.run(12);
+            for _ in 0..20 {
+                room.turn("sid", turn(key, "查完了。\n\n问：红还是蓝"));
+                room.run(2);
+                room.turn("sid", mid_turn(key));
+                room.run(2);
+            }
+            room.turn("sid", turn(key, "查完了。\n\n问：红还是蓝"));
+            room.run(5);
+            room.restart();
+            room.turn("sid", mid_turn(key + 1));
+            room.run(12);
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", turn(key + 1, "改好了"));
+            room.run(10);
+            room.restart();
+            room.run(10);
+        }
+        let want: Vec<String> = (0..3)
+            .flat_map(|i| {
+                [
+                    format!("t{}:waiting:1", 2 * i + 1),
+                    format!("t{}:result:1", 2 * i + 2),
+                ]
+            })
+            .collect();
+        assert_eq!(room.ids(), want);
+        assert_eq!(room.events()[0].text, "问：红还是蓝");
+
+        // Down while it was told something, finished it, and then asked.
+        room.now += Duration::from_secs(4000);
+        room.restart();
+        room.turn("sid", turn(900_000, "这轮也好了"));
+        room.run(10);
+        room.now += Duration::from_secs(4000);
+        room.restart();
+        room.turn("sid", turn(950_000, "问：发布吗"));
+        room.run(10);
+        assert_eq!(room.ids()[6..], ["t7:result:1", "t8:waiting:1"]);
+    }
+
+    /// An agent asks while its subagents still run. Filed as working, the
+    /// question would go unanswered; a reply sent outright would cut them off.
+    #[test]
+    fn a_question_with_subagents_running_waits_and_only_takes_a_queued_reply() {
+        let mut room = Room::claude("helpers");
+        let asking = |q: &str| Turn {
+            agents: Known::Yes,
+            agents_running: Known::Yes,
+            ..turn(100, q)
+        };
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", asking("问：红还是蓝"));
+        room.run(5);
+        let task = room.task("sid");
+        assert_eq!(
+            (task.group, task.wait),
+            (TaskGroup::Waiting, Some(WaitKind::Reply))
+        );
+        assert_eq!(
+            (task.text.as_str(), task.background),
+            ("问：红还是蓝", true)
+        );
+        assert_eq!(task.run, RunState::Running);
+        assert_eq!(
+            task.can,
+            [
+                Action::Queue,
+                Action::Stop,
+                Action::Redirect,
+                Action::Finish
+            ]
+        );
+        // A subagent reports, and the question is put again word for word.
+        let reporting = Turn {
+            agents: Known::Yes,
+            agents_running: Known::Yes,
+            ..mid_turn(100)
+        };
+        room.turn("sid", reporting);
+        room.run(40);
+        assert_eq!(room.task("sid").group, TaskGroup::Working);
+        room.turn("sid", asking("又一个做完了。\n\n问：红还是蓝"));
+        room.run(5);
+        assert_eq!(room.ids(), ["t1:waiting:1"]);
+        room.turn("sid", asking("问：大还是小"));
+        room.run(5);
+        assert_eq!(room.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        // All of them over: the same question can now be answered outright.
+        room.cli(
+            "sid",
+            cli(r#"{"status":"idle","state":"blocked","pid":10}"#),
+        );
+        room.turn("sid", turn(100, "问：大还是小"));
+        room.run(5);
+        assert_eq!(
+            room.task("sid").can,
+            [Action::Say, Action::Stop, Action::Finish]
+        );
+        assert_eq!(room.ids().len(), 2);
+    }
+
+    /// What a session left running after its turn is not a finished task, and
+    /// not knowing whether anything runs is no reason to cut it off.
+    #[test]
+    fn background_work_is_working_and_not_knowing_does_not_offer_a_say() {
+        let mut room = Room::claude("shells");
+        room.cli("sid", cli(r#"{"status":"busy","state":"done","pid":10}"#));
+        let shell = Turn {
+            shells: Known::Yes,
+            ..turn(100, "在等测试跑完")
+        };
+        room.turn("sid", shell);
+        room.run(30);
+        let task = room.task("sid");
+        assert_eq!((task.group, task.background), (TaskGroup::Working, true));
+        assert!(room.ids().is_empty());
+        for unsure in ["shells", "agents"] {
+            room.cli("sid", cli(IDLE));
+            let mut t = turn(100, "问：继续吗");
+            match unsure {
+                "shells" => t.shells = Known::Unsure,
+                _ => (t.agents, t.agents_running) = (Known::Unsure, Known::Unsure),
+            }
+            room.turn("sid", t);
+            room.run(1);
+            let can = room.task("sid").can;
+            assert!(
+                can.contains(&Action::Queue) && !can.contains(&Action::Say),
+                "{unsure}"
+            );
+        }
+    }
+
+    /// A subagent that failed, or whose end was never written down, may come
+    /// back when its session is woken, so its owner has to be asked. But it is
+    /// not at work. Shown as if it were, the session would look busy for good:
+    /// no result, no reply, and a queue that is refused.
+    #[test]
+    fn subagents_that_may_come_back_are_asked_about_and_are_not_at_work() {
+        for (i, agents) in [Known::Yes, Known::Unsure].into_iter().enumerate() {
+            let mut room = Room::claude(&format!("may-come-back-{i}"));
+            let left = |running: Known| Turn {
+                agents,
+                recorded_agents: agents,
+                agents_running: running,
+                ..turn(100, "改好了")
+            };
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", left(Known::No));
+            room.run(10);
+            let task = room.task("sid");
+            assert_eq!((task.background, task.resumes_agents), (false, true));
+            assert_eq!(
+                task.can,
+                [Action::Say, Action::Stop, Action::Redirect, Action::Finish]
+            );
+            assert_eq!(room.ids(), ["t1:result:1"], "{agents:?}");
+
+            for (running, background) in [(Known::Yes, true), (Known::Unsure, false)] {
+                room.turn("sid", left(running));
+                room.run(1);
+                let task = room.task("sid");
+                assert_eq!(task.background, background, "{running:?}");
+                assert!(task.can.contains(&Action::Queue), "{running:?}");
+                assert!(!task.can.contains(&Action::Say), "{running:?}");
+            }
+            // A command still at work would be cut off, whatever else.
+            let shell = Turn {
+                shells: Known::Yes,
+                ..left(Known::No)
+            };
+            room.turn("sid", shell);
+            room.run(1);
+            let task = room.task("sid");
+            assert!(task.background && !task.can.contains(&Action::Say));
+            // Down, it has nothing a reply could cut off, whatever its records
+            // say: they may never hear of a command's end.
+            room.cli("sid", cli(r#"{"state":"stopped"}"#));
+            room.turn(
+                "sid",
+                Turn {
+                    shells: Known::Yes,
+                    ..left(Known::Yes)
+                },
+            );
+            room.run(1);
+            let task = room.task("sid");
+            assert_eq!((task.background, task.resumes_agents), (false, true));
+            assert_eq!(task.can, [Action::Say, Action::Finish]);
+        }
+    }
+
+    /// For its first seconds a subagent is in no list of what is running, and
+    /// only the session's `busy` shows it. Told then, the result is of work
+    /// that has only just begun.
+    #[test]
+    fn a_result_is_told_once_the_subagents_have_ended_and_not_as_they_start() {
+        let mut room = Room::claude("agents-start");
+        let with = |running: Known| Turn {
+            agents: Known::Yes,
+            recorded_agents: Known::Yes,
+            agents_running: running,
+            ..turn(100, "都交给子代理了")
+        };
+        for state in ["done", "working"] {
+            let busy = format!(r#"{{"status":"busy","state":"{state}","pid":10}}"#);
+            for (running, secs) in [(Known::Unsure, 5), (Known::No, 10), (Known::Yes, 60)] {
+                room.cli("sid", cli(&busy));
+                room.turn("sid", with(running));
+                room.run(secs);
+                assert!(room.ids().is_empty(), "{state} {running:?}");
+                assert_eq!(room.task("sid").group, TaskGroup::Working);
+            }
+        }
+        // One of them never wrote that it ended: it only may come back.
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", with(Known::No));
+        room.run(5);
+        assert!(room.ids().is_empty(), "idle for less than five seconds");
+        room.run(1);
+        assert_eq!(room.ids(), ["t1:result:1"]);
+        room.run(60);
+        room.restart();
+        room.run(20);
+        assert_eq!(room.ids(), ["t1:result:1"]);
+        let task = room.task("sid");
+        assert!(task.resumes_agents && task.can.contains(&Action::Say));
+    }
+
+    /// That nothing is at work can take half a minute of silence to tell, with
+    /// no file changing meanwhile. Waiting for one to change, the page would
+    /// go on refusing a reply, and a queued one would stay for good.
+    #[cfg(unix)]
+    #[test]
+    fn time_alone_updates_the_snapshot_and_tries_a_queued_message_again() {
+        let busy = r#"echo '{"ok":true,"op":"deliver","queued":true,"blocked_by":"background","other":null}'"#;
+        let mut room = idle_with("quiet", busy);
+        let quiet_at = room.now + Duration::from_secs(30);
+        let clock = Arc::new(Mutex::new(room.now));
+        let now = Arc::clone(&clock);
+        room.desk.inspect = Box::new(move |_, _| Turn {
+            agents: Known::Yes,
+            agents_running: if *lock(&now) < quiet_at {
+                Known::Unsure
+            } else {
+                Known::No
+            },
+            ..turn(100, "改好了")
+        });
+        let can_say = |room: &mut Room, secs: u32| {
+            for _ in 0..secs {
+                *lock(&clock) = room.now;
+                room.run(1);
+            }
+            room.task("sid").can.contains(&Action::Say)
+        };
+        assert!(!can_say(&mut room, 30));
+        assert!(can_say(&mut room, 2));
+
+        // Nor does a look that stays the same end the tries.
+        room.queue(OP, "sid", "选蓝色");
+        for n in 1..=3 {
+            due(&mut room);
+            can_say(&mut room, 1);
+            until(&mut room, "the try", |r| r.desk.deliveries.out.is_empty());
+            assert_eq!(calls(&room, "say --deliver"), n);
+        }
+    }
+
+    /// Blocked with no question to show still needs its owner. Inventing the
+    /// question would have them answer something nobody asked.
+    #[test]
+    fn a_blocked_session_without_a_question_shows_its_own_words() {
+        let mut room = Room::claude("blocked");
+        room.cli(
+            "sid",
+            cli(r#"{"status":"idle","state":"blocked","pid":10}"#),
+        );
+        room.turn("sid", turn(100, "缺少访问权限"));
+        room.run(5);
+        assert_eq!(room.events()[0].text, "需要你处理\n缺少访问权限");
+        assert_eq!(room.events()[0].kind, Kind::Waiting);
+        // Its process is gone, which neither answers it nor stops it.
+        room.cli("sid", cli(r#"{"state":"blocked"}"#));
+        room.run(200);
+        let task = room.task("sid");
+        assert_eq!(
+            (task.group, task.run),
+            (TaskGroup::Waiting, RunState::Unknown)
+        );
+        assert!(task.text.contains("缺少访问权限"));
+        assert_eq!(
+            task.can,
+            [Action::Say, Action::Stop, Action::Redirect, Action::Finish]
+        );
+        assert_eq!(room.ids().len(), 1);
+    }
+
+    /// A session left alone ends its process after eight hours: one that asked
+    /// is then blocked, one that finished is done. Its owner reads the
+    /// question the next morning. Refused then, they cannot answer at all; and
+    /// told again, or of a crash, they are woken by nothing.
+    #[test]
+    fn an_idle_session_whose_process_ended_still_takes_an_answer_and_tells_nothing() {
+        for (name, state, reply, told, offered) in [
+            (
+                "asked",
+                "blocked",
+                "查完了。\n\n问：红还是蓝",
+                "t1:waiting:1",
+                vec![Action::Say, Action::Stop, Action::Redirect, Action::Finish],
+            ),
+            (
+                "blocked",
+                "blocked",
+                "缺少访问权限",
+                "t1:waiting:1",
+                vec![Action::Say, Action::Stop, Action::Redirect, Action::Finish],
+            ),
+            (
+                // Seen of a real one: the CLI may call a turn done that ended
+                // on a question all the same.
+                "asked-but-done",
+                "done",
+                "查完了。\n\n问：红还是蓝",
+                "t1:waiting:1",
+                vec![Action::Say, Action::Finish],
+            ),
+            (
+                "done",
+                "done",
+                "改好了",
+                "t1:result:1",
+                vec![Action::Say, Action::Finish],
+            ),
+        ] {
+            let mut room = Room::claude(&format!("asleep-{name}"));
+            room.cli("sid", json!({"status":"idle","state":state,"pid":10}));
+            room.turn("sid", turn(100, reply));
+            room.run(10);
+            assert_eq!(room.ids(), [told], "{name}");
+            let before = room.task("sid");
+            let waits = told.contains("waiting");
+            assert_eq!(before.group == TaskGroup::Waiting, waits, "{name}");
+            assert_eq!(before.wait.is_some(), waits, "{name}");
+            assert_eq!(
+                before.can,
+                [Action::Say, Action::Stop, Action::Finish],
+                "{name}"
+            );
+            // Its last lines were written now, and nothing can tell any more
+            // what had been in flight.
+            room.now += Duration::from_secs(8 * 60 * 60);
+            room.cli("sid", json!({"state":state}));
+            let ended = Turn {
+                agents: Known::Unsure,
+                agents_running: Known::Unsure,
+                last_write: Some(unix(room.now) * 1000),
+                ..turn(100, reply)
+            };
+            room.turn("sid", ended);
+            // Past the minute after which a working one has crashed.
+            for _ in 0..3 {
+                room.run(100);
+                assert_eq!(room.ids(), [told], "{name}");
+                let task = room.task("sid");
+                assert_eq!(task.can, offered, "{name}");
+                assert_eq!((task.text, task.turn), (before.text.clone(), 1), "{name}");
+                assert_eq!(task.outcome, before.outcome, "{name}");
+                assert!(!task.background && task.run != RunState::Running);
+                let run = match state {
+                    "blocked" => RunState::Unknown,
+                    _ => RunState::Exited,
+                };
+                assert_eq!(task.run, run, "{name}");
+                assert_eq!(task.group == TaskGroup::Waiting, waits, "{name}");
+                assert_eq!(task.wait, before.wait, "{name}");
+                room.restart();
+            }
+        }
+        // An old command would be left at work by the stop before a redirect.
+        // It is no reason to refuse an answer.
+        for shells in [Known::Yes, Known::Unsure] {
+            for (state, ask, offered) in [
+                (
+                    "blocked",
+                    false,
+                    vec![Action::Say, Action::Stop, Action::Finish],
+                ),
+                (
+                    "blocked",
+                    true,
+                    vec![Action::Queue, Action::Stop, Action::Finish],
+                ),
+                (
+                    "working",
+                    false,
+                    vec![Action::Queue, Action::Stop, Action::Finish],
+                ),
+                ("done", false, vec![Action::Say, Action::Finish]),
+            ] {
+                let mut room = Room::claude("asleep-shells");
+                room.cli("sid", json!({"state":state}));
+                let left = Turn {
+                    shells,
+                    ask: ask.then(self::ask),
+                    ..turn(100, "问：红还是蓝")
+                };
+                room.turn("sid", left);
+                room.run(1);
+                let what = format!("{state} {ask} {shells:?}");
+                assert_eq!(room.task("sid").can, offered, "{what}");
+            }
+        }
+    }
+
+    /// What five real sessions ended on, in made-up words: `last-prompt`, at
+    /// times `data-flow-records`, then `cost-state`. Read as activity, the
+    /// question would be gone by the morning, or be told once more.
+    #[test]
+    fn what_an_ended_process_writes_last_is_not_activity() {
+        let human = json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T00:00:01.000Z",
+            "origin":{"kind":"human"},"message":{"content":"选个颜色"}});
+        let says = |text: &str| {
+            json!({"type":"assistant","message":{"id":"m1","content":[
+                {"type":"text","text":text}]}})
+        };
+        let asks = json!({"type":"assistant","message":{"id":"m2","content":[
+            {"type":"tool_use","id":"ask-1","name":"AskUserQuestion","input":{"questions":[
+                {"question":"用哪种颜色？","options":[{"label":"红"}]}]}}]}});
+        let launched = json!({"type":"user","toolUseResult":{"status":"async_launched",
+            "isAsync":true,"agentId":"a1"},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"t1"}]}});
+        let over = json!({"type":"system","subtype":"turn_duration"});
+        let end = |kind: &str| json!({"type":kind,"sessionId":"s","lastPrompt":"选个颜色"});
+        let tails = [
+            vec![end("last-prompt"), end("cost-state")],
+            vec![
+                end("last-prompt"),
+                end("data-flow-records"),
+                end("cost-state"),
+            ],
+        ];
+        let dir = scratch("asleep-tail");
+        for (i, before) in [
+            vec![
+                human.clone(),
+                says("查完了。\n\n问：红还是蓝"),
+                over.clone(),
+            ],
+            vec![human.clone(), says("改好了"), over.clone()],
+            vec![human.clone(), launched, says("交给子代理了"), over],
+            vec![human, asks],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, tail) in tails.iter().enumerate() {
+                let path = dir.join(format!("{i}-{j}.jsonl"));
+                let write = |lines: &[Value]| {
+                    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+                    std::fs::write(&path, text).unwrap();
+                };
+                let read = || Turn {
+                    last_write: None,
+                    transcript_at: None,
+                    ..claude_state::inspect_log(&path)
+                };
+                write(&before);
+                let awake = read();
+                assert!(awake.turn_key.is_some(), "{i}");
+                assert!(awake.reply.is_some() || awake.ask.is_some(), "{i}");
+                // As it happens: added to the file already read...
+                let all = [&before[..], &tail[..]].concat();
+                write(&all);
+                assert_eq!(read(), awake, "{i} {j}");
+                // ...and read whole by the next window.
+                let fresh = dir.join(format!("fresh-{i}-{j}.jsonl"));
+                std::fs::copy(&path, &fresh).unwrap();
+                let whole = Turn {
+                    last_write: None,
+                    transcript_at: None,
+                    ..claude_state::inspect_log(&fresh)
+                };
+                assert_eq!(whole, awake, "{i} {j}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn agent(id: &str) -> Agent {
+    /// Its question in the CLI's own form can only be chosen on the Mac, or
+    /// given up for a redirect. A reply would be refused.
+    #[test]
+    fn a_native_question_left_by_an_ended_process_takes_no_reply() {
+        let mut room = Room::claude("asleep-ask");
+        let asking = Turn {
+            ask: Some(ask()),
+            ..mid_turn(100)
+        };
+        room.cli(
+            "sid",
+            json!({"status":"waiting","waitingFor":"input needed","state":"blocked","pid":10}),
+        );
+        room.turn("sid", asking);
+        room.run(10);
+        room.now += Duration::from_secs(8 * 60 * 60);
+        room.cli("sid", json!({"state":"blocked"}));
+        for _ in 0..2 {
+            room.run(100);
+            assert_eq!(room.ids(), ["t1:waiting:1"]);
+            let task = room.task("sid");
+            assert_eq!((task.ask, task.run), (Some(ask()), RunState::Unknown));
+            assert_eq!(
+                task.can,
+                [
+                    Action::Queue,
+                    Action::Stop,
+                    Action::Redirect,
+                    Action::Finish
+                ]
+            );
+            room.restart();
+        }
+    }
+
+    /// The page offers what this says, and the CLI answers by `takes`. Apart,
+    /// the page offers a reply that is refused, or hides one that would work.
+    #[test]
+    fn a_reply_is_offered_exactly_when_the_cli_would_take_it() {
+        let known = [Known::Yes, Known::No, Known::Unsure];
+        let ops = SessionOps::default();
+        let (mut now, mut later) = (0, 0);
+        for pid in [json!(10), json!(null), json!("10")] {
+            for status in [
+                json!("idle"),
+                json!("busy"),
+                json!("waiting"),
+                json!("new"),
+                json!(null),
+                json!(1),
+            ] {
+                for state in [
+                    json!("done"),
+                    json!("blocked"),
+                    json!("working"),
+                    json!("stopped"),
+                    json!("new"),
+                    json!(null),
+                    json!(1),
+                ] {
+                    let row = json!([{"id":"abc","sessionId":"sid","kind":"background",
+                        "status":status,"state":state,"pid":pid}]);
+                    let session = claude_cli::parse_sessions(&row.to_string())
+                        .unwrap()
+                        .remove(0);
+                    for (i, ended) in known.iter().enumerate() {
+                        for (j, shells) in known.iter().enumerate() {
+                            for (k, running) in known.iter().enumerate() {
+                                for asks in [false, true] {
+                                    let turn = Turn {
+                                        ended: *ended,
+                                        shells: *shells,
+                                        agents_running: *running,
+                                        ask: asks.then(ask),
+                                        ..turn(100, "好")
+                                    };
+                                    let takes = claude_state::takes(&session, &turn);
+                                    let live = claude_live(&ClaudeLook {
+                                        session: &session,
+                                        turn: &turn,
+                                        phase: claude_state::phase(&session, &turn, None),
+                                        polled: SystemTime::now(),
+                                        fact: None,
+                                        ops: &ops,
+                                        rows: &[],
+                                    });
+                                    let offered = can(&live, false, false, false, false);
+                                    let what = format!("{row} {i}{j}{k} {asks} {takes:?}");
+                                    let takes_now = matches!(takes, Takes::Now);
+                                    assert_eq!(offered.contains(&Action::Say), takes_now, "{what}");
+                                    assert_eq!(
+                                        offered.contains(&Action::Queue),
+                                        !takes_now,
+                                        "{what}"
+                                    );
+                                    *if takes_now { &mut now } else { &mut later } += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(now > 0 && later > 0, "{now} {later}");
+        assert_eq!(now + later, 3 * 6 * 7 * 27 * 2);
+    }
+
+    fn ask() -> Ask {
+        Ask {
+            id: "ask-1".into(),
+            questions: vec![crate::store::AskQuestion {
+                header: "颜色".into(),
+                question: "用哪种颜色？".into(),
+                multi: false,
+                options: vec![crate::store::AskOption {
+                    label: "红".into(),
+                    description: String::new(),
+                }],
+            }],
+        }
+    }
+
+    /// The page offers the choices and the push lists them. After the answer
+    /// both must drop it, or the owner answers a settled question.
+    #[test]
+    fn a_native_question_shows_its_choices_until_it_is_answered() {
+        let mut room = Room::claude("ask");
+        room.cli(
+            "sid",
+            cli(r#"{"status":"waiting","waitingFor":"input needed","state":"blocked","pid":10}"#),
+        );
+        let asking = Turn {
+            ask: Some(ask()),
+            ..mid_turn(100)
+        };
+        room.turn("sid", asking);
+        room.run(5);
+        let task = room.task("sid");
+        assert_eq!(
+            (task.wait, task.run),
+            (Some(WaitKind::Prompt), RunState::Waiting)
+        );
+        assert_eq!(
+            (task.ask, task.text.as_str()),
+            (Some(ask()), "用哪种颜色？")
+        );
+        assert!(task.can.contains(&Action::Redirect) && !task.can.contains(&Action::Say));
+        let event = room.events().pop().unwrap();
+        assert_eq!((event.key.as_str(), event.ask), ("ask:ask-1", Some(ask())));
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", mid_turn(100));
+        room.run(1);
+        let task = room.task("sid");
+        assert_eq!(
+            (task.wait, task.ask, task.group),
+            (None, None, TaskGroup::Working)
+        );
+    }
+
+    /// A permission prompt has no id, and the tool it is for tells two apart.
+    #[test]
+    fn a_permission_prompt_is_told_by_its_tool() {
+        let mut room = Room::claude("permission");
+        room.cli(
+            "sid",
+            cli(r#"{"status":"waiting","waitingFor":"permission prompt","state":"blocked","pid":10}"#),
+        );
+        let wants = |tool: &str| Turn {
+            tool: Some(tool.into()),
+            ..mid_turn(100)
+        };
+        room.turn("sid", wants("Bash cargo test"));
+        room.run(5);
+        // The window's own view of the tool is gone after a restart.
+        room.restart();
+        room.run(5);
+        room.turn("sid", wants("Edit main.rs"));
+        room.run(5);
+        let texts: Vec<String> = room.events().into_iter().map(|e| e.text).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].ends_with("Bash cargo test") && texts[1].ends_with("Edit main.rs"));
+    }
+
+    fn stopped_at(key: u64, state: &str) -> StopSnapshot {
+        StopSnapshot {
+            state: Some(state.into()),
+            turn_key: Some(key.to_string()),
+            unfinished_agents: Some(false),
+            ..StopSnapshot::default()
+        }
+    }
+
+    /// The daemon and our own replies stop sessions too. "You stopped it" is
+    /// only for what someone did stop; a reply that failed half way has to
+    /// leave the question where it was, and say that it failed.
+    #[test]
+    fn only_a_real_stop_is_told_as_one_and_says_where_it_came_from() {
+        let ok = json!({"ok":true});
+        let failed = json!({"ok":false,"code":"wake_failed","retry":"check","error":"唤醒失败"});
+        let cases = [
+            ("local", None, None, Some(StoppedBy::Local)),
+            (
+                "stop",
+                Some(OpKind::Stop),
+                Some(&ok),
+                Some(StoppedBy::Remote),
+            ),
+            (
+                "finish",
+                Some(OpKind::Finish),
+                Some(&ok),
+                Some(StoppedBy::Remote),
+            ),
+            (
+                "redirect",
+                Some(OpKind::Redirect),
+                Some(&failed),
+                Some(StoppedBy::Remote),
+            ),
+            ("say", Some(OpKind::Say), Some(&failed), None),
+            ("cut-off-say", Some(OpKind::Say), None, None),
+            (
+                "after-say",
+                Some(OpKind::Say),
+                Some(&ok),
+                Some(StoppedBy::Local),
+            ),
+        ];
+        for (name, kind, receipt, by) in cases {
+            let mut room = Room::claude(&format!("stopped-{name}"));
+            room.cli(
+                "sid",
+                cli(r#"{"status":"idle","state":"blocked","pid":10}"#),
+            );
+            room.turn("sid", turn(100, "问：红还是蓝"));
+            room.run(5);
+            assert_eq!(room.ids(), ["t1:waiting:1"]);
+            if let Some(kind) = kind {
+                room.begin(kind, stopped_at(100, "blocked"));
+            }
+            if let (Some(kind), Some(receipt)) = (kind, receipt) {
+                room.end(kind, receipt.clone());
+            }
+            room.now += Duration::from_secs(2);
+            room.cli("sid", cli(r#"{"state":"stopped"}"#));
+            room.run(20);
+            let task = room.task("sid");
+            let told = room.events().split_off(1);
+            assert_eq!(told.len(), 1, "{name}: {told:?}");
+            match by {
+                Some(_) => {
+                    assert_eq!((told[0].kind, told[0].by), (Kind::Result, by), "{name}");
+                    assert_eq!(told[0].outcome, Some(Outcome::Stopped), "{name}");
+                    assert_eq!((task.outcome, task.by), (Some(Outcome::Stopped), by));
+                    assert_eq!(
+                        (task.run, task.group),
+                        (RunState::Stopped, TaskGroup::Ended)
+                    );
+                    assert_eq!(task.archived, name == "finish");
+                }
+                None => {
+                    assert_eq!(told[0].kind, Kind::Stuck, "{name}");
+                    assert_eq!(told[0].key, format!("say:{OP}"));
+                    assert!(told[0].text.contains("续聊失败"), "{}", told[0].text);
+                    assert_eq!(
+                        (task.outcome, task.group),
+                        (None, TaskGroup::Waiting),
+                        "{name}"
+                    );
+                    assert_eq!(task.text, "问：红还是蓝");
+                }
+            }
+            room.restart();
+            room.run(40);
+            assert_eq!(room.ids().len(), 2, "{name}");
+        }
+    }
+
+    /// A stop recorded long ago says nothing about one made on the Mac after
+    /// the session had been taken up there again.
+    #[test]
+    fn a_stop_after_a_newer_message_on_the_mac_is_not_the_old_remote_one() {
+        let mut room = Room::claude("stopped-again");
+        room.begin(OpKind::Stop, stopped_at(100, "working"));
+        room.end(OpKind::Stop, json!({"ok":true}));
+        let later = (unix(room.now) + 50) * 1000;
+        room.now += Duration::from_secs(60);
+        room.cli("sid", cli(r#"{"state":"stopped"}"#));
+        room.turn("sid", mid_turn(later));
+        room.run(10);
+        assert_eq!(room.events()[0].by, Some(StoppedBy::Local));
+    }
+
+    /// A reply stops its session and wakes it again. An answer from in
+    /// between, seen during it or just after, must not be taken for a stop,
+    /// and idle is how a stopped session that was done stays.
+    #[test]
+    fn an_operation_under_way_or_newer_than_the_answer_tells_nothing() {
+        let mut room = Room::claude("under-way");
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", turn(100, "改好了"));
+        room.run(10);
+        assert_eq!(room.ids(), ["t1:result:1"]);
+        // Its lock held, as by the process working on it.
+        let store = Store::at(&room.dir);
+        let crate::store::OpStart::New(op) = store.start_op(OP, OpKind::Say, "fp").unwrap() else {
+            panic!("a new operation");
+        };
+        room.begin(OpKind::Say, stopped_at(100, "done"));
+        room.now += Duration::from_secs(2);
+        room.cli("sid", cli(r#"{"state":"stopped"}"#));
+        room.run(60);
+        assert_eq!(
+            (room.ids().len(), room.task("sid").run),
+            (1, RunState::Unknown)
+        );
+        assert_eq!(room.task("sid").can, [Action::Queue]);
+        // The answer is still the one from before it was woken.
+        room.answers = false;
+        room.end(OpKind::Say, json!({"ok":true}));
+        drop(op);
+        room.run(20);
+        assert_eq!(room.ids().len(), 1, "{:?}", room.ids());
+    }
+
+    /// Failing to ask is not an answer: an ending or a stop made of it tells
+    /// the owner something that never happened.
+    #[test]
+    fn a_failed_old_or_empty_answer_changes_nothing() {
+        let mut room = Room::claude("silent");
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", turn(100, "问：哪个"));
+        room.run(5);
+        let check = |room: &mut Room, why: &str| {
+            room.turn("sid", turn(200, "改好了"));
+            room.run(120);
+            let task = room.task("sid");
+            assert_eq!(
+                (task.run, task.group),
+                (RunState::Unknown, TaskGroup::Waiting),
+                "{why}"
+            );
+            assert_eq!(task.text, "问：哪个");
+            assert!(!task.can.contains(&Action::Stop), "{why}");
+        };
+        room.answers = false;
+        room.run(31);
+        check(&mut room, "old");
+        assert!(room.task("sid").can.is_empty());
+        room.restart();
+        check(&mut room, "never");
+        assert_eq!(room.ids(), ["t1:waiting:1"]);
+        room.answers = true;
+        room.sessions.clear();
+        room.turn("sid", turn(100, "改好了"));
+        room.run(120);
+        assert_eq!(room.task("sid").run, RunState::Unknown);
+        assert_eq!(room.ids(), ["t1:waiting:1"], "not listed is not over");
+    }
+
+    /// A crashed session is back within seconds. Told at once, every crash is
+    /// a false alarm; never told, a dead one looks busy for good. And a
+    /// window that was down has not watched it for a minute.
+    #[test]
+    fn a_session_without_a_process_has_crashed_only_after_a_watched_minute() {
+        let mut room = Room::claude("crash");
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", mid_turn(100));
+        room.run(5);
+        room.cli("sid", cli(r#"{"state":"working"}"#));
+        room.run(55);
+        let task = room.task("sid");
+        assert_eq!(
+            (task.run, task.group),
+            (RunState::Unknown, TaskGroup::Working)
+        );
+        room.now += Duration::from_secs(600);
+        room.restart();
+        room.run(55);
+        // Nor has one that could not ask in between.
+        room.answers = false;
+        room.run(100);
+        room.answers = true;
+        room.since_poll = 0;
+        room.run(55);
+        assert!(room.ids().is_empty(), "{:?}", room.events());
+        room.run(20);
+        let event = room.events().pop().unwrap();
+        assert_eq!((event.outcome, event.by), (Some(Outcome::Failed), None));
+        assert_eq!(room.task("sid").run, RunState::Exited);
+
+        let mut room = Room::claude("restarted");
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", mid_turn(100));
+        room.run(5);
+        room.cli("sid", cli(r#"{"state":"working"}"#));
+        room.run(13);
+        room.cli(
+            "sid",
+            cli(r#"{"status":"busy","state":"working","pid":11}"#),
+        );
+        room.run(100);
+        assert!(room.ids().is_empty());
+        assert!(room.task("sid").text.contains("命令可能重复执行"));
+        room.cli("sid", cli(r#"{"status":"idle","state":"done","pid":11}"#));
+        room.turn("sid", turn(100, "改好了"));
+        room.run(10);
+        assert!(room.events()[0].text.contains("自动恢复"));
+    }
+
+    /// An answer takes seconds to come and stands for ten. A prompt the hook
+    /// reports meanwhile is newer, and so is its end: the old answer must not
+    /// tell a wait that is over, or a result while a prompt is open.
+    #[test]
+    fn an_answer_older_than_a_hook_is_not_believed_over_it() {
+        let waiting = r#"{"status":"waiting","state":"blocked","pid":10}"#;
+        for (answer, hook) in [(waiting, Hook::Running), (IDLE, Hook::Waiting(None))] {
+            let mut room = Room::claude(&format!("older-{hook:?}").replace('(', ""));
+            room.cli("sid", cli(answer));
+            room.turn("sid", turn(100, "改好了"));
+            let fact = hooked(hook, room.now + Duration::from_secs(1));
+            room.facts.insert("sid".into(), fact);
+            room.run(9);
+            assert!(room.ids().is_empty(), "{answer}");
+            assert!(!room.task("sid").can.contains(&Action::Say), "{answer}");
+            // The next answer was asked for after it.
+            room.run(10);
+            assert_eq!(room.ids().len(), 1, "{answer}");
+        }
+    }
+
+    /// The summary's question is the panel's too, and the owner is asked the
+    /// same thing wherever they look. One of an older reply is not.
+    #[test]
+    fn a_reply_the_summary_calls_a_question_waits_unless_it_is_an_older_one() {
+        for (said, want) in [
+            ("改好了。 要合并吗？ 还是再等等", Kind::Waiting),
+            ("上一条回复", Kind::Result),
+        ] {
+            let mut room = Room::claude(&format!("summary-{want:?}"));
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", turn(100, "改好了。\n要合并吗？\n还是再等等"));
+            let mut fact = hooked(Hook::Idle, UNIX_EPOCH);
+            fact.asks = Some(said.into());
+            room.facts.insert("sid".into(), fact);
+            room.run(10);
+            assert_eq!(room.events()[0].kind, want);
+        }
+    }
+
+    /// The summary's word is about one reply, all of it. Another that begins or
+    /// ends like it, or the same words in the next turn, is a result its owner
+    /// has not been told of.
+    #[test]
+    fn a_summary_speaks_only_for_the_whole_of_its_own_reply() {
+        let long = |mark: &str| format!("{mark}{}要合并吗", "很长".repeat(2000));
+        let kept: String = {
+            let line = long("");
+            let skip = line.chars().count() - KEEP_REPLY;
+            line.chars().skip(skip).collect()
+        };
+        let asks = |said: &str| Fact {
+            asks: Some(said.into()),
+            ..hooked(Hook::Idle, UNIX_EPOCH)
+        };
+        for (reply, said, question) in [
+            ("要合并吗".to_owned(), "要合并吗", true),
+            ("都好了。要合并吗".to_owned(), "要合并吗", false),
+            ("要合并吗？好了".to_owned(), "要合并吗", false),
+            (long("开头"), kept.as_str(), true),
+        ] {
+            let got = finished("k", &reply, Some(&asks(said)));
+            assert_eq!(matches!(got, Phase::Waiting { .. }), question, "{said}");
+        }
+
+        let mut room = Room::claude("whole-reply");
+        room.cli("sid", cli(IDLE));
+        let say = |room: &mut Room, key: u64, reply: &str| {
+            room.turn("sid", turn(key, reply));
+            room.run(40);
+        };
+        room.facts.insert("sid".into(), asks(&kept));
+        say(&mut room, 100, &long("甲"));
+        assert_eq!(room.ids(), ["t1:waiting:1"]);
+        // No figure, so no summary: the same reply is still that question.
+        room.facts.clear();
+        say(&mut room, 100, &long("甲"));
+        assert_eq!(room.ids().len(), 1);
+        // Ends alike, then begins alike, then the same words a turn later.
+        say(&mut room, 100, &long("乙"));
+        say(&mut room, 100, &(long("甲") + "？"));
+        say(&mut room, 200, &long("甲"));
+        assert_eq!(
+            room.ids()[1..],
+            ["t1:result:1", "t1:result:2", "t2:result:1"]
+        );
+    }
+
+    /// Keeping a wait whose process ended must not keep quiet about what comes
+    /// after it: the owner may have dealt with it on the Mac, and the work
+    /// goes on to its end or to another prompt.
+    #[test]
+    fn what_follows_a_kept_wait_is_told_as_ever() {
+        const ALLOW: &str =
+            r#"{"status":"waiting","waitingFor":"permission prompt","state":"blocked","pid":10}"#;
+        let wants = |tool: &str| Turn {
+            tool: Some(tool.into()),
+            ..turn(100, "要跑一下")
+        };
+        let slept = |name: &str| {
+            let mut room = Room::claude(&format!("kept-{name}"));
+            room.cli("sid", cli(ALLOW));
+            room.turn("sid", wants("Bash make"));
+            room.run(5);
+            room.now += Duration::from_secs(8 * 60 * 60);
+            room.cli("sid", json!({"state":"blocked"}));
+            room.run(60);
+            assert_eq!(room.ids(), ["t1:waiting:1"], "{name}");
+            room
+        };
+        let work = |room: &mut Room, secs: u32| {
+            room.cli("sid", cli(&BUSY.replace("10", "11")));
+            room.turn("sid", mid_turn(100));
+            room.run(secs);
+        };
+        let allow = cli(&ALLOW.replace("10", "11"));
+
+        // Allowed on the Mac, and done.
+        let mut room = slept("done");
+        work(&mut room, 10);
+        room.cli("sid", cli(&IDLE.replace("10", "11")));
+        room.turn("sid", turn(100, "跑完了"));
+        room.run(10);
+        assert_eq!(room.ids(), ["t1:waiting:1", "t1:result:1"]);
+
+        // Allowed, and at once another one.
+        let mut room = slept("another");
+        work(&mut room, 5);
+        room.cli("sid", allow.clone());
+        room.turn("sid", wants("Edit main.rs"));
+        room.run(5);
+        assert_eq!(room.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        assert!(room.events()[1].text.ends_with("Edit main.rs"));
+
+        // The same one again counts by how long it was left, as ever.
+        for (secs, told) in [(10, 1), (40, 2)] {
+            let mut room = slept(&format!("same-{secs}"));
+            work(&mut room, secs);
+            room.cli("sid", allow.clone());
+            room.turn("sid", wants("Bash make"));
+            room.run(5);
+            assert_eq!(room.ids().len(), told, "left for {secs} s");
+            // Asleep once more it is no news, and left once more it is.
+            room.cli("sid", json!({"state":"blocked"}));
+            room.run(60);
+            assert_eq!(room.ids().len(), told);
+            work(&mut room, 40);
+            room.cli("sid", allow.clone());
+            room.turn("sid", wants("Bash make"));
+            room.run(5);
+            assert_eq!(room.ids().len(), told + 1, "after {secs} s and a sleep");
+        }
+
+        // Still blocked once it has a process: that is its host's own word.
+        let mut room = slept("awake");
+        room.cli("sid", json!({"status":"idle","state":"blocked","pid":11}));
+        room.turn("sid", turn(100, "没有权限，停在这里"));
+        room.run(5);
+        assert_eq!(room.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        assert!(room.events()[1].text.contains("没有权限"));
+    }
+
+    /// Two copies of one conversation edit the same files. Offering to wake
+    /// one while the other works is offering a refusal, or a clash.
+    #[test]
+    fn a_task_is_held_up_by_a_related_one_at_work_and_by_no_other() {
+        let mut room = Room::claude("sibling");
+        room.dispatched("claude", "copy", &["root", "sid"]);
+        room.dispatched("claude", "cousin", &["root"]);
+        room.dispatched("claude", "stranger", &[]);
+        for sid in ["sid", "cousin", "stranger"] {
+            room.cli(sid, cli(IDLE));
+            room.turn(sid, turn(100, "好"));
+        }
+        room.cli("copy", cli(BUSY));
+        room.turn("copy", mid_turn(100));
+        room.run(1);
+        let can = |sid: &str| room.task(sid).can;
+        for held in ["sid", "cousin"] {
+            assert_eq!(
+                can(held),
+                [Action::Queue, Action::Stop, Action::Finish],
+                "{held}"
+            );
+        }
+        assert!(can("stranger").contains(&Action::Say));
+        assert!(can("copy").contains(&Action::Redirect));
+        let copy = room.task("copy");
+        assert_eq!(copy.copy_of, Some(room.task("sid").task));
+    }
+
+    /// Each button the page shows is a promise. Reply to a session open on the
+    /// Mac, or a second message over a queued one, can only fail.
+    #[test]
+    fn what_can_be_done_follows_from_what_the_session_is_doing() {
+        use Action::{Cancel, Finish, Queue, Redirect, Say, Stop, Unarchive};
+        let free = Live {
+            free: Free::Yes,
+            stoppable: true,
+            redirectable: true,
+            closable: true,
+            ..Live::unknown()
+        };
+        let busy = Live {
+            free: Free::Later,
+            ..free.clone()
+        };
+        let down = Live {
+            stoppable: false,
+            redirectable: false,
+            ..free.clone()
+        };
+        let manual = Live {
+            free: Free::Later,
+            ..Live::unknown()
+        };
+        let none = Live::unknown();
+        let cases: [(&Live, bool, bool, bool, &[Action]); 9] = [
+            (&free, false, false, false, &[Say, Stop, Finish]),
+            (&free, false, true, false, &[Stop, Finish, Cancel]),
+            (&free, false, false, true, &[Queue, Stop, Finish]),
+            (&busy, false, false, false, &[Queue, Stop, Redirect, Finish]),
+            (&busy, false, true, false, &[Stop, Redirect, Finish, Cancel]),
+            (&down, false, false, false, &[Say, Finish]),
+            (&down, true, false, false, &[Say, Unarchive]),
+            (&manual, false, false, false, &[Queue]),
+            (&none, true, true, false, &[Unarchive, Cancel]),
+        ];
+        for (i, (live, archived, queued, sibling, want)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                can(live, archived, queued, sibling, false),
+                want,
+                "case {i}"
+            );
+        }
+        let mut room = Room::claude("manual");
+        room.cli(
+            "sid",
+            cli(r#"{"kind":"interactive","status":"idle","pid":10}"#),
+        );
+        room.turn("sid", turn(100, "好"));
+        room.run(1);
+        assert_eq!(room.task("sid").can, [Queue]);
+    }
+
+    /// Waking old subagents repeats their commands, so the page has to warn
+    /// first: also of a stop we did not make, and whenever it cannot be told.
+    #[test]
+    fn a_stopped_session_warns_of_its_subagents_until_they_are_known_to_be_over() {
+        let mut room = Room::claude("resumes");
+        let with = |agents: Known| Turn {
+            agents,
+            recorded_agents: agents,
+            ..turn(100, "好")
+        };
+        room.cli("sid", cli(r#"{"state":"stopped"}"#));
+        for (agents, warns) in [
+            (Known::Yes, true),
+            (Known::Unsure, true),
+            (Known::No, false),
+        ] {
+            room.turn("sid", with(agents));
+            room.since_poll = 0;
+            room.run(1);
+            assert_eq!(room.task("sid").resumes_agents, warns, "{agents:?}");
+            assert!(room.task("sid").can.contains(&Action::Say));
+        }
+        let before = StopSnapshot {
+            unfinished_agents: None,
+            ..stopped_at(100, "working")
+        };
+        room.begin(OpKind::Stop, before);
+        room.end(OpKind::Stop, json!({"ok":true}));
+        room.now += Duration::from_secs(2);
+        room.since_poll = 0;
+        room.run(1);
+        assert!(room.task("sid").resumes_agents, "our own stop said so");
+        room.cli("sid", cli(IDLE));
+        room.run(1);
+        assert!(
+            !room.task("sid").resumes_agents,
+            "it ran, and all were over"
+        );
+    }
+
+    /// A task outlives its figure: the page finds it only here. Archived ones
+    /// go first when there are too many, but never one whose message is still
+    /// to be sent, and one spoken to on the Mac is no longer archived.
+    #[test]
+    fn the_snapshot_keeps_tasks_without_a_figure_and_limits_archived_ones() {
+        let mut room = Room::new("archive");
+        for i in 0..60 {
+            room.dispatched("claude", &format!("s{i}"), &[]);
+        }
+        let start = unix(room.now);
+        for i in 0..58 {
+            let more = OpRow {
+                at: start - 100 + i,
+                session_id: Some(format!("s{i}")),
+                receipt: Some(json!({"ok":true})),
+                ..room.row()
+            };
+            let op_id = format!("00000000-0000-4000-8000-1000000000{i:02}");
+            room.op(OpKind::Finish, OpPhase::End, &op_id, more);
+        }
+        room.queue(OP, "s0", "别丢了我");
+        let spoke = |secs: u64| turn((start - 100 + secs) * 1000, "好");
+        room.turn("s1", spoke(50));
+        room.turn("s2", spoke(0));
+        room.agents.push(Agent {
+            session_id: "s59".into(),
+            ..agent()
+        });
+        room.run(2);
+        let (snap, tasks) = (room.snapshot(), room.tasks());
+        let has = |sid: &str| tasks.iter().find(|t| t.session_id == sid);
+        assert_eq!(tasks.iter().filter(|t| t.archived).count(), 51);
+        assert_eq!(
+            snap["truncated"],
+            json!({"agents":0,"ended":0,"archived":6})
+        );
+        let queued = has("s0").unwrap();
+        assert!(queued.archived);
+        assert_eq!(queued.queued.as_ref().unwrap().text, "别丢了我");
+        assert!(queued.can.contains(&Action::Cancel));
+        assert!(!has("s1").unwrap().archived, "it went on after that");
+        assert!(has("s2").is_none(), "the oldest archived ones go first");
+        assert!(has("s57").unwrap().archived && has("s58").is_some());
+        assert_eq!(snap["agents"][0]["task_ref"], 60);
+    }
+
+    fn agent() -> Agent {
         Agent {
-            session_id: id.into(),
+            session_id: "sid".into(),
             parent: None,
             source: "claude-code".into(),
             label: "cc·repo".into(),
@@ -170,205 +3545,2123 @@ mod tests {
             line: None,
             outcome: None,
             todos: vec![],
+            task_ref: None,
+            background: false,
+            ask: None,
         }
     }
-}
 
-const SAY_USAGE: &str =
-    "用法：agent-office say --host claude|cursor --session <id> --dir <目录> -- <消息>";
+    /// An older page reads exactly these fields of an agent, and the CLI and
+    /// the bridge read every field of a task: one left out hides all of them.
+    #[test]
+    fn the_snapshot_has_every_field_its_readers_ask_for() {
+        let plain = serde_json::to_value(agent()).unwrap();
+        let mut keys: Vec<&str> = plain.as_object().unwrap().keys().map(|k| &**k).collect();
+        keys.sort_unstable();
+        let mut old = [
+            "session_id",
+            "parent",
+            "source",
+            "label",
+            "cwd",
+            "group",
+            "status",
+            "since",
+            "role",
+            "line",
+            "outcome",
+            "todos",
+        ];
+        old.sort_unstable();
+        assert_eq!(keys, old);
+        let mut room = Room::claude("fields");
+        room.cli("sid", cli(IDLE));
+        let began = unix(room.now) - 100;
+        room.turn("sid", turn(began * 1000, "好"));
+        room.run(1);
+        let task = &room.snapshot()["tasks"][0];
+        for key in [
+            "task",
+            "session_id",
+            "host",
+            "role",
+            "dir",
+            "title",
+            "at",
+            "turn",
+            "group",
+            "run",
+            "outcome",
+            "by",
+            "since",
+            "text",
+            "wait",
+            "ask",
+            "background",
+            "resumes_agents",
+            "archived",
+            "copy_of",
+            "lineage",
+            "queued",
+            "can",
+        ] {
+            assert!(task.get(key).is_some(), "missing {key}: {task}");
+        }
+        assert_eq!(
+            (&task["group"], &task["run"]),
+            (&"done".into(), &"idle".into())
+        );
+        assert_eq!(
+            (&task["since"], &task["text"]),
+            (&(began + 1).into(), &"好".into())
+        );
+        // Nobody has read it for long enough: it is not news any more.
+        room.now += Duration::from_secs(15 * 60);
+        room.run(10);
+        assert_eq!(room.task("sid").group, TaskGroup::Idle);
+    }
 
-#[derive(Debug, PartialEq)]
-pub struct Say {
-    pub host: SayHost,
-    pub session: String,
-    pub dir: PathBuf,
-    pub text: String,
-}
+    /// The bridge takes a file that is still being written for a running
+    /// office. A window that hangs must not be kept alive by this thread.
+    #[test]
+    fn a_window_that_stopped_looking_is_not_kept_looking_alive() {
+        let mut room = Room::claude("hung");
+        room.run(1);
+        let path = room.dir.join("remote-state.json");
+        std::fs::remove_file(&path).unwrap();
+        room.desk.last = None;
+        let Some(long_ago) = Instant::now().checked_sub(WINDOW_GONE) else {
+            return;
+        };
+        *lock(&room.desk.shared.seen) = Some(Arc::new(Seen {
+            at: long_ago,
+            agents: Vec::new(),
+            facts: HashMap::new(),
+            waiting: false,
+        }));
+        room.desk.tick(room.now);
+        assert!(!path.exists());
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SayHost {
-    Claude,
-    Cursor,
-}
+    /// The bridge uploads on every write; rewriting an unchanged office each
+    /// tick would push the same state to the phone once a second.
+    #[test]
+    fn unchanged_office_is_not_rewritten() {
+        let dir = scratch("remote-unchanged");
+        let path = dir.join("remote-state.json");
+        let snap = |agents| Snapshot {
+            agents,
+            tasks: vec![],
+            truncated: None,
+        };
+        let first = write_if_changed(&path, &snap(vec![]), None).unwrap();
+        assert!(first.is_some());
+        std::fs::remove_file(&path).unwrap();
+        let again = write_if_changed(&path, &snap(vec![]), first.as_deref()).unwrap();
+        assert!(again.is_none());
+        assert!(
+            !path.exists(),
+            "an unchanged office must not touch the file"
+        );
+        let changed = write_if_changed(&path, &snap(vec![agent()]), first.as_deref()).unwrap();
+        assert!(changed.is_some());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""session_id":"sid""#));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
-pub fn parse_say(args: &[&str]) -> anyhow::Result<Say> {
-    let (mut host, mut session, mut dir) = (None, None, None);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match *a {
-            "--host" => {
-                host = Some(match it.next().copied() {
-                    Some("claude" | "claude-code") => SayHost::Claude,
-                    Some("cursor") => SayHost::Cursor,
-                    Some(other) => anyhow::bail!(
-                        "{other} 的会话不能从这里续聊：只支持 Claude Code 和 Cursor"
-                    ),
-                    None => anyhow::bail!("{SAY_USAGE}"),
-                })
+    /// Past an hour the panel writes `1h09m`. Left in, every minute of a long
+    /// turn was a changed office to upload, and once a message to push.
+    #[test]
+    fn the_clock_is_cut_off_whatever_its_form() {
+        for clock in ["5s", "12m", "3h", "1h09m", "1h10m"] {
+            assert_eq!(strip_clock(&format!("▸ 调研 {clock}")), "▸ 调研", "{clock}");
+        }
+        for status in [
+            "… 思考中",
+            "⚠ 5 分钟没动静",
+            "▸ 测试 h",
+            "▸ h09m",
+            "▸ 1h09",
+            "x 1d",
+        ] {
+            assert_eq!(strip_clock(status), status);
+        }
+    }
+
+    // ── Cursor and DSH ───────────────────────────────────────────────────
+
+    fn cursor_run(room: &Room, op_id: &str, log_from: u64, run: (i32, u64)) {
+        let (pid, start) = run;
+        let more = OpRow {
+            run: Some(OpRun {
+                pid,
+                start,
+                log_from,
+            }),
+            ..room.row()
+        };
+        room.op(OpKind::Say, OpPhase::Spawned, op_id, more);
+        room.op(
+            OpKind::Say,
+            OpPhase::End,
+            op_id,
+            OpRow {
+                receipt: Some(json!({"ok":true})),
+                ..room.row()
+            },
+        );
+    }
+
+    /// Every run appends to one log. Read from its start, the last run's
+    /// result would be pushed as this one's while this one still works.
+    #[test]
+    fn a_cursor_turn_is_read_from_its_own_output_and_process() {
+        let mut room = Room::new("cursor");
+        room.dispatched("cursor", "sid", &[]);
+        let log = room.dir.join("cursor-sid.log");
+        let first = "{\"type\":\"result\",\"is_error\":false,\"result\":\"第一轮好了\"}\n";
+        std::fs::write(&log, first).unwrap();
+        let me = std::process::id() as i32;
+        let start = pixtuoid_core::source::pid_start_marker(me).unwrap();
+        // A pid alone may be someone else's by now: that run is over.
+        cursor_run(&room, OP, 0, (me, start + 1));
+        room.run(10);
+        assert_eq!(room.events()[0].text, "第一轮好了");
+        assert_eq!(room.task("sid").run, RunState::Exited);
+        assert_eq!(room.task("sid").can, [Action::Say, Action::Finish]);
+
+        cursor_run(&room, OP2, first.len() as u64, (me, start));
+        room.run(20);
+        assert_eq!(room.ids().len(), 1, "the new run has not ended");
+        let task = room.task("sid");
+        assert_eq!(
+            (task.turn, task.group, task.run),
+            (2, TaskGroup::Working, RunState::Running)
+        );
+        assert_eq!(
+            task.can,
+            [
+                Action::Queue,
+                Action::Stop,
+                Action::Redirect,
+                Action::Finish
+            ]
+        );
+        // In two writes, the first ending inside a character.
+        let line =
+            "{\"type\":\"result\",\"is_error\":false,\"result\":\"好。\\n\\n问：红还是蓝\"}\n";
+        let (a, b) = line.as_bytes().split_at(48);
+        for part in [a, b] {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            std::io::Write::write_all(&mut file, part).unwrap();
+            room.run(5);
+        }
+        let event = room.events().pop().unwrap();
+        assert_eq!(
+            (event.kind, event.text.as_str()),
+            (Kind::Waiting, "问：红还是蓝")
+        );
+        assert_eq!(event.turn, 2);
+    }
+
+    /// cursor-agent leaves no result when it dies, nor when it is stopped.
+    /// Only the journal tells the two apart.
+    #[test]
+    fn a_cursor_run_without_a_result_was_stopped_or_failed() {
+        let run_row = OpRow {
+            run: Some(OpRun {
+                pid: 1,
+                start: 1,
+                log_from: 0,
+            }),
+            ..Room::new("cursor-row").row()
+        };
+        let stop = OpRow {
+            kind: OpKind::Stop,
+            op_id: OP2.into(),
+            run: None,
+            before: Some(StopSnapshot::default()),
+            ..run_row.clone()
+        };
+        let outcome = |end: &CursorEnd, rows: &[&OpRow]| {
+            let live = cursor_live(OP, end, false, rows, None);
+            match live.obs.phase {
+                Phase::Finished {
+                    outcome, by, text, ..
+                } => (outcome, by, text),
+                other => panic!("{other:?}"),
             }
-            "--session" => session = it.next().map(|s| (*s).to_owned()),
-            "--dir" => dir = it.next().map(PathBuf::from),
-            "--" => break,
-            _ => anyhow::bail!("{SAY_USAGE}"),
-        }
+        };
+        let died = CursorEnd {
+            result: None,
+            stray: "Error: not signed in".into(),
+        };
+        let (what, by, text) = outcome(&died, &[&run_row]);
+        assert_eq!((what, by), (Outcome::Failed, None));
+        assert!(text.contains("not signed in"));
+        let (what, by, _) = outcome(&died, &[&run_row, &stop]);
+        assert_eq!((what, by), (Outcome::Stopped, Some(StoppedBy::Remote)));
+        // That stop was of the run before this one.
+        let (what, ..) = outcome(&died, &[&stop, &run_row]);
+        assert_eq!(what, Outcome::Failed);
+        let error = CursorEnd {
+            result: Some((true, "额度用完了".into())),
+            stray: String::new(),
+        };
+        let (what, _, text) = outcome(&error, &[&run_row]);
+        assert_eq!(what, Outcome::Failed);
+        assert!(text.contains("额度用完了"));
     }
-    let text = it.copied().collect::<Vec<_>>().join(" ");
-    let (Some(host), Some(session), Some(dir)) = (host, session, dir) else {
-        anyhow::bail!("{SAY_USAGE}");
-    };
-    // The id lands in argv and in a log file name: only a uuid's shape, so
-    // nothing like `-` or `--x` can pass for one.
-    anyhow::ensure!(is_uuid(&session), "会话 id 不对：{session}");
-    anyhow::ensure!(!text.trim().is_empty(), "消息是空的");
-    Ok(Say { host, session, dir, text })
-}
 
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
-
-/// The arguments that continue `session` with `text`, unattended as a
-/// `--submit` dispatch is: nobody is at the Mac to approve a tool.
-pub fn say_args(say: &Say) -> Vec<String> {
-    match say.host {
-        SayHost::Claude => vec![
-            "--bg".into(),
-            "--resume".into(),
-            say.session.clone(),
-            "--permission-mode".into(),
-            "bypassPermissions".into(),
-            // A message is text: `- 列表` or `--add-dir=/` must not parse as a flag.
-            "--".into(),
-            say.text.clone(),
-        ],
-        SayHost::Cursor => vec![
-            "--print".into(),
-            "--trust".into(),
-            "--force".into(),
-            "--output-format".into(),
-            "stream-json".into(),
-            "--resume".into(),
-            say.session.clone(),
-            "--".into(),
-            say.text.clone(),
-        ],
-    }
-}
-
-pub fn say_cli(args: &[&str]) -> anyhow::Result<()> {
-    let say = parse_say(args)?;
-    let dir = say
-        .dir
-        .canonicalize()
-        .map_err(|_| anyhow::anyhow!("没有 {} 这个目录", say.dir.display()))?;
-    let id = match say.host {
-        SayHost::Claude => {
-            let bin = crate::roles::claude_bin()
-                .ok_or_else(|| anyhow::anyhow!("找不到 claude 命令：装好 Claude Code"))?;
-            crate::roles::claude_signed_in(&bin).map_err(anyhow::Error::msg)?;
-            crate::roles::start_bg(&bin, &dir, &say_args(&say)).map_err(anyhow::Error::msg)?
-        }
-        SayHost::Cursor => {
-            say_cursor(&say, &dir)?;
-            say.session.clone()
-        }
-    };
-    // `--bg --resume` on a session still open elsewhere runs a copy under a
-    // new id. Saying so, and keeping the copy on the ledger, is how its reply
-    // can be found at all.
-    let copy = id != say.session;
-    if copy {
-        let row = crate::events::LedgerRow::new(&id, "claude", "", &dir.display().to_string(), &say.text);
-        crate::events::append_ledger(&crate::events::ledger_path(), &row)?;
-    }
-    println!("{}", serde_json::json!({ "ok": true, "session_id": id, "copy": copy }));
-    Ok(())
-}
-
-#[cfg(unix)]
-fn say_cursor(say: &Say, dir: &std::path::Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::CommandExt;
-    let bin = crate::cursor::bin()
-        .ok_or_else(|| anyhow::anyhow!("找不到 cursor-agent：装好 Cursor CLI"))?;
-    let log_path = crate::events::cursor_log_path(&say.session);
-    // Appended: the dispatch's own lines stay for whoever reads why it failed.
-    let before = std::fs::metadata(&log_path).map_or(0, |m| m.len());
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)?;
-    let mut child = std::process::Command::new(&bin)
-        .args(say_args(say))
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()?;
-    // A turn runs for minutes; only a quick non-zero exit is a failure here.
-    match crate::roles::wait_up_to(&mut child, std::time::Duration::from_secs(5))? {
-        Some(status) if !status.success() => {
-            // Only this run's lines: the last line before it is an old result.
-            let all = std::fs::read(&log_path)?;
-            let mine = all.get(usize::try_from(before).unwrap_or(0)..).unwrap_or_default();
-            let err = crate::roles::last_line(&String::from_utf8_lossy(mine));
-            anyhow::bail!(if err.is_empty() { "cursor-agent 续聊失败".into() } else { err })
-        }
-        _ => Ok(()),
-    }
-}
-
-#[cfg(not(unix))]
-fn say_cursor(_: &Say, _: &std::path::Path) -> anyhow::Result<()> {
-    anyhow::bail!("cursor 续聊只支持 macOS / Linux")
-}
-
-#[cfg(test)]
-mod say_tests {
-    use super::*;
-
+    /// A DSH Host that restarts aborts its turns, which its owner never did.
+    /// Told as their stop, they would not know that the work was cut off.
     #[test]
-    fn a_reply_continues_the_same_session_unattended() {
-        // The page's reply must land in the session it was typed under, and
-        // run without a prompt: nobody is at the Mac to click Allow.
-        let id = "2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c";
-        let say = parse_say(&["--host", "claude-code", "--session", id, "--dir", "/r", "--", "再", "跑一次"]).unwrap();
-        assert_eq!(say.text, "再 跑一次");
-        let args = say_args(&say);
-        assert_eq!(&args[..3], ["--bg", "--resume", id]);
-        assert!(args.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
-        assert_eq!(args.last().unwrap(), "再 跑一次");
-        let cursor = say_args(&Say { host: SayHost::Cursor, ..say });
-        assert!(cursor.windows(2).any(|w| w == ["--resume", id]));
+    fn a_dsh_turn_is_told_by_how_its_log_says_it_ended() {
+        use Outcome::{Done, Failed, Stopped};
+        let at = 1_800_000_000;
+        let log = |reply: &str, end: Value| {
+            let mut t = Transcript::default();
+            let said = json!({"type":"user","timestamp":"2027-01-15T07:59:00.000Z",
+                "message":{"content":"写接口"}});
+            t.feed(&said.to_string());
+            let reply = json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":reply}]}});
+            t.feed(&reply.to_string());
+            let mut end = end;
+            end["type"] = "agent-office".into();
+            end["event"] = "turn_end".into();
+            end["timestamp"] = "2027-01-15T08:00:00.000Z".into();
+            t.feed(&end.to_string());
+            t
+        };
+        let mut stop = OpRow {
+            kind: OpKind::Stop,
+            at: at - 2,
+            ..Room::new("dsh-row").row()
+        };
+        let mut over = stop.clone();
+        (over.phase, over.at) = (OpPhase::End, at);
+        let ops = SessionOps::default();
+        let cases = [
+            (json!({"reason":"completed"}), Done, None, false),
+            (json!({"reason":"max-tokens"}), Done, None, false),
+            (
+                json!({"reason":"aborted","cause":"user"}),
+                Stopped,
+                Some(StoppedBy::Local),
+                false,
+            ),
+            (
+                json!({"reason":"aborted","cause":"user"}),
+                Stopped,
+                Some(StoppedBy::Remote),
+                true,
+            ),
+            (
+                json!({"reason":"aborted","cause":"disposed"}),
+                Failed,
+                None,
+                true,
+            ),
+            (json!({"reason":"error"}), Failed, None, false),
+            (json!({"reason":"blocked"}), Failed, None, false),
+        ];
+        for (end, outcome, by, remote) in cases {
+            let rows: &[&OpRow] = if remote { &[&stop, &over] } else { &[] };
+            let live = dsh_live(&log("说到一半", end.clone()), rows, &ops, None);
+            match &live.obs.phase {
+                Phase::Finished {
+                    outcome: o,
+                    by: b,
+                    text,
+                    ..
+                } => {
+                    assert_eq!((*o, *b), (outcome, by), "{end}");
+                    assert!(text.contains("说到一半"));
+                    assert_eq!(text.contains("被截断"), end["reason"] == "max-tokens");
+                }
+                other => panic!("{end}: {other:?}"),
+            }
+            assert_eq!(live.run == RunState::Stopped, outcome == Stopped, "{end}");
+            assert_eq!(live.obs.since, Some(at));
+        }
+        let asked = log("好。\n\n问：红还是蓝", json!({"reason":"completed"}));
+        let question = dsh_live(&asked, &[], &ops, None);
+        assert!(matches!(question.obs.phase, Phase::Waiting { .. }));
+        // A stop of an earlier turn, and one whose process died.
+        (stop.at, over.at) = (at - 500, at - 490);
+        let end = json!({"reason":"aborted","cause":"user"});
+        let by =
+            |ops: &SessionOps| match dsh_live(&log("", end.clone()), &[&stop, &over], ops, None)
+                .obs
+                .phase
+            {
+                Phase::Finished { by, .. } => by,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(by(&ops), Some(StoppedBy::Local));
+        // Running again, whatever the log has got to: it is not stopped.
+        let again = hooked(Hook::Running, UNIX_EPOCH + Duration::from_secs(at + 1));
+        let live = dsh_live(&log("", end.clone()), &[], &ops, Some(&again));
+        assert_eq!(
+            (live.obs.phase, live.run),
+            (Phase::Unknown, RunState::Unknown)
+        );
     }
 
+    /// DSH's own questions are in no log of ours, and a turn that has not
+    /// ended has no result whatever its figure does.
     #[test]
-    fn a_message_that_looks_like_a_flag_stays_a_message() {
-        // A markdown list item failed as `unknown option`, and `--add-dir=/`
-        // would have changed how the session runs.
-        let id = "2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c";
-        for host in ["claude", "cursor"] {
-            let say = parse_say(&["--host", host, "--session", id, "--dir", "/r", "--", "--add-dir=/"]).unwrap();
-            let args = say_args(&say);
-            let n = args.len();
-            assert_eq!(&args[n - 2..], ["--", "--add-dir=/"], "{host}: {args:?}");
+    fn a_dsh_turn_without_an_end_goes_by_the_window() {
+        let mut t = Transcript::default();
+        let said = json!({"type":"user","timestamp":"2027-01-15T07:59:00.000Z",
+            "message":{"content":"写接口"}});
+        t.feed(&said.to_string());
+        let phase = |fact: Option<&Fact>| dsh_live(&t, &[], &SessionOps::default(), fact).obs.phase;
+        let with = |hook| hooked(hook, SystemTime::now());
+        assert_eq!(phase(None), Phase::Unknown);
+        assert_eq!(phase(Some(&with(Hook::Idle))), Phase::Unknown);
+        assert_eq!(phase(Some(&with(Hook::Running))), Phase::Working);
+        let mut stuck = with(Hook::Running);
+        stuck.stuck = Some(Stuck::Quiet(7));
+        assert!(matches!(phase(Some(&stuck)), Phase::Stuck { key, .. } if key == "quiet"));
+        assert!(matches!(
+            phase(Some(&with(Hook::Waiting(Some("选一个".into()))))),
+            Phase::Waiting { text, .. } if text.contains("选一个")
+        ));
+    }
+
+    // ── sending what is queued ───────────────────────────────────────────
+
+    /// How every stand-in begins. Its `running.` file is there for as long as
+    /// it is, so a test can wait for it to be gone; once the test has put up
+    /// `closed`, a new one ends at once. Whatever it waits for, it waits by
+    /// `pause`, which ends it when its folder or its script goes, at `closed`,
+    /// or after a minute by the clock: nobody else may be left to end it, and
+    /// a slow machine stretches any count. No stand-in sends a signal.
+    #[cfg(unix)]
+    const STAND_IN: &str = r#"#!/bin/sh
+PATH=/bin:/usr/bin
+began=$(date +%s)
+limit=${AO_STAND_IN_LIMIT:-60}
+[ "$limit" -le 60 ] 2> /dev/null || limit=60
+pause() {
+    [ -d 'ROOT' ] && [ -e 'ROOT/SCRIPT' ] && [ ! -e 'ROOT/closed' ] || exit 9
+    now=$(date +%s)
+    [ "$now" -ge "$began" ] && [ $((now - began)) -lt "$limit" ] || exit 9
+    sleep 0.05
+}
+cd 'ROOT' && : > "running.$$" || exit 9
+trap 'rm -f "ROOT/running.$$"' EXIT
+[ ! -e 'ROOT/closed' ] || exit 9
+"#;
+
+    #[cfg(unix)]
+    fn stand_in(root: &Path, script: &str, body: &str) -> String {
+        let root = root.display().to_string();
+        assert!(!root.ends_with('/') && !root.contains('\''), "{root}");
+        (STAND_IN.to_owned() + body)
+            .replace("ROOT", &root)
+            .replace("SCRIPT", script)
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, text: &str) {
+        // Moved into place, as an install does it.
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&tmp, mode).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    fn still_running(root: &Path) -> Vec<String> {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("running."))
+            .collect()
+    }
+
+    /// Have every stand-in under `root` end, and remove it once they all have.
+    /// A test that failed leaves its folder to be read, and no process either
+    /// way: one left behind fails the test.
+    fn close(root: &Path) {
+        for name in ["closed", "go", "quit"] {
+            let _ = std::fs::write(root.join(name), "");
+        }
+        let start = Instant::now();
+        while !still_running(root).is_empty() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = still_running(root);
+        if std::thread::panicking() {
+            eprintln!("{}: still running: {left:?}", root.display());
+            return;
+        }
+        assert!(left.is_empty(), "{}: {left:?}", root.display());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An `agent-office` to send with. It notes every call before it does
+    /// `deliver`.
+    #[cfg(unix)]
+    fn program(dir: &Path, deliver: &str) -> PathBuf {
+        let path = dir.join("agent-office-stub");
+        let body =
+            format!("echo \"$*\" >> calls\n[ \"$1 $2\" = 'say --deliver' ] || exit 9\n{deliver}\n");
+        write_script(&path, &stand_in(dir, "agent-office-stub", &body));
+        path
+    }
+
+    fn calls(room: &Room, what: &str) -> usize {
+        let text = std::fs::read_to_string(room.dir.join("calls")).unwrap_or_default();
+        text.lines().filter(|l| l.starts_with(what)).count()
+    }
+
+    /// Real time, for a real process: until `done`, ticking as the thread does.
+    fn until(room: &mut Room, what: &str, done: impl Fn(&Room) -> bool) {
+        let start = Instant::now();
+        while !done(room) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "waited for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            room.desk.tick(room.now);
         }
     }
 
+    #[cfg(unix)]
+    fn idle_with(name: &str, deliver: &str) -> Room {
+        let mut room = Room::claude(name);
+        room.desk.deliveries.exe = program(&room.dir, deliver);
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", turn(100, "好"));
+        room
+    }
+
+    /// A process per second for an empty queue would be a process per second
+    /// for good. One session's message takes one at a time, and the page says
+    /// what it now waits for and not what it first did.
+    #[cfg(unix)]
     #[test]
-    fn hosts_and_ids_that_cannot_be_resumed_are_refused() {
-        // dsh and Codex have no resume path here; saying so beats a silent no-op.
-        assert!(parse_say(&["--host", "dsh", "--session", "2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c", "--dir", "/r", "--", "x"]).is_err());
-        // The id becomes a file name and an argument: nothing but a uuid's characters.
-        assert!(parse_say(&["--host", "claude", "--session", "../x", "--dir", "/r", "--", "x"]).is_err());
-        assert!(parse_say(&["--host", "claude", "--session", "--", "--dir", "/r", "--", "x"]).is_err());
-        assert!(parse_say(&["--host", "claude", "--session", "2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c", "--dir", "/r", "--", " "]).is_err());
+    fn only_a_queued_message_starts_a_delivery_and_one_at_a_time() {
+        let busy = r#"echo '{"ok":true,"op":"deliver","queued":true,"blocked_by":"sibling_busy","other":{"task":3,"session_id":"x","title":"别的"}}'"#;
+        let mut room = idle_with(
+            "deliver",
+            &format!(
+                "echo $$ $(ps -o pgid= -p $$) > group\n\
+                 while [ ! -e go ]; do pause; done\n{busy}"
+            ),
+        );
+        room.run(60);
+        assert!(room.desk.deliveries.tried.is_empty(), "nothing is queued");
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        let task = room.task("sid");
+        assert_eq!(
+            task.queued.unwrap().blocked_by,
+            BlockedBy::Busy,
+            "from its receipt"
+        );
+        assert_eq!(task.can, [Action::Stop, Action::Finish, Action::Cancel]);
+        until(&mut room, "the delivery", |r| {
+            calls(r, "say --deliver") == 1
+        });
+        // Whatever changes meanwhile, and however long it takes.
+        for i in 1..5 {
+            room.turn("sid", turn(100 + i, "好"));
+            room.desk.deliveries.tried.clear();
+            room.run(5);
+        }
+        assert_eq!(calls(&room, "say --deliver"), 1);
+        assert_eq!(calls(&room, ""), 1, "and nothing else is run");
+        // Whatever ends the window's group must not end it part way.
+        let group = std::fs::read_to_string(room.dir.join("group")).unwrap();
+        let ids: Vec<&str> = group.split_whitespace().collect();
+        assert!(ids.len() == 2 && ids[0] == ids[1], "{group}");
+        std::fs::write(room.dir.join("go"), "").unwrap();
+        until(&mut room, "its answer", |r| {
+            !r.desk.deliveries.blocked.is_empty()
+        });
+        room.run(1);
+        let queued = room.task("sid").queued.unwrap();
+        assert_eq!(queued.blocked_by, BlockedBy::SiblingBusy);
+        assert_eq!(queued.other.unwrap().task, Some(3));
+        let text = std::fs::read_to_string(room.dir.join("calls")).unwrap();
+        assert!(
+            text.contains(&format!("say --deliver --op-id {OP}\n")),
+            "{text}"
+        );
+    }
+
+    /// The program is missing for a moment each time it is replaced. A
+    /// message given up on then would stay queued for good with nobody told.
+    #[cfg(unix)]
+    #[test]
+    fn a_delivery_that_could_not_start_is_tried_again() {
+        let mut room = idle_with("no-start", "echo '{}'");
+        let (exe, away) = (
+            room.dir.join("agent-office-stub"),
+            room.dir.join("moved-away"),
+        );
+        std::fs::rename(&exe, &away).unwrap();
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        assert_eq!(room.desk.deliveries.tried.len(), 1);
+        until(&mut room, "its failure", |r| {
+            r.desk.deliveries.out.is_empty()
+        });
+        assert!(room.task("sid").queued.is_some());
+        std::fs::rename(&away, &exe).unwrap();
+        due(&mut room);
+        room.run(1);
+        until(&mut room, "the delivery", |r| {
+            calls(r, "say --deliver") == 1
+        });
+        assert!(room.events().iter().all(|e| e.kind != Kind::Stuck));
+    }
+
+    /// What d7e4d4c did: `main` opened a window on any command it did not
+    /// know, which emptied the events, and `parse_say` gave up on the first
+    /// option it did not.
+    #[cfg(unix)]
+    fn old_program(dir: &Path) {
+        program(dir, "");
+        let script = "#!/bin/sh\ncd 'DIR' || exit 9\necho \"$*\" >> old-calls\n\
+             if [ \"$1\" = say ]; then\n\
+             echo 'Error: 用法：agent-office say --host claude|cursor --session <id> --dir <目录> -- <消息>' >&2\n\
+             exit 1\nfi\n\
+             echo opened >> windows; : > events.jsonl\n"
+            .replace("DIR", &dir.display().to_string());
+        write_script(&dir.join("agent-office-stub"), &script);
+    }
+
+    /// As if enough time had gone by for another try.
+    fn due(room: &mut Room) {
+        for tried in room.desk.deliveries.tried.values_mut() {
+            tried.at = tried.at.checked_sub(DELIVER_AGAIN).unwrap();
+        }
+    }
+
+    /// The program is replaced under a running window, after a rollback by an
+    /// older one, and at no moment can that be ruled out. It must neither open
+    /// a window, which would take the socket and empty the events, nor cost
+    /// the message. It is left alone until it changes, and what comes then
+    /// sends the message once.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_program_opens_no_window_and_costs_no_message() {
+        let end = r#"cat end.json >> ops.jsonl; rm -f queue/*.json; echo sent >> sent; echo '{"ok":true,"op":"say","queued":false}'"#;
+        let mut room = idle_with("older", end);
+        let row = OpRow {
+            phase: OpPhase::End,
+            receipt: Some(json!({"ok":true,"queued":false})),
+            ..room.row()
+        };
+        let row = serde_json::to_string(&row).unwrap() + "\n";
+        std::fs::write(room.dir.join("end.json"), row).unwrap();
+        room.run(10);
+        let events = std::fs::read(room.dir.join("events.jsonl")).unwrap();
+        assert!(!events.is_empty());
+        old_program(&room.dir);
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        until(&mut room, "its refusal", |r| {
+            r.desk.deliveries.out.is_empty()
+        });
+        for _ in 0..5 {
+            due(&mut room);
+            room.run(5);
+            assert!(room.desk.deliveries.out.is_empty(), "it is run once");
+        }
+        let old_calls = std::fs::read_to_string(room.dir.join("old-calls")).unwrap();
+        assert!(!room.dir.join("windows").exists(), "{old_calls}");
+        assert_eq!(old_calls, format!("say --deliver --op-id {OP}\n"));
+        let now = std::fs::read(room.dir.join("events.jsonl")).unwrap();
+        assert_eq!(now, events, "nothing lost, and no failure told");
+        let state = room.desk.store.op_status(OP).unwrap().0;
+        assert_eq!(state, OpState::Queued);
+        assert_eq!(room.task("sid").queued.unwrap().text, "选蓝色");
+
+        program(&room.dir, end);
+        due(&mut room);
+        room.run(1);
+        until(&mut room, "the delivery", |r| {
+            r.dir.join("sent").exists() && r.desk.deliveries.out.is_empty()
+        });
+        for _ in 0..5 {
+            due(&mut room);
+            room.run(5);
+        }
+        let sent = std::fs::read_to_string(room.dir.join("sent")).unwrap();
+        assert_eq!(sent, "sent\n");
+        assert_eq!(calls(&room, ""), 1);
+        assert!(room.task("sid").queued.is_none());
+    }
+
+    /// Only the old usage line means an old program. Taken for one, a build
+    /// that failed for a moment would never be tried again, and the message
+    /// would wait until the next install.
+    #[cfg(unix)]
+    #[test]
+    fn any_other_failure_is_tried_again() {
+        let usage = "echo '用法：agent-office say --host claude|cursor'";
+        for (name, says) in [
+            ("silent", "exit 1".to_owned()),
+            ("garbled", "echo '{\"ok\":tr'; exit 1".to_owned()),
+            ("not-an-object", "echo 1; exit 1".to_owned()),
+            ("usage-but-fine", format!("{usage}; exit 0")),
+            (
+                "replaced",
+                format!("{usage}; echo >> agent-office-stub; exit 1"),
+            ),
+        ] {
+            let mut room = idle_with(&format!("again-{name}"), &says);
+            room.queue(OP, "sid", "选蓝色");
+            for n in 1..=2 {
+                due(&mut room);
+                room.run(1);
+                until(&mut room, name, |r| r.desk.deliveries.out.is_empty());
+                assert_eq!(calls(&room, "say --deliver"), n, "{name}");
+            }
+            assert!(room.task("sid").queued.is_some(), "{name}");
+            assert!(room.events().iter().all(|e| e.kind != Kind::Stuck));
+        }
+    }
+
+    /// The build that answered was put there after the one looked at. Noted
+    /// as too old, that one would never be used, were it to come back.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_replaced_while_it_ran_is_not_the_one_found_too_old() {
+        let usage = "echo '用法：agent-office say --host claude|cursor'";
+        let mut room = idle_with("which-build", &format!("{usage}; exit 1"));
+        let store = Store::at(&room.dir);
+        room.queue(OP, "sid", "选蓝色");
+        let exe = room.desk.deliveries.exe.clone();
+        let build = build_of(&exe).unwrap();
+        let old = deliver(&store, &exe, OP).unwrap_err();
+        assert_eq!(old, NoAnswer::TooOld(build));
+        room.desk.deliveries.exe = program(
+            &room.dir,
+            &format!("{usage}; echo >> agent-office-stub; exit 1"),
+        );
+        let replaced = deliver(&store, &exe, OP).unwrap_err();
+        assert!(matches!(replaced, NoAnswer::Failed(_)), "{replaced:?}");
+    }
+
+    fn within(secs: u64, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(secs),
+                "{what} took over {secs} s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A stand-in waits for its test, and can outlive it. With its folder gone
+    /// it once went on for as long as the machine was up, unseen.
+    #[cfg(unix)]
+    #[test]
+    fn a_stand_in_ends_when_its_folder_goes() {
+        let root = scratch("desk-folder-goes");
+        let exe = program(&root, "while [ ! -e go ]; do pause; done");
+        let mut child = Command::new(&exe)
+            .args(["say", "--deliver"])
+            .spawn()
+            .unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let start = root.join("bin/start");
+        write_script(&start, &stand_in(&root, "bin/start", START));
+        let out = Command::new(&start).arg("1").output().unwrap();
+        let pid: i32 = String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let began = pixtuoid_core::source::pid_start_marker(pid).expect("it runs");
+        within(10, "the start", || still_running(&root).len() == 2);
+        assert_eq!(child.try_wait().unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        let child = std::cell::RefCell::new(child);
+        within(5, "the stand-in's end", || {
+            child.borrow_mut().try_wait().unwrap().is_some()
+        });
+        within(5, "the session's end", || {
+            pixtuoid_core::source::pid_start_marker(pid) != Some(began)
+        });
+    }
+
+    /// A killed test lifts no hold and removes no folder. Only the clock ends
+    /// what it left then, however slow the machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_stand_in_ends_by_the_clock_when_its_test_is_killed() {
+        let limit = STAND_IN.lines().find(|l| l.starts_with("limit="));
+        assert_eq!(limit, Some("limit=${AO_STAND_IN_LIMIT:-60}"));
+        let mut room = Room::claude("killed");
+        program(&room.dir, "while [ ! -e go ]; do pause; done");
+        room.queue(OP, "sid", "选蓝色");
+        let mut test = Command::new(std::env::current_exe().unwrap())
+            .args(["remote::tests::as_a_program", "--exact", "--nocapture"])
+            .env("AO_AS_PROGRAM", format!("killed {}", room.dir.display()))
+            .env("AO_STAND_IN_LIMIT", "3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        within(10, "the start", || still_running(&room.dir).len() == 1);
+        // Its own child, not waited for yet, so the pid is still its.
+        test.kill().unwrap();
+        test.wait().unwrap();
+        assert_eq!(still_running(&room.dir).len(), 1, "it outlives its test");
+        within(8, "the end", || still_running(&room.dir).is_empty());
+        assert!(!room.dir.join("go").exists());
+        room.run(1);
+    }
+
+    /// The end of a test is when a last delivery is easily on its way. Were
+    /// the folder removed under it, it would be left waiting.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_ends_only_after_the_delivery_it_just_started() {
+        for i in 0..10 {
+            let mut room = idle_with(
+                &format!("last-{i}"),
+                "echo started > started; while [ ! -e go ]; do pause; done; echo '{}'",
+            );
+            room.queue(OP, "sid", "选蓝色");
+            room.run(1);
+            assert_eq!(room.desk.deliveries.out.len(), 1);
+            let dir = room.dir.clone();
+            let start = Instant::now();
+            drop(room);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(!dir.exists(), "{i}");
+        }
+    }
+
+    /// The try before may have sent it and died before it could say so. What
+    /// the window last read of the journal does not know that.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_no_longer_queued_is_not_tried_again() {
+        let room = idle_with("over", "echo '{}'");
+        let exe = room.desk.deliveries.exe.clone();
+        let store = Store::at(&room.dir);
+        room.queue(OP, "sid", "选蓝色");
+        deliver(&store, &exe, OP).unwrap();
+        assert_eq!(calls(&room, ""), 1);
+        let begin = room.row();
+        room.op(OpKind::Say, OpPhase::Begin, OP, begin);
+        let cut_off = deliver(&store, &exe, OP).unwrap();
+        ended(&room, &json!({"ok":true,"queued":false}));
+        let over = deliver(&store, &exe, OP).unwrap();
+        assert_eq!(
+            (&cut_off["queued"], &over["queued"]),
+            (&false.into(), &false.into())
+        );
+        std::fs::remove_file(room.dir.join("ops.jsonl")).unwrap();
+        std::fs::create_dir(room.dir.join("ops.jsonl")).unwrap();
+        assert!(deliver(&store, &exe, OP).is_err(), "it cannot be told");
+        assert_eq!(calls(&room, ""), 1);
+    }
+
+    /// The text is deleted as the message ends. Sent before it was put aside,
+    /// a message that failed could not be quoted to whoever has to send it
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_sent_before_its_text_is_safe() {
+        let mut room = idle_with("unsaved", "echo '{}'");
+        room.queue(OP, "sid", "选蓝色");
+        // The state cannot be replaced.
+        let tmp = room.dir.join("watch-state.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        room.run(30);
+        assert!(room.desk.deliveries.tried.is_empty());
+        assert!(room.task("sid").queued.is_some(), "and it stays queued");
+        room.restart();
+        std::fs::remove_dir(&tmp).unwrap();
+        // Its text cannot be read, which is not an empty text either.
+        let body = room.dir.join(format!("queue/{OP}.json"));
+        let kept = std::fs::read(&body).unwrap();
+        std::fs::write(&body, "{").unwrap();
+        room.run(5);
+        assert!(room.desk.deliveries.tried.is_empty());
+        std::fs::write(&body, kept).unwrap();
+        room.run(1);
+        until(&mut room, "the delivery", |r| {
+            calls(r, "say --deliver") == 1
+        });
+        let saved = std::fs::read_to_string(room.dir.join("watch-state.json")).unwrap();
+        assert!(saved.contains("选蓝色"));
+        #[cfg(unix)]
+        assert_eq!(
+            crate::atomic::tests::mode(&room.dir.join("watch-state.json")),
+            0o600
+        );
+    }
+
+    /// Ends `OP` the way the real `deliver` does: the row, then the body.
+    fn ended(room: &Room, receipt: &Value) {
+        room.end(OpKind::Say, receipt.clone());
+        std::fs::remove_file(room.dir.join(format!("queue/{OP}.json"))).unwrap();
+    }
+
+    /// The window can go down between the delivery's last word and its own.
+    /// The next one has to tell the failure, once, with the whole message; a
+    /// message that arrived or was cancelled is told by nobody, and none of
+    /// them is kept after that.
+    #[test]
+    fn a_failure_is_told_by_the_next_window_with_the_whole_message() {
+        let message = format!("选蓝色{}结束", "很长".repeat(700));
+        for (name, receipt, told) in [
+            (
+                "stale",
+                json!({"ok":false,"code":"stale","retry":"new_op","error":"后来有了新消息"}),
+                true,
+            ),
+            ("sent", json!({"ok":true,"queued":false}), false),
+            (
+                "cancelled",
+                json!({"ok":false,"code":"cancelled","retry":"new_op"}),
+                false,
+            ),
+        ] {
+            let mut room = Room::claude(&format!("ended-{name}"));
+            room.queue(OP, "sid", &message);
+            room.run(1);
+            ended(&room, &receipt);
+            let state = room.dir.join("watch-state.json");
+            let before = std::fs::read(&state).unwrap();
+            for _ in 0..3 {
+                room.restart();
+                room.run(10);
+            }
+            // Down again after telling it and before remembering that.
+            std::fs::write(&state, before).unwrap();
+            room.restart();
+            room.run(10);
+            let events = room.events();
+            assert_eq!(events.len(), usize::from(told), "{name}: {events:?}");
+            if let Some(event) = events.first() {
+                assert_eq!(event.key, format!("queue:{OP}"));
+                assert!(event.text.contains(&message), "{}", event.text);
+            }
+            let saved = std::fs::read_to_string(&state).unwrap();
+            assert!(!saved.contains("选蓝色"), "{name}");
+            assert!(room.task("sid").queued.is_none());
+        }
+    }
+
+    /// The journal is what outlives a window, so it alone decides. A delivery
+    /// that could not write its end may still say on its way out that it
+    /// sent it, or was told "no longer queued" of one that is: going by that,
+    /// this window and the next would tell their owner different things.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_delivery_prints_never_outweighs_the_journal() {
+        // It had begun, sent it, and could not write its end.
+        let mut room = idle_with(
+            "printed-sent",
+            r#"cat begin.json >> ops.jsonl; echo '{"ok":true,"op":"say","queued":false,"sent":true}'"#,
+        );
+        let begin = serde_json::to_string(&room.row()).unwrap() + "\n";
+        std::fs::write(room.dir.join("begin.json"), begin).unwrap();
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        until(&mut room, "the delivery", |r| {
+            calls(r, "say --deliver") == 1 && r.desk.deliveries.out.is_empty()
+        });
+        for _ in 0..3 {
+            due(&mut room);
+            room.now += Duration::from_secs(5);
+            room.since_poll = 0;
+            room.run(5);
+        }
+        let stuck = |room: &Room| -> Vec<String> {
+            let events = room.events().into_iter();
+            events
+                .filter(|e| e.kind == Kind::Stuck)
+                .map(|e| e.text)
+                .collect()
+        };
+        let told = stuck(&room);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with("不确定排队的消息有没有送到"),
+            "{}",
+            told[0]
+        );
+        assert!(told[0].ends_with("原文：选蓝色"), "{}", told[0]);
+        assert_eq!(calls(&room, "say --deliver"), 1, "never run again");
+        room.restart();
+        room.run(20);
+        assert_eq!(stuck(&room), told);
+
+        // These two are only how things stand, not how it ended.
+        for (name, says) in [
+            (
+                "gone",
+                r#"{"ok":true,"op":"deliver","queued":false,"state":"done"}"#,
+            ),
+            (
+                "unknown",
+                r#"{"ok":true,"op":"deliver","queued":false,"state":"unknown"}"#,
+            ),
+            (
+                "waiting",
+                r#"{"ok":true,"op":"deliver","queued":true,"blocked_by":"busy","other":null}"#,
+            ),
+        ] {
+            let mut room = idle_with(&format!("printed-{name}"), &format!("echo '{says}'"));
+            room.queue(OP, "sid", "选蓝色");
+            for n in 1..=2 {
+                due(&mut room);
+                room.run(1);
+                until(&mut room, name, |r| r.desk.deliveries.out.is_empty());
+                assert_eq!(calls(&room, "say --deliver"), n, "{name} is tried again");
+            }
+            room.run(20);
+            assert!(stuck(&room).is_empty(), "{name}");
+            assert_eq!(room.task("sid").queued.unwrap().text, "选蓝色", "{name}");
+        }
+    }
+
+    /// Failures from over a month ago are not told: their events may be gone,
+    /// and they would be told twice. One that waited for a month failed only
+    /// now. Dated by when it was queued, it would be the one never told.
+    #[test]
+    fn a_message_that_waited_over_a_month_is_told_when_it_fails() {
+        const DAY: u64 = 24 * 60 * 60;
+        for (name, queued, ended, told) in [
+            ("waited", 45, 0, true),
+            ("recent", 31, 29, true),
+            ("long-ago", 45, 31, false),
+        ] {
+            let mut room = Room::claude(&format!("month-{name}"));
+            let start = room.now;
+            let ago = |days: u64| start - Duration::from_secs(days * DAY);
+            room.now = ago(queued);
+            room.queue(OP, "sid", "选蓝色");
+            room.run(1);
+            room.now = ago(ended);
+            super::tests::ended(
+                &room,
+                &json!({"ok":false,"code":"stale","retry":"new_op","sent":false,
+                    "error":"没有送到：这条消息已经排队超过 30 天，不再发给 DSH"}),
+            );
+            // The window was down as it ended.
+            room.now = start;
+            for _ in 0..3 {
+                room.restart();
+                room.run(10);
+            }
+            let events = room.events();
+            assert_eq!(events.len(), usize::from(told), "{name}: {events:?}");
+            if let Some(event) = events.first() {
+                assert!(event.text.contains("超过 30 天"), "{}", event.text);
+                assert!(
+                    event.text.contains("现在的状态和最新消息"),
+                    "{}",
+                    event.text
+                );
+            }
+        }
+    }
+
+    /// What the receipt says of sending decides if there is news and how it
+    /// reads, here and in every window after: one that changed its mind would
+    /// tell it again, and one told of a message that did arrive sends it twice.
+    #[test]
+    fn each_word_on_sending_is_told_once_however_often_the_window_restarts() {
+        for (name, sent, first) in [
+            ("no", Some(json!(false)), Some("排队的消息没有送到")),
+            ("unsure", Some(Value::Null), Some("不确定")),
+            ("missing", None, Some("不确定")),
+            ("yes", Some(json!(true)), None),
+        ] {
+            let mut room = Room::claude(&format!("sent-{name}"));
+            room.queue(OP, "sid", "选蓝色");
+            room.run(1);
+            let mut receipt =
+                json!({"ok":false,"code":"wake_failed","retry":"check","error":"原因"});
+            if let Some(sent) = sent {
+                receipt["sent"] = sent;
+            }
+            ended(&room, &receipt);
+            for _ in 0..4 {
+                room.run(20);
+                room.restart();
+            }
+            let told: Vec<String> = room.events().into_iter().map(|e| e.text).collect();
+            assert_eq!(told.len(), usize::from(first.is_some()), "{name}: {told:?}");
+            if let Some(first) = first {
+                assert!(told[0].starts_with(first), "{name}: {}", told[0]);
+                assert!(told[0].ends_with("原文：选蓝色"), "{name}: {}", told[0]);
+            }
+            let saved = std::fs::read_to_string(room.dir.join("watch-state.json")).unwrap();
+            assert!(!saved.contains("选蓝色"), "{name}");
+        }
+    }
+
+    /// A delivery cut off part way may have sent it. Its owner has to look,
+    /// and nothing may send it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_delivery_cut_off_part_way_is_told_as_uncertain_and_never_run_again() {
+        let mut room = idle_with("cut-off", "echo '{}'");
+        room.queue(OP, "sid", "选蓝色");
+        let more = room.row();
+        room.op(OpKind::Say, OpPhase::Begin, OP, more);
+        room.now += Duration::from_secs(2);
+        room.since_poll = 0;
+        room.run(20);
+        assert!(room.desk.deliveries.tried.is_empty());
+        let told: Vec<OfficeEvent> = room
+            .events()
+            .into_iter()
+            .filter(|e| e.kind == Kind::Stuck)
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.starts_with("不确定"), "{}", told[0].text);
+        // Cut off for good, it does not hide what the session does.
+        assert_eq!(room.task("sid").run, RunState::Idle);
+    }
+
+    /// What failed with nothing done to the session was already answered.
+    #[test]
+    fn a_direct_reply_that_was_refused_is_not_told_again() {
+        let mut room = Room::claude("refused");
+        let begin = room.row();
+        room.op(OpKind::Say, OpPhase::Begin, OP, begin);
+        room.end(
+            OpKind::Say,
+            json!({"ok":false,"code":"busy","retry":"new_op"}),
+        );
+        room.run(20);
+        assert!(room.events().is_empty());
+    }
+
+    /// The whole of it with real processes. `claude` hangs, its transcript
+    /// cannot be read and the delivery is stuck part way: the window goes on
+    /// drawing. It restarts meanwhile. The delivery survives it, the new
+    /// window's own finds the lock taken, and the message arrives once.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_claude_and_delivery_neither_hold_the_window_nor_repeat_a_message() {
+        let room = Room::claude("stuck");
+        room.queue(OP, "sid", "选蓝色");
+        let end = OpRow {
+            phase: OpPhase::End,
+            receipt: Some(json!({"ok":true,"queued":false})),
+            ..room.row()
+        };
+        std::fs::write(
+            room.dir.join("end.json"),
+            serde_json::to_string(&end).unwrap() + "\n",
+        )
+        .unwrap();
+        // Holds its lock the way the real one holds its operation's.
+        let exe = program(
+            &room.dir,
+            "if ! mkdir lock 2>/dev/null; then echo '{\"ok\":true,\"queued\":true,\"blocked_by\":\"locked\",\"other\":null}'; exit 0; fi\n\
+             while [ ! -e go ]; do pause; done\n\
+             echo sent >> sent; cat end.json >> ops.jsonl",
+        );
+        let hung = room.dir.join("claude-stub");
+        write_script(&hung, "#!/bin/sh\nexec sleep 30\n");
+        let open = || {
+            let hung = hung.clone();
+            let outside = Outside {
+                claude: Box::new(move || Some(hung.clone())),
+                exe: exe.clone(),
+                dsh_logs: None,
+                inspect: Box::new(|_, _| Turn::default()),
+                written: Box::new(|_| None),
+            };
+            Office::start_with(Store::at(&room.dir), outside)
+        };
+        let look = |office: &Office| {
+            let start = Instant::now();
+            office.show(Seen {
+                at: Instant::now(),
+                agents: Vec::new(),
+                facts: HashMap::new(),
+                waiting: true,
+            });
+            drop(office.calibration());
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(100), "{took:?}");
+        };
+        let draw_until = |office: &Office, what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "waited for {what}"
+                );
+                look(office);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let window = open();
+        draw_until(&window, "the delivery", &|| room.dir.join("lock").exists());
+        drop(window);
+        let window = open();
+        draw_until(&window, "the second delivery", &|| {
+            calls(&room, "say --deliver") == 2
+        });
+        assert!(!room.dir.join("sent").exists());
+        std::fs::write(room.dir.join("go"), "").unwrap();
+        draw_until(&window, "the message", &|| room.dir.join("sent").exists());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            look(&window);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(room.dir.join("sent")).unwrap(),
+            "sent\n"
+        );
+        assert_eq!(calls(&room, "say --deliver"), 2);
+        assert!(room.task("sid").queued.is_none());
+        assert!(room.events().is_empty());
+    }
+
+    /// Not a test: the program the windows below run. The real one is not
+    /// always built with these tests, or is an older one, so they run
+    /// themselves as it, with what it was asked in `AO_AS_PROGRAM`.
+    #[cfg(unix)]
+    #[test]
+    fn as_a_program() {
+        let Ok(asked) = std::env::var("AO_AS_PROGRAM") else {
+            return;
+        };
+        if let Some(root) = asked.strip_prefix("window ") {
+            return as_a_window(Path::new(root));
+        }
+        if let Some(root) = asked.strip_prefix("killed ") {
+            return as_a_killed_test(Path::new(root));
+        }
+        let args: Vec<&str> = asked.split(' ').collect();
+        // Its own line: the test harness has begun one.
+        println!();
+        std::process::exit(crate::control::cli(args[0], &args[1..]).unwrap_or(1));
+    }
+
+    /// Not a test either: a window's thread wired as the real one is, until
+    /// `quit` appears, the folder goes, or a minute is up.
+    #[cfg(unix)]
+    fn as_a_window(root: &Path) {
+        let running = root.join(format!("running.window.{}", std::process::id()));
+        std::fs::write(&running, "").unwrap();
+        let office = Office::start_as(root.join("program"));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(60)
+            && root.join("row").exists()
+            && !root.join("quit").exists()
+        {
+            office.show(Seen {
+                at: Instant::now(),
+                agents: Vec::new(),
+                facts: HashMap::new(),
+                waiting: false,
+            });
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        drop(office);
+        let _ = std::fs::remove_file(&running);
+    }
+
+    /// Not a test either: a test that has a delivery out, to be killed.
+    #[cfg(unix)]
+    fn as_a_killed_test(root: &Path) {
+        let _ = deliver(&Store::at(root), &root.join("agent-office-stub"), OP);
+    }
+
+    /// A `claude` with one session, `SID`. `hold-wake` stops it where it wakes
+    /// the session, and a hold that nobody lifts ends it there, with nothing
+    /// started. A session's process ends when its `alive` file goes.
+    #[cfg(unix)]
+    const CLAUDE: &str = r#"
+row() { printf '[{"id":"SHORT","sessionId":"SID","kind":"background"%s}]' "$1" > row.tmp && mv row.tmp row; }
+case "$1" in
+auth) echo '{"loggedIn":true}' ;;
+agents) cat row ;;
+stop)
+    echo stop >> did
+    if [ -e stop-does-nothing ]; then echo 'stopped SHORT'; exit 0; fi
+    case "$(cat row)" in
+    *blocked*) row ',"state":"stopped"' ;;
+    *) row ',"state":"done"' ;;
+    esac
+    old=$(cat current)
+    (sleep 0.2; rm -f "alive.$old") < /dev/null > /dev/null 2>&1 & ;;
+--bg)
+    echo "$@" >> did
+    while [ -e hold-wake ]; do
+        touch at-wake
+        pause
+    done
+    pid=$(./bin/start 2)
+    printf '{"type":"user","uuid":"u2","timestamp":"%s","origin":{"kind":"human"},"message":{"content":"TEXT"}}\n{"type":"assistant","message":{"content":[{"type":"text","text":"收到"}]}}\n{"type":"system","subtype":"turn_duration"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >> claude/projects/p/SID.jsonl
+    row ",\"status\":\"idle\",\"state\":\"done\",\"pid\":$pid"
+    echo 'backgrounded · SHORT · task' ;;
+*) echo "other $*" >> did; exit 9 ;;
+esac
+"#;
+
+    /// Starts a session's process, its parent gone, and says its pid.
+    #[cfg(unix)]
+    const START: &str = r#"
+echo "$1" > current
+touch "alive.$1" "running.session.$1"
+(
+    trap 'rm -f "ROOT/running.session.'"$1"'"' EXIT
+    while [ -e "alive.$1" ]; do pause; done
+) < /dev/null > /dev/null 2>&1 &
+echo $!
+"#;
+
+    #[cfg(unix)]
+    const SID: &str = "1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab";
+    #[cfg(unix)]
+    const SHORT: &str = "1a2b3c4d";
+
+    /// Windows, one after another, over one state directory, with the real
+    /// `say` and `say --deliver` in processes of their own and a stand-in `claude`.
+    /// No run can reach a real host: each has its own home, socket and
+    /// configuration, and a `PATH` with only the stand-in.
+    #[cfg(unix)]
+    struct Building {
+        root: PathBuf,
+        text: String,
+        _socket: std::os::unix::net::UnixListener,
+    }
+
+    #[cfg(unix)]
+    impl Building {
+        /// A message is queued, for a session at work.
+        fn new(name: &str) -> Self {
+            Self::replied(name, "做完了")
+        }
+
+        /// The same, its last reply being `reply`.
+        fn replied(name: &str, reply: &str) -> Self {
+            // Short: a socket's path may have about a hundred characters.
+            let root = scratch(&format!("win-{name}"));
+            for dir in ["state", "home", "bin", "repo", "claude/projects/p"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let socket = std::os::unix::net::UnixListener::bind(root.join("state/s.sock"));
+            let building = Self {
+                text: format!("选蓝色{}结束", "很长".repeat(700)),
+                _socket: socket.unwrap(),
+                root,
+            };
+            let at = |name: &str| building.root.join(name).display().to_string();
+            let claude = CLAUDE
+                .replace("SHORT", SHORT)
+                .replace("SID", SID)
+                .replace("TEXT", &building.text);
+            let script = |name: &str, body: &str| {
+                let text = stand_in(&building.root, name, body);
+                write_script(&building.root.join(name), &text);
+            };
+            script("bin/claude", &claude);
+            script("bin/start", START);
+            let me = std::env::current_exe().unwrap().display().to_string();
+            let program = format!(
+                "echo \"$*\" >> '{calls}'\n\
+                 while [ \"$1 $2\" = 'say --deliver' ] && [ -e '{hold}' ]; do\n\
+                 touch '{begun}'; pause\n\
+                 done\n\
+                 /usr/bin/env -i AGENT_OFFICE_LANG=zh AGENT_OFFICE_SUMMARY=off \
+                 AGENT_OFFICE_SOCKET='{socket}' HOME='{home}' PATH='{bin}' \
+                 CLAUDE_CONFIG_DIR='{config}' CURSOR_CONFIG_DIR='{home}/cursor' \
+                 CODEX_HOME='{home}/codex' DSH_HOME='{home}/dsh' AO_AS_PROGRAM=\"$*\" \
+                 '{me}' remote::tests::as_a_program --exact --nocapture > '{said}'.$$ 2> '{said}'.err.$$\n\
+                 code=$?\n\
+                 {{ echo \"$1 exited with $code\"; tail -n 1 '{said}'.$$; cat '{said}'.err.$$; }} >> '{said}'\n\
+                 tail -n 1 '{said}'.$$\n\
+                 while [ -e '{linger}' ] && grep -q '\"phase\":\"end\"' '{ops}'; do\n\
+                 touch '{over}'; pause\n\
+                 done\n\
+                 exit $code\n",
+                calls = at("calls"),
+                hold = at("hold-deliver"),
+                begun = at("at-deliver"),
+                said = at("said"),
+                socket = at("state/s.sock"),
+                home = at("home"),
+                bin = at("bin"),
+                config = at("claude"),
+                linger = at("linger"),
+                over = at("is-over"),
+                ops = at("state/ops.jsonl"),
+            );
+            script("program", &program);
+            let row = LedgerRow::new(SID, "claude", "backend", &at("repo"), "写接口");
+            building.store().append_ledger(row).unwrap();
+            let human = |second: u32, text: &str| {
+                json!({"type":"user","uuid":format!("u{second}"),
+                    "timestamp":format!("2026-01-01T00:00:{second:02}.000Z"),
+                    "origin":{"kind":"human"},"message":{"content":text}})
+            };
+            let says = json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":reply}]}});
+            let over = json!({"type":"system","subtype":"turn_duration"});
+            building.write(
+                &format!("claude/projects/p/{SID}.jsonl"),
+                &format!("{}\n{says}\n{over}\n", human(1, "写接口")),
+            );
+            std::fs::create_dir_all(building.root.join(format!("claude/jobs/{SHORT}"))).unwrap();
+            let flight = json!({"tasks":0,"queued":0,"kinds":[],"drainableMonitors":0});
+            let job = json!({"sessionId":SID,"state":"done","inFlight":flight});
+            building.write(&format!("claude/jobs/{SHORT}/state.json"), &job.to_string());
+            // Not this test's child: ended, it has to be gone.
+            let out = Command::new(building.root.join("bin/start"))
+                .arg("1")
+                .output();
+            let pid = String::from_utf8(out.unwrap().stdout).unwrap();
+            building.write("pid", pid.trim());
+            building.session(&format!(
+                r#","status":"busy","state":"working","pid":{}"#,
+                pid.trim()
+            ));
+            let out = Command::new(building.root.join("program"))
+                .args(["say", "--task", "1", "--queue", "--op-id", OP, "--"])
+                .arg(&building.text)
+                .output()
+                .unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            let receipt: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+            assert_eq!(receipt["queued"], true, "{receipt}");
+            building
+        }
+
+        fn store(&self) -> Store {
+            Store::at(&self.root.join("state"))
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.root.join(name), text).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.root.join(name)).unwrap_or_default()
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.root.join(name).exists()
+        }
+
+        fn remove(&self, name: &str) {
+            std::fs::remove_file(self.root.join(name)).unwrap();
+        }
+
+        fn session(&self, fields: &str) {
+            let row =
+                format!(r#"[{{"id":"{SHORT}","sessionId":"{SID}","kind":"background"{fields}}}]"#);
+            self.write("row.new", &row);
+            std::fs::rename(self.root.join("row.new"), self.root.join("row")).unwrap();
+        }
+
+        /// The turn it was busy with is over.
+        fn settle(&self) {
+            let pid = self.read("pid");
+            self.session(&format!(
+                r#","status":"idle","state":"done","pid":{}"#,
+                pid.trim()
+            ));
+        }
+
+        fn open(&self) -> Office {
+            let claude = self.root.join("bin/claude");
+            let log = self.root.join(format!("claude/projects/p/{SID}.jsonl"));
+            let outside = Outside {
+                claude: Box::new(move || Some(claude.clone())),
+                exe: self.root.join("program"),
+                dsh_logs: None,
+                // Its own environment is not the stand-in's. This only says
+                // when to try: the delivery looks for itself.
+                inspect: Box::new(move |_, _| Turn {
+                    agents: Known::No,
+                    agents_running: Known::No,
+                    ..claude_state::inspect_log(&log)
+                }),
+                written: Box::new(|_| None),
+            };
+            Office::start_with(self.store(), outside)
+        }
+
+        /// What was seen of a session that asked and was left for eight hours:
+        /// its process ends, after writing three more lines, and its `state`
+        /// stays.
+        fn fall_asleep(&self, state: &str) {
+            self.remove("alive.1");
+            self.wait("its end", || !self.has("running.session.1"));
+            let log = self.root.join(format!("claude/projects/p/{SID}.jsonl"));
+            let last = ["last-prompt", "data-flow-records", "cost-state"].map(|kind| {
+                json!({"type":kind,"sessionId":SID,"lastPrompt":"写接口"}).to_string() + "\n"
+            });
+            let text = std::fs::read_to_string(&log).unwrap() + &last.concat();
+            std::fs::write(&log, text).unwrap();
+            let file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            // 2026-01-01T08:00:01Z, eight hours after the message.
+            let ended = UNIX_EPOCH + Duration::from_secs(1_767_254_401);
+            file.set_modified(ended).unwrap();
+            let flight = json!({"tasks":0,"queued":0,"kinds":[],"drainableMonitors":0});
+            let job = json!({"sessionId":SID,"state":state,"inFlight":flight});
+            self.write(&format!("claude/jobs/{SHORT}/state.json"), &job.to_string());
+            self.session(&format!(r#","state":"{state}""#));
+        }
+
+        /// A window in a process of its own, with the real `inspect`, which
+        /// goes by that process's environment.
+        fn open_process(&self) -> std::process::Child {
+            let at = |name: &str| self.root.join(name);
+            Command::new(std::env::current_exe().unwrap())
+                .args(["remote::tests::as_a_program", "--exact", "--nocapture"])
+                .env_clear()
+                .env("AGENT_OFFICE_LANG", "zh")
+                .env("AGENT_OFFICE_SUMMARY", "off")
+                .env("AGENT_OFFICE_SOCKET", at("state/s.sock"))
+                .env("HOME", at("home"))
+                .env("PATH", at("bin"))
+                .env("CLAUDE_CONFIG_DIR", at("claude"))
+                .env("CURSOR_CONFIG_DIR", at("home/cursor"))
+                .env("CODEX_HOME", at("home/codex"))
+                .env("DSH_HOME", at("home/dsh"))
+                .env("AO_AS_PROGRAM", format!("window {}", self.root.display()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        /// Asks it to end, which it does by itself.
+        fn close_process(&self, mut window: std::process::Child) {
+            self.write("quit", "");
+            assert!(window.wait().unwrap().success());
+            self.remove("quit");
+        }
+
+        fn shown(&self) -> Option<Task> {
+            let snap: Value = serde_json::from_str(&self.read("state/remote-state.json")).ok()?;
+            serde_json::from_value(snap["tasks"][0].clone()).ok()
+        }
+
+        fn wait(&self, what: &str, done: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "waited for {what}\ncalls: {}\nsaid: {}\ndid: {}\nsession: {}\nops: {}\nstate: {}",
+                    self.read("calls"),
+                    self.read("said"),
+                    self.read("did"),
+                    self.read("row"),
+                    self.read("state/ops.jsonl"),
+                    self.saved()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn ended(&self) -> Option<Value> {
+            let ops = self.store().ops().unwrap();
+            let end = ops.into_iter().find(|r| r.phase == OpPhase::End)?;
+            assert_eq!(end.op_id, OP);
+            end.receipt
+        }
+
+        fn delivers(&self) -> usize {
+            let calls = self.read("calls");
+            calls
+                .lines()
+                .filter(|l| l.starts_with("say --deliver"))
+                .count()
+        }
+
+        fn saved(&self) -> String {
+            self.read("state/watch-state.json")
+        }
+
+        /// A new window, until it has had the time to do something wrong.
+        fn look_again(&self) {
+            let window = self.open();
+            std::thread::sleep(Duration::from_secs(4));
+            drop(window);
+            // Its last tick may still be under way.
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+
+        /// Two more windows, each open past what any state has to hold for
+        /// before it is told: what they add to the events was told again.
+        fn watch_again(&self) {
+            for _ in 0..2 {
+                let window = self.open_process();
+                std::thread::sleep(Duration::from_secs(8));
+                self.close_process(window);
+            }
+        }
+
+        fn arrived_once(&self, stops: usize) {
+            let receipt = self.ended().expect("it ended");
+            assert_eq!(receipt["ok"], true, "{receipt}");
+            assert_eq!(receipt["session_id"], SID);
+            for _ in 0..2 {
+                self.look_again();
+            }
+            let did = self.read("did");
+            let wakes: Vec<&str> = did.lines().filter(|l| l.starts_with("--bg")).collect();
+            assert_eq!(wakes, [format!("--bg --resume {SID} -- {}", self.text)]);
+            assert_eq!(did.lines().count(), 1 + stops, "{did}");
+            assert_eq!(did.matches("stop\n").count(), stops, "{did}");
+            assert!(!self.read("state/events.jsonl").contains("queue:"));
+            assert!(
+                !self.saved().contains("选蓝色"),
+                "its text is kept no longer"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Building {
+        fn drop(&mut self) {
+            // What holds a delivery is lifted by `closed`, which ends it.
+            close(&self.root);
+        }
+    }
+
+    /// The window is restarted by every merge, so wherever a message happens
+    /// to be it must still arrive, and only once: twice, the agent does the
+    /// work again. Here before any delivery could send it, with the session
+    /// down by the time the next window looks.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_queued_before_a_restart_arrives_once() {
+        let b = Building::new("before");
+        let window = b.open();
+        b.wait("a delivery that finds it busy", || b.delivers() > 0);
+        assert!(b.saved().contains("选蓝色"), "before the first delivery");
+        drop(window);
+        assert!(b.ended().is_none() && b.read("did").is_empty());
+        // A process of its own that has ended, as after a Mac was restarted.
+        b.session(r#","state":"done""#);
+        let window = b.open();
+        b.wait("the delivery", || b.ended().is_some());
+        drop(window);
+        b.arrived_once(0);
+    }
+
+    /// The same, with the window gone while the delivery has stopped the
+    /// session and is waking it. Ended along with the window, it would leave
+    /// the session down; run again by the next, it would wake it twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_during_a_delivery_neither_ends_nor_repeats_it() {
+        let b = Building::new("during");
+        b.write("hold-wake", "");
+        b.settle();
+        let window = b.open();
+        b.wait("the wake", || b.has("at-wake"));
+        drop(window);
+        b.look_again();
+        assert!(b.ended().is_none(), "it is still held");
+        b.remove("hold-wake");
+        b.wait("the end", || b.ended().is_some());
+        b.arrived_once(1);
+    }
+
+    /// The same, with the window gone once the delivery has written its end,
+    /// before it could hear of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_before_a_delivery_is_heard_of_does_not_repeat_it() {
+        let b = Building::new("after");
+        b.settle();
+        b.write("linger", "");
+        let window = b.open();
+        b.wait("the end", || b.ended().is_some() && b.has("is-over"));
+        drop(window);
+        b.look_again();
+        b.remove("linger");
+        b.arrived_once(1);
+    }
+
+    /// Nothing is sent over somebody's newer message. The window that began
+    /// the delivery is gone by then, and the text went with the queue entry:
+    /// the next one still tells it, once, with all of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_delivery_that_is_too_late_is_told_once_by_the_next_window() {
+        let b = Building::new("stale");
+        b.write("hold-deliver", "");
+        b.settle();
+        let window = b.open();
+        b.wait("the delivery", || b.has("at-deliver"));
+        drop(window);
+        // Its last tick must be over, or it could still tell of it.
+        std::thread::sleep(Duration::from_millis(1500));
+        let log = format!("claude/projects/p/{SID}.jsonl");
+        let newer = json!({"type":"user","uuid":"mac","timestamp":"2026-01-01T00:00:30.000Z",
+            "origin":{"kind":"human"},"message":{"content":"先别动"}});
+        let over = json!({"type":"system","subtype":"turn_duration"});
+        b.write(&log, &format!("{}{newer}\n{over}\n", b.read(&log)));
+        b.remove("hold-deliver");
+        b.wait("the end", || b.ended().is_some());
+        let receipt = b.ended().unwrap();
+        assert_eq!(
+            (&receipt["ok"], &receipt["code"]),
+            (&false.into(), &"stale".into())
+        );
+        // Its text goes after its end is written, never before.
+        b.wait("its text to go", || {
+            !b.has(&format!("state/queue/{OP}.json"))
+        });
+        assert!(!b.read("state/events.jsonl").contains("queue:"));
+        assert!(b.saved().contains(&b.text));
+        for _ in 0..3 {
+            b.look_again();
+        }
+        let events: Vec<OfficeEvent> = read_jsonl(&b.root.join("state/events.jsonl")).unwrap();
+        let told: Vec<&OfficeEvent> = events.iter().filter(|e| e.kind == Kind::Stuck).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.ends_with(&b.text), "{}", told[0].text);
+        assert!(!b.saved().contains("选蓝色"));
+        assert_eq!(b.read("did"), "", "neither stopped nor woken");
+    }
+
+    /// The answer to a question, queued and not yet sent, when the session's
+    /// process ends for being idle eight hours, with no window to see it. The
+    /// next one has to send it, once, to the same session: nothing else will.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_still_arrives_once_after_its_session_ended_idle() {
+        // Only a blocked one might come back, so only it is stopped first.
+        answered_after_an_idle_end("asleep", "blocked", 1);
+    }
+
+    /// The CLI may call it done although it asks. It is as much waited for.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_to_a_question_called_done_arrives_once_too() {
+        answered_after_an_idle_end("asleep-done", "done", 0);
+    }
+
+    #[cfg(unix)]
+    fn answered_after_an_idle_end(name: &str, state: &str, stops: usize) {
+        let b = Building::replied(name, "查完了。\n\n问：红还是蓝");
+        let events = || {
+            let path = b.root.join("state/events.jsonl");
+            let events: Vec<OfficeEvent> = read_jsonl(&path).unwrap();
+            events
+        };
+        let window = b.open_process();
+        b.wait("the question", || !events().is_empty());
+        b.wait("a try while it is busy", || b.delivers() > 0);
+        b.close_process(window);
+        assert!(b.ended().is_none() && b.read("did").is_empty());
+
+        b.fall_asleep(state);
+
+        let window = b.open_process();
+        b.wait("the delivery", || b.ended().is_some());
+        b.close_process(window);
+        b.arrived_once(stops);
+        b.watch_again();
+        // The question once, and once what it was woken to do. Neither the
+        // idle end nor our own stop is told, as a stop or as a crash.
+        let told = events();
+        let kinds: Vec<_> = told.iter().map(|e| (e.kind, e.turn, e.outcome)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (Kind::Waiting, 1, None),
+                (Kind::Result, 2, Some(Outcome::Done))
+            ],
+            "{told:?}"
+        );
+    }
+
+    /// Nobody has seen yet that a stop works on a session hours after its
+    /// process ended. Where it says it did and did nothing, the answer is not
+    /// sent, and the CLI's own words do not hold it: only what the window put
+    /// aside does, and its owner has to hear of it, once, to send it again.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_whose_stop_did_nothing_is_told_once_with_its_whole_text() {
+        let b = Building::replied("stop-fails", "查完了。\n\n问：红还是蓝");
+        b.write("stop-does-nothing", "");
+        b.fall_asleep("blocked");
+        let window = b.open_process();
+        b.wait("the end", || b.ended().is_some());
+        b.close_process(window);
+        let receipt = b.ended().unwrap();
+        assert_eq!(
+            (&receipt["ok"], &receipt["code"]),
+            (&false.into(), &"stop_timeout".into())
+        );
+        assert!(!receipt.to_string().contains("选蓝色"), "{receipt}");
+        for _ in 0..3 {
+            b.look_again();
+        }
+        assert_eq!(b.read("did"), "stop\n", "never woken, and stopped once");
+        let events: Vec<OfficeEvent> = read_jsonl(&b.root.join("state/events.jsonl")).unwrap();
+        let told: Vec<&OfficeEvent> = events.iter().filter(|e| e.kind == Kind::Stuck).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let text = &told[0].text;
+        assert_eq!(told[0].key, format!("queue:{OP}"));
+        assert!(text.ends_with(&b.text), "{text}");
+        assert!(text.contains(receipt["error"].as_str().unwrap()), "{text}");
+        // It was not sent, and yet not to be sent again without a look: all
+        // of it says the same.
+        assert_eq!(
+            (&receipt["sent"], &receipt["retry"]),
+            (&false.into(), &"check".into())
+        );
+        assert!(text.starts_with("排队的消息没有送到"), "{text}");
+        assert!(!text.contains("有没有送到"), "{text}");
+        assert!(text.contains("先看会话现在的状态，不要直接重发"), "{text}");
+        assert!(!text.contains("可以重新发送"), "{text}");
+        assert!(!b.saved().contains("选蓝色"));
+        // As a window shows it now, not as the first one left it.
+        b.remove("state/remote-state.json");
+        let window = b.open_process();
+        // It says what it last knew at once, and what can be done about it only
+        // when `claude` has answered.
+        b.wait("the question to show", || {
+            b.shown().is_some_and(|t| !t.can.is_empty())
+        });
+        b.close_process(window);
+        let task = b.shown().unwrap();
+        assert_eq!(task.group, TaskGroup::Waiting);
+        assert_eq!((task.run, task.outcome), (RunState::Unknown, None));
+        assert!(task.queued.is_none() && task.can.contains(&Action::Say));
+
+        // It is still open, and told once a window has seen it for long
+        // enough. The short ones above never do, and cannot show that it is
+        // not told again either.
+        let told =
+            || -> Vec<OfficeEvent> { read_jsonl(&b.root.join("state/events.jsonl")).unwrap() };
+        let waits = || told().iter().filter(|e| e.kind == Kind::Waiting).count();
+        let window = b.open_process();
+        b.wait("the question to be told", || waits() > 0);
+        b.close_process(window);
+        b.watch_again();
+        let events = told();
+        assert_eq!(waits(), 1, "{events:?}");
+        assert!(events.iter().all(|e| e.kind != Kind::Result), "{events:?}");
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(b.read("did"), "stop\n");
+    }
+
+    /// The whole of it, with the real reading of the files: a subagent that
+    /// never wrote its end, in a session that has gone quiet. At 30 seconds,
+    /// with no file changed, the result is told, a reply is offered, and the
+    /// message that waited ends unsent, as it would bring the subagent back.
+    /// Before that it might be at work, and each of those would be wrong.
+    #[cfg(unix)]
+    #[test]
+    fn half_a_minute_of_silence_settles_a_lost_subagent_once() {
+        let b = Building::new("quiet");
+        let log = b.root.join(format!("claude/projects/p/{SID}.jsonl"));
+        let launched = json!({"type":"user","toolUseResult":{"status":"async_launched",
+            "isAsync":true,"agentId":"a1"},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"t1"}]}});
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (human, rest) = text.split_once('\n').unwrap();
+        std::fs::write(&log, format!("{human}\n{launched}\n{rest}")).unwrap();
+        b.settle();
+        let wrote = SystemTime::now() - Duration::from_secs(12);
+        let file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.set_modified(wrote).unwrap();
+        let before = build_of(&log).unwrap();
+        let quiet_at = wrote + Duration::from_secs(30);
+        let results = || {
+            let path = b.root.join("state/events.jsonl");
+            let events: Vec<OfficeEvent> = read_jsonl(&path).unwrap();
+            events
+        };
+
+        let window = b.open_process();
+        b.wait("a first look and try", || {
+            let looked = b.shown().is_some_and(|t| t.run != RunState::Unknown);
+            looked && b.read("said").contains("\"op\":\"deliver\"")
+        });
+        // Read before the clock is: both are then from before that moment.
+        let (task, told, ended) = (b.shown().unwrap(), results(), b.ended());
+        assert!(
+            SystemTime::now() < quiet_at - Duration::from_secs(1),
+            "too slow a machine to see what is so before 29 seconds"
+        );
+        assert!(task.background && task.resumes_agents);
+        assert!(!task.can.contains(&Action::Say), "{:?}", task.can);
+        assert!(told.is_empty() && ended.is_none(), "{told:?}");
+        let blocked = b.read("said");
+        assert!(
+            blocked.contains(r#""blocked_by":"background""#),
+            "{blocked}"
+        );
+
+        b.wait("the reply to be offered", || {
+            b.shown().is_some_and(|t| t.can.contains(&Action::Say))
+        });
+        b.wait("the message to end", || b.ended().is_some());
+        b.wait("both to be told", || results().len() >= 2);
+        b.close_process(window);
+        b.watch_again();
+        assert_eq!(build_of(&log).unwrap(), before, "no file had to change");
+
+        let end = b.store().ops().unwrap().pop().unwrap();
+        let receipt = end.receipt.unwrap();
+        assert_eq!(receipt["code"], "resumes_agents");
+        assert!(end.at >= unix(quiet_at), "ended {} too early", end.at);
+        let told = results();
+        let kinds: Vec<Kind> = told.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds.len(), 2, "each once: {told:?}");
+        let result = told.iter().find(|e| e.kind == Kind::Result).unwrap();
+        assert!(result.at >= unix(quiet_at) + 5, "told at {}", result.at);
+        let stuck = told.iter().find(|e| e.kind == Kind::Stuck).unwrap();
+        assert_eq!(stuck.key, format!("queue:{OP}"));
+        assert!(stuck.text.ends_with(&b.text));
+        let task = b.shown().unwrap();
+        assert!(!task.background && task.resumes_agents && task.queued.is_none());
+        assert!(task.can.contains(&Action::Say) && task.can.contains(&Action::Redirect));
+        assert!(!task.can.contains(&Action::Queue));
+        assert_eq!(b.read("did"), "", "nothing was stopped or woken");
+    }
+
+    // ── the scene ────────────────────────────────────────────────────────
+
+    fn scene_at(
+        at: SystemTime,
+        sessions: &[(&str, Option<&str>, ActivityState)],
+    ) -> Arc<SceneState> {
+        let id = |sid: &str| AgentId::from_parts(crate::pipeline::CC_SOURCE, sid);
+        let mut scene = SceneState::uniform(8);
+        let mut reducer = Reducer::new();
+        for (sid, parent, state) in sessions {
+            let event = AgentEvent::SessionStart {
+                agent_id: id(sid),
+                source: crate::pipeline::CC_SOURCE.into(),
+                session_id: (*sid).into(),
+                cwd: "/repo".into(),
+                parent_id: parent.map(id),
+            };
+            reducer.apply(&mut scene, event, at, Transport::Hook);
+            let slot = scene.agents.get_mut(&id(sid)).unwrap();
+            (slot.state, slot.state_started_at, slot.last_event_at) = (state.clone(), at, at);
+        }
+        Arc::new(scene)
+    }
+
+    fn waits(reason: &str) -> ActivityState {
+        ActivityState::RequiresAction {
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn state_of(scene: &SceneState, sid: &str) -> (ActivityState, SystemTime) {
+        let slot = scene
+            .agents
+            .values()
+            .find(|s| &*s.session_id == sid)
+            .unwrap();
+        (slot.state.clone(), slot.state_started_at)
+    }
+
+    /// The hooks miss the end of a wait, and a restart misses all of it. What
+    /// `claude` says puts both right, but only where it is the newer word: a
+    /// stale answer would hide a prompt that has just opened.
+    #[test]
+    fn the_scene_waits_as_claude_says_unless_a_hook_is_newer() {
+        let hook_at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let later = |s: u64| hook_at + Duration::from_secs(s);
+        let wrote = hook_at - Duration::from_secs(500);
+        let running = ActivityState::Running { item: None };
+        let draw = |was: &ActivityState, pose: &Pose, at, now| {
+            let scene = scene_at(hook_at, &[("sid", None, was.clone())]);
+            let poses = HashMap::from([("sid".to_owned(), (pose.clone(), Some(wrote)))]);
+            let cal = Calibration {
+                at: Some(at),
+                poses,
+            };
+            state_of(&calibrate(&scene, &cal, now), "sid")
+        };
+        let prompt = Pose::Prompt("用哪种颜色？".into());
+        let cases = [
+            (
+                ActivityState::Idle,
+                prompt.clone(),
+                waits("用哪种颜色？"),
+                wrote,
+            ),
+            (waits("permission"), prompt, waits("permission"), hook_at),
+            (waits("permission"), Pose::Working, running.clone(), hook_at),
+            (
+                waits("permission"),
+                Pose::Resting,
+                ActivityState::Idle,
+                wrote,
+            ),
+            (running.clone(), Pose::Asks, ActivityState::Idle, wrote),
+            (running.clone(), Pose::Resting, running.clone(), hook_at),
+            (
+                ActivityState::Idle,
+                Pose::Working,
+                ActivityState::Idle,
+                hook_at,
+            ),
+        ];
+        for (was, pose, want, since) in cases {
+            let what = format!("{was:?} {pose:?}");
+            assert_eq!(
+                draw(&was, &pose, later(1), later(2)),
+                (want, since),
+                "{what}"
+            );
+            let same = (was.clone(), hook_at);
+            assert_eq!(draw(&was, &pose, hook_at, later(2)), same, "older: {what}");
+            assert_eq!(
+                draw(&was, &pose, later(1), later(32)),
+                same,
+                "stale: {what}"
+            );
+        }
+    }
+
+    /// `claude` says the session waits when it is its subagent that does, and
+    /// the subagent's own figure already counts: twice is one wait too many.
+    #[test]
+    fn a_subagents_prompt_is_counted_once() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let sessions = [
+            ("sid", None, ActivityState::Idle),
+            ("child", Some("sid"), waits("permission")),
+        ];
+        let scene = scene_at(at, &sessions);
+        let pose = Pose::Prompt("x".into());
+        let now = at + Duration::from_secs(1);
+        let cal = Calibration {
+            at: Some(now),
+            poses: HashMap::from([
+                ("sid".to_owned(), (pose, None)),
+                ("child".to_owned(), (Pose::Resting, None)),
+            ]),
+        };
+        let drawn = calibrate(&scene, &cal, now);
+        assert_eq!(state_of(&drawn, "sid").0, ActivityState::Idle);
+        assert_eq!(state_of(&drawn, "child").0, waits("permission"));
+    }
+
+    /// The panel, the page and the push must say the same of one session, so
+    /// the scene is put right from the very phases the events come from.
+    #[test]
+    fn what_the_scene_is_put_right_by_comes_from_the_same_phases() {
+        let mut room = Room::claude("poses");
+        let blocked = r#"{"status":"idle","state":"blocked","pid":10}"#;
+        let waiting = r#"{"status":"waiting","waitingFor":"permission prompt","pid":10}"#;
+        let asking = Turn {
+            ask: Some(ask()),
+            ..mid_turn(100)
+        };
+        let cases = [
+            (BUSY, mid_turn(100), Pose::Working),
+            (IDLE, turn(100, "好"), Pose::Resting),
+            (BUSY, turn(100, "问：哪个"), Pose::Asks),
+            (
+                blocked,
+                turn(100, "缺权限"),
+                Pose::Prompt("需要你处理：缺权限".into()),
+            ),
+            (waiting, asking, Pose::Prompt("用哪种颜色？".into())),
+            (waiting, mid_turn(100), Pose::Prompt("permission".into())),
+        ];
+        let at = UNIX_EPOCH;
+        room.facts.insert("sid".into(), hooked(Hook::Idle, at));
+        for (answer, turn, pose) in cases {
+            room.cli("sid", cli(answer));
+            room.turn("sid", turn);
+            let asked = room.now;
+            room.run(1);
+            let cal = Arc::clone(&lock(&room.desk.shared.cal));
+            assert_eq!(
+                (cal.at, &cal.poses["sid"].0),
+                (Some(asked), &pose),
+                "{answer}"
+            );
+        }
+        let id = TaskKey::Session("sid".into());
+        assert!(find_task(&Store::at(&room.dir).ledger().unwrap(), &id).is_some());
+    }
+
+    /// A session opened by hand has no `state`, and Claude Code's own "waiting
+    /// for your input" reads as a prompt on it. Left standing it holds the
+    /// guest chair and the badge for an answer nobody needs; taken away by an
+    /// older answer, a real prompt would go unseen.
+    #[test]
+    fn a_false_wait_on_a_session_opened_by_hand_is_cleared_by_a_newer_answer() {
+        for (asked_after, want) in [
+            (2, ActivityState::Idle),
+            (0, waits("waiting for your input")),
+        ] {
+            let mut room = Room::new(&format!("by-hand-{asked_after}"));
+            let hook_at = room.now;
+            room.now += Duration::from_secs(asked_after);
+            room.cli(
+                "sid",
+                cli(r#"{"id":null,"kind":"interactive","status":"idle","pid":10}"#),
+            );
+            room.turn("sid", turn(100, "好"));
+            let reason = Some("waiting for your input".to_owned());
+            room.facts
+                .insert("sid".into(), hooked(Hook::Waiting(reason), hook_at));
+            room.run(1);
+            let scene = scene_at(hook_at, &[("sid", None, waits("waiting for your input"))]);
+            let drawn = calibrate(&scene, &lock(&room.desk.shared.cal), room.now);
+            assert_eq!(state_of(&drawn, "sid").0, want, "{asked_after}");
+        }
+    }
+
+    /// After a restart the hooks have said nothing, and the figure reads idle
+    /// since the window opened. The question is still open all the same.
+    #[test]
+    fn a_wait_still_shows_after_a_restart() {
+        let opened = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let raw = scene_at(opened, &[("sid", None, ActivityState::Idle)]);
+        let views = TaskViews::default();
+        let first = seen(&raw, &raw, &views, &HashMap::new(), opened);
+        assert!(!first.waiting && first.facts["sid"].claude);
+        let cal = Calibration {
+            at: Some(opened + Duration::from_secs(1)),
+            poses: HashMap::from([(
+                "sid".to_owned(),
+                (
+                    Pose::Prompt("选一个".into()),
+                    Some(opened - Duration::from_secs(900)),
+                ),
+            )]),
+        };
+        let drawn = calibrate(&raw, &cal, opened + Duration::from_secs(2));
+        let then = seen(&raw, &drawn, &views, &HashMap::new(), opened);
+        assert!(then.waiting);
+        assert_eq!(then.agents[0].group, "waiting");
+        assert_eq!(then.agents[0].since, unix(opened) - 900);
+        // What the hooks said is kept apart from what was made of it.
+        assert_eq!(then.facts["sid"].hook, Hook::Idle);
     }
 }

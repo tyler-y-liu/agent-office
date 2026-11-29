@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use pixtuoid_core::sprite::Rgb;
 
+use crate::control::Code;
+use crate::store::Begun;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Pm,
@@ -661,6 +664,26 @@ pub fn cursor_prompt(role: Role, task: &str) -> String {
     prompt_with(role, task, Some(&cursor_card(role)))
 }
 
+/// How a session nobody sits in front of asks: a native question waits for a
+/// click on the Mac, and only this marker reaches the page and Telegram. The
+/// marker is the same in either language.
+fn remote_rule() -> &'static str {
+    crate::i18n::t(
+        "远程任务：需要我决定时，不要调用原生提问工具；把完整问题和选项写在最后一段，以「问：」开头，然后结束本轮。问题没得到回答前，每次结束时都把同一段「问：」原样放在最后。",
+        "Remote task: when you need me to decide something, do not call the native question tool. Write the whole question and its options as the last paragraph, starting with 问： and then end the turn. Until it is answered, end every turn with that same 问： paragraph, word for word.",
+    )
+}
+
+/// `prompt` as `--submit` sends it. The rule stands before the task, where
+/// [`task_of`] still finds the task alone.
+fn remote_prompt(prompt: &str) -> String {
+    let head = TASK_HEADS
+        .iter()
+        .filter_map(|h| prompt.find(&format!("\n{h}")));
+    let at = head.min().map_or(prompt.len(), |i| i + 1);
+    format!("{}{}\n\n{}", &prompt[..at], remote_rule(), &prompt[at..])
+}
+
 /// [`cursor_prompt`] for the Agents window, which starts a chat in the
 /// repository picked there, not in `dir` (a relay's worktree is never one it
 /// lists): the role is told where to work, so a pick of the main checkout or
@@ -846,13 +869,15 @@ pub struct Dispatch {
     pub terminal: bool,
     /// Start the host and return JSON. The window's dispatch leaves this false.
     pub submit: bool,
+    /// With `submit`: the same id never starts a second session.
+    pub op_id: Option<String>,
 }
 
 fn roster_ids() -> String {
     ROSTER.iter().map(|p| p.id).collect::<Vec<_>>().join("、")
 }
 
-const DISPATCH_USAGE: &str = "用法：agent-office dispatch (--role <角色> | --auto) [--agent claude|dsh|cursor] [--dir <目录>] [--terminal | --submit] [任务…]";
+const DISPATCH_USAGE: &str = "用法：agent-office dispatch (--role <角色> | --auto) [--agent claude|dsh|cursor] [--dir <目录>] [--terminal | --submit [--op-id <UUID>]] [任务…]";
 
 /// `dispatch`'s arguments: a role or `--auto` (the PM), and the words left
 /// over are the task.
@@ -863,6 +888,7 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
     let (backend, args) = take_backend(&args[..options_end])?;
     let (mut role, mut dir, mut terminal, mut submit, mut words) =
         (None, None, false, false, task_tail);
+    let mut op_id = None;
     let mut it = args.iter();
     while let Some(&a) = it.next() {
         match a {
@@ -886,9 +912,16 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
                 anyhow::ensure!(!terminal, "--submit 和 --terminal 不能一起用");
                 submit = true;
             }
+            "--op-id" => {
+                let id = it.next().context(DISPATCH_USAGE)?;
+                anyhow::ensure!(crate::store::is_uuid(id), "--op-id 不是 UUID：{id}");
+                anyhow::ensure!(op_id.is_none(), "--op-id 只能写一次");
+                op_id = Some(id.to_ascii_lowercase());
+            }
             w => words.push(w),
         }
     }
+    anyhow::ensure!(submit || op_id.is_none(), "--op-id 只能和 --submit 一起用");
     let role = role.with_context(|| format!("{DISPATCH_USAGE}\n角色：{}", roster_ids()))?;
     let task = words.join(" ");
     // An empty `--submit` would start a host with nothing to do, and the
@@ -903,6 +936,7 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
         task,
         terminal,
         submit,
+        op_id,
     })
 }
 
@@ -1256,24 +1290,20 @@ fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
 /// The office is not listening, so a `--submit` could not be reported.
 const OFFICE_DOWN: &str = "agent-office 没在运行，派不了：先开着它，进度才能送出来";
 
-/// Connect to the office socket, and only then run `start`. A refused
-/// connection returns [`OFFICE_DOWN`] and does not call `start`.
-fn prepare_submit<T>(
-    socket: &Path,
-    start: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
+fn listening(socket: &Path) -> bool {
     #[cfg(unix)]
-    {
-        if std::os::unix::net::UnixStream::connect(socket).is_err() {
-            return Err(OFFICE_DOWN.to_owned());
-        }
-    }
+    return std::os::unix::net::UnixStream::connect(socket).is_ok();
     #[cfg(not(unix))]
     {
         let _ = socket;
-        return Err(OFFICE_DOWN.to_owned());
+        false
     }
-    start()
+}
+
+/// Whether the window is running. A remote message needs it: nothing else
+/// would report what comes of one.
+pub(crate) fn office_up() -> bool {
+    listening(&crate::hook::socket_path())
 }
 
 /// `--bg` session id: 16 bytes from `/dev/urandom`, version 4, RFC 4122 variant.
@@ -1336,7 +1366,7 @@ fn receipt_json(
     dir: &str,
     session_id: Option<String>,
     error: Option<String>,
-) -> String {
+) -> serde_json::Value {
     if ok {
         serde_json::json!({
             "ok": true,
@@ -1346,7 +1376,6 @@ fn receipt_json(
             "session_id": session_id.unwrap_or_default(),
             "text": "已开工",
         })
-        .to_string()
     } else {
         serde_json::json!({
             "ok": false,
@@ -1355,7 +1384,6 @@ fn receipt_json(
             "dir": dir,
             "error": error.unwrap_or_default(),
         })
-        .to_string()
     }
 }
 
@@ -1371,39 +1399,22 @@ pub(crate) fn claude_submit_args(role: Role, task: &str) -> Vec<String> {
         session_name(role, task),
         "--permission-mode".into(),
         "bypassPermissions".into(),
-        prompt(role, task, false),
+        // It takes several values, so it needs the `=`, and the prompt the
+        // `--`. A wake keeps it.
+        "--disallowedTools=AskUserQuestion".into(),
+        "--".into(),
+        remote_prompt(&prompt(role, task, false)),
     ]
-}
-
-/// `claude --bg` prints `backgrounded · <short id> · <name>`.
-pub(crate) fn bg_short_id(stdout: &str) -> Option<String> {
-    stdout.lines().find_map(|l| {
-        let id = l.trim().strip_prefix("backgrounded · ")?.split(' ').next()?;
-        (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit())).then(|| id.to_owned())
-    })
-}
-
-/// The full session id of the background session `short` names, from
-/// `claude agents --json --all`: hooks and transcripts use the full one.
-pub(crate) fn bg_session_id(agents_json: &str, short: &str) -> Option<String> {
-    let list: Vec<serde_json::Value> = serde_json::from_str(agents_json).ok()?;
-    list.iter()
-        .find(|a| a["id"].as_str() == Some(short))
-        .and_then(|a| a["sessionId"].as_str())
-        .map(str::to_owned)
 }
 
 /// A background session started while the CLI is signed out sits blocked on
 /// "Login expired" forever, and nobody is at the Mac to see it. Refuse first.
 pub(crate) fn claude_signed_in(bin: &Path) -> Result<(), String> {
-    let out = std::process::Command::new(bin)
-        .args(["auth", "status"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+    let out = crate::claude_cli::run(bin, &["auth", "status"], None, SIGN_IN_RUN)
+        .map_err(|e| format!("查不到 Claude CLI 有没有登录：{e}"))?;
     // Only a clear "no" refuses: an older CLI without `auth status`, or one
     // that answers in another shape, is let through as before.
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let status: serde_json::Value = serde_json::from_str(&out.stdout).unwrap_or_default();
     if status["loggedIn"].as_bool() != Some(false) {
         Ok(())
     } else {
@@ -1414,53 +1425,97 @@ pub(crate) fn claude_signed_in(bin: &Path) -> Result<(), String> {
     }
 }
 
+const SIGN_IN_RUN: std::time::Duration = std::time::Duration::from_secs(10);
+const START_RUN: std::time::Duration = std::time::Duration::from_secs(30);
+const LIST_RUN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why a dispatch did not end in a receipt for a running session.
+#[derive(Debug)]
+struct StartError {
+    code: Code,
+    error: String,
+    /// Proven by where it failed, not by how: nothing was started.
+    unsent: bool,
+}
+
+impl StartError {
+    /// Something may be running, so dispatching again could start a second.
+    fn unknown(error: impl Into<String>) -> Self {
+        Self {
+            code: Code::Unknown,
+            error: error.into(),
+            unsent: false,
+        }
+    }
+}
+
+/// Before anything was started.
+impl From<String> for StartError {
+    fn from(error: String) -> Self {
+        Self {
+            code: Code::HostDown,
+            error,
+            unsent: true,
+        }
+    }
+}
+
 /// Run `claude <args>` in `dir` as a background session and return its full
 /// session id.
-pub(crate) fn start_bg(bin: &Path, dir: &Path, args: &[String]) -> Result<String, String> {
-    let output = std::process::Command::new(bin)
-        .args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let short = match bg_short_id(&stdout) {
-        Some(short) if output.status.success() => short,
-        _ => {
-            let err = last_line(&String::from_utf8_lossy(&output.stderr));
-            let code = output
-                .status
+fn start_bg(bin: &Path, dir: &Path, args: &[String]) -> Result<String, StartError> {
+    use crate::claude_cli::{RunError, bg_session_id, bg_short_id, run};
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (stdout, stderr, status) = match run(bin, &args, Some(dir), START_RUN) {
+        Ok(out) => (out.stdout, out.stderr, Some(out.status)),
+        Err(e @ RunError::Spawn(_)) => return Err(e.to_string().into()),
+        Err(RunError::TimedOut { stdout, stderr }) => (stdout, stderr, None),
+        Err(e) => return Err(StartError::unknown(e.to_string())),
+    };
+    let short = match (bg_short_id(&stdout), status) {
+        (Some(short), Some(status)) if status.success() => short,
+        (Some(short), None) => short,
+        (None, None) => {
+            return Err(StartError::unknown(
+                "claude 超时没有返回，不确定会话有没有开工。别重派：在 Mac 上用 claude agents 看看",
+            ));
+        }
+        (_, Some(status)) => {
+            let err = last_line(&stderr);
+            let code = status
                 .code()
                 .map_or_else(|| "未知".to_owned(), |c| c.to_string());
-            return Err(if err.is_empty() {
-                format!("claude 以退出码 {code} 结束，没有给出会话 id")
-            } else {
-                err
+            return Err(StartError {
+                code: Code::WakeFailed,
+                error: if err.is_empty() {
+                    format!("claude 以退出码 {code} 结束，没有给出会话 id")
+                } else {
+                    err
+                },
+                unsent: false,
             });
         }
     };
     // The list can lag the launch by a moment.
+    let start = std::time::Instant::now();
     for _ in 0..10 {
-        let list = std::process::Command::new(bin)
-            .args(["agents", "--json", "--all"])
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
-        if let Some(id) = bg_session_id(&String::from_utf8_lossy(&list.stdout), &short) {
+        let list = run(bin, &["agents", "--json", "--all"], Some(dir), LIST_RUN);
+        if let Some(id) = list.ok().and_then(|l| bg_session_id(&l.stdout, &short)) {
             return Ok(id);
+        }
+        if start.elapsed() > START_RUN {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     // The session is running; a retry would start a second one.
-    Err(format!(
+    Err(StartError::unknown(format!(
         "后台会话 {short} 已经开工，但查不到它的完整会话 id，办公室跟不上它的进度。别重派：在 Mac 上用 claude attach {short} 看它"
-    ))
+    )))
 }
 
 fn cursor_submit_plan(role: Role, task: &str) -> Result<(String, Vec<String>), String> {
     let id = uuid_v4().map_err(|e| format!("生成会话 id 失败：{e}"))?;
-    let prompt = cursor_prompt(role, task);
+    let prompt = remote_prompt(&cursor_prompt(role, task));
     Ok((id.clone(), crate::cursor::submit_args(&id, &prompt)))
 }
 
@@ -1489,15 +1544,47 @@ pub(crate) fn last_line(text: &str) -> String {
     crate::text::truncate_cells(line, 200)
 }
 
-fn submit_claude(role: Role, dir: &Path, task: &str) -> Result<String, String> {
-    let bin = claude_bin().ok_or_else(|| "找不到 claude 命令：装好 Claude Code".to_owned())?;
-    if !crate::hook::installed() {
-        return Err(
-            "Claude hooks 还没接上，办公室看不到这次会话：先运行 agent-office connect".into(),
-        );
+/// What a dispatch needs before it may start anything.
+fn can_submit(backend: Backend) -> Result<Option<PathBuf>, String> {
+    match backend {
+        Backend::Claude => {
+            let bin =
+                claude_bin().ok_or_else(|| "找不到 claude 命令：装好 Claude Code".to_owned())?;
+            if !crate::hook::installed() {
+                return Err(
+                    "Claude hooks 还没接上，办公室看不到这次会话：先运行 agent-office connect"
+                        .into(),
+                );
+            }
+            claude_signed_in(&bin)?;
+            Ok(Some(bin))
+        }
+        Backend::Cursor => {
+            let bin = crate::cursor::bin().ok_or_else(|| {
+                crate::i18n::t(
+                    "找不到 cursor-agent 命令：先装好 Cursor CLI",
+                    "cursor-agent not found: install the Cursor CLI first",
+                )
+                .to_owned()
+            })?;
+            // `cursor::installed` is what `connect cursor` leaves behind. Without
+            // it the office never sees the session, so a receipt would say the
+            // work started while nothing can report progress.
+            if !crate::cursor::installed() {
+                return Err(
+                    "Cursor 事件没接上，进度送不出来：先运行 agent-office connect cursor".into(),
+                );
+            }
+            Ok(Some(bin))
+        }
+        // `dsh::installed` is the plugin `connect dsh` mounts. A missing Host
+        // still goes through the bridge; this only stops a session the office
+        // could not see.
+        Backend::Dsh if !crate::dsh::installed() => {
+            Err("DSH 事件插件没接好，进度送不出来：先运行 agent-office connect dsh".into())
+        }
+        Backend::Dsh => Ok(None),
     }
-    claude_signed_in(&bin)?;
-    start_bg(&bin, dir, &claude_submit_args(role, task))
 }
 
 fn open_private_log(path: &Path) -> Result<std::fs::File, String> {
@@ -1539,28 +1626,21 @@ pub(crate) fn wait_up_to(
     }
 }
 
-fn submit_cursor(role: Role, dir: &Path, task: &str) -> Result<String, String> {
-    let bin = crate::cursor::bin().ok_or_else(|| {
-        crate::i18n::t(
-            "找不到 cursor-agent 命令：先装好 Cursor CLI",
-            "cursor-agent not found: install the Cursor CLI first",
-        )
-        .to_owned()
-    })?;
-    // `cursor::installed` is what `connect cursor` leaves behind. Without it
-    // the office never sees the session, so a receipt would say the work
-    // started while nothing can report progress.
-    if !crate::cursor::installed() {
-        return Err("Cursor 事件没接上，进度送不出来：先运行 agent-office connect cursor".into());
-    }
+fn submit_cursor(
+    bin: &Path,
+    role: Role,
+    dir: &Path,
+    task: &str,
+    begun: Option<&mut Begun>,
+) -> Result<String, StartError> {
     let (id, args) = cursor_submit_plan(role, task)?;
-    let log_path = crate::events::cursor_log_path(&id);
+    let log_path = crate::store::cursor_log_path(&id);
     let log = open_private_log(&log_path)?;
     let err_log = log.try_clone().map_err(|e| format!("打开日志失败：{e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new(&bin)
+        let mut child = std::process::Command::new(bin)
             .args(&args)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
@@ -1569,90 +1649,221 @@ fn submit_cursor(role: Role, dir: &Path, task: &str) -> Result<String, String> {
             .process_group(0)
             .spawn()
             .map_err(|e| format!("启动 {} 失败：{e}", bin.display()))?;
+        if let Some(begun) = begun {
+            crate::control::record_cursor(&mut child, &id, 0, begun)
+                .map_err(StartError::unknown)?;
+        }
         // Still running after the startup window is success: the process got
         // past launch. A clean exit is too, because it did not fail. A
         // non-zero exit is the log's last line. The child is left running;
         // dropping it does not kill the new process group.
         match wait_up_to(&mut child, std::time::Duration::from_secs(10))
-            .map_err(|e| format!("等待 cursor-agent 失败：{e}"))?
+            .map_err(|e| StartError::unknown(format!("等待 cursor-agent 失败：{e}")))?
         {
             None => Ok(id),
             Some(status) if status.success() => Ok(id),
             Some(_) => {
                 let err = last_line(&std::fs::read_to_string(&log_path).unwrap_or_default());
-                if err.is_empty() {
-                    Err("cursor-agent 启动失败".into())
-                } else {
-                    Err(err)
-                }
+                Err(StartError {
+                    code: Code::WakeFailed,
+                    error: if err.is_empty() {
+                        "cursor-agent 启动失败".into()
+                    } else {
+                        err
+                    },
+                    unsent: false,
+                })
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = (bin, args, log, err_log, dir);
-        Err("cursor --submit 只支持 macOS / Linux".into())
+        let _ = (bin, args, log, err_log, dir, begun);
+        Err("cursor --submit 只支持 macOS / Linux".to_owned().into())
     }
 }
 
-fn submit_dsh(role: Role, dir: &Path, task: &str) -> Result<String, String> {
-    // `dsh::installed` is the plugin `connect dsh` mounts. A missing Host
-    // still goes through the bridge below; this only stops a session the
-    // office could not see.
-    if !crate::dsh::installed() {
-        return Err("DSH 事件插件没接好，进度送不出来：先运行 agent-office connect dsh".into());
-    }
+fn submit_dsh(role: Role, dir: &Path, task: &str) -> Result<String, StartError> {
     crate::dsh_bridge::dispatch(
         crate::dsh_bridge::DispatchRequest {
             id: dsh_request_id(role),
             role: role.post().id.into(),
             cwd: dir.to_path_buf(),
-            prompt: prompt(role, task, false),
+            prompt: remote_prompt(&prompt(role, task, false)),
             submit: true,
         },
         std::time::Duration::from_secs(10),
     )
     .map(|r| r.session_id)
-    .map_err(|e| e.to_string())
+    // It does not say which of its failures come before a Host took it.
+    .map_err(|e| StartError::unknown(e.to_string()))
 }
 
-fn dispatch_submit(backend: Backend, role: Role, dir: &Path, task: &str) -> Result<String> {
-    let host = host_wire(backend);
-    let role_id = role.post().id;
+/// Start the session and put it on the ledger. Once it runs, every failure
+/// has its id with it: without one, nobody could look at it or stop it.
+fn submit(
+    backend: Backend,
+    role: Role,
+    dir: &Path,
+    task: &str,
+    bin: Option<&Path>,
+    begun: Option<&mut Begun>,
+) -> Result<crate::store::LedgerRow, (StartError, Option<String>)> {
+    let started = match (backend, bin) {
+        (Backend::Claude, Some(bin)) => start_bg(bin, dir, &claude_submit_args(role, task)),
+        (Backend::Cursor, Some(bin)) => submit_cursor(bin, role, dir, task, begun),
+        _ => submit_dsh(role, dir, task),
+    };
+    let id = started.map_err(|e| (e, None))?;
+    let (host, role) = (host_wire(backend), role.post().id);
+    let row = crate::store::LedgerRow::new(&id, host, role, &dir.display().to_string(), task);
+    crate::store::Store::from_env()
+        .append_ledger(row)
+        .map_err(|e| {
+            let error = format!("会话 {id} 已经开工，但写派活台账失败：{e}。不要重派");
+            (StartError::unknown(error), Some(id))
+        })
+}
+
+fn dispatch_submit(
+    backend: Backend,
+    role: Role,
+    dir: &Path,
+    task: &str,
+    op_id: Option<&str>,
+) -> Result<String> {
+    use crate::store::{OpKind, OpStart, Store};
+    let (host, role_id) = (host_wire(backend), role.post().id);
     let dir_text = dir.display().to_string();
-    let failed = |error: String| -> Result<String> {
-        Err(anyhow::Error::msg(receipt_json(
-            false,
-            host,
-            role_id,
-            &dir_text,
-            None,
-            Some(error),
-        )))
-    };
-    let session_id = match prepare_submit(&crate::hook::socket_path(), || {
-        folder_ready(dir).map_err(|e| e.to_string())?;
-        match backend {
-            Backend::Claude => submit_claude(role, dir, task),
-            Backend::Cursor => submit_cursor(role, dir, task),
-            Backend::Dsh => submit_dsh(role, dir, task),
+    let receipt = |done: Result<crate::store::LedgerRow, (StartError, Option<String>)>| match done {
+        Ok(row) => {
+            let mut line = receipt_json(true, host, role_id, &dir_text, Some(row.session_id), None);
+            line["task"] = row.task_ref.into();
+            if let Some(op_id) = op_id {
+                line["op"] = "dispatch".into();
+                line["op_id"] = op_id.into();
+                line["replayed"] = false.into();
+            }
+            line
         }
-    }) {
-        Ok(id) => id,
-        Err(error) => return failed(error),
+        Err((e, session_id)) => {
+            let mut line = submit_failure(host, role_id, &dir_text, e, op_id);
+            if let Some(id) = session_id {
+                line["session_id"] = id.into();
+            }
+            line
+        }
     };
-    let row = crate::events::LedgerRow::new(&session_id, host, role_id, &dir_text, task);
-    if let Err(e) = crate::events::append_ledger(&crate::events::ledger_path(), &row) {
-        return failed(format!("写派活台账失败：{e}"));
+    let print = |line: serde_json::Value| {
+        if line["ok"] == true {
+            Ok(line.to_string())
+        } else {
+            Err(anyhow::Error::msg(line.to_string()))
+        }
+    };
+    let refuse = |code, error: String| {
+        let unsent = StartError {
+            code,
+            error,
+            unsent: true,
+        };
+        print(receipt(Err((unsent, None))))
+    };
+    let ready = || {
+        if !office_up() {
+            return Err((Code::OfficeDown, OFFICE_DOWN.to_owned()));
+        }
+        folder_ready(dir).map_err(|e| (Code::BadRequest, e.to_string()))?;
+        // Before the host starts: nothing would track the session it starts.
+        Store::open().map_err(|e| (Code::Locked, format!("准备派活台账失败：{e}")))?;
+        can_submit(backend).map_err(|e| (Code::HostDown, e))
+    };
+    let Some(op_id) = op_id else {
+        return match ready() {
+            Ok(bin) => print(receipt(submit(
+                backend,
+                role,
+                dir,
+                task,
+                bin.as_deref(),
+                None,
+            ))),
+            Err((code, error)) => refuse(code, error),
+        };
+    };
+    let store = match Store::open() {
+        Ok(store) => store,
+        Err(e) => return refuse(Code::Locked, format!("准备派活台账失败：{e}")),
+    };
+    let fp = crate::store::fingerprint(OpKind::Dispatch, host, role_id, &dir_text, "", task);
+    // Asked first: a retry hears what became of it even while the office is
+    // down, and never that nothing was started.
+    let claimed = match store.start_op(op_id, OpKind::Dispatch, &fp) {
+        Ok(OpStart::New(claimed)) => claimed,
+        Ok(OpStart::Replayed(said) | OpStart::Queued(said)) => return print(said),
+        Ok(other) => {
+            let (code, error) = crate::control::not_started(&other);
+            let error = StartError {
+                code,
+                error: error.into(),
+                unsent: false,
+            };
+            return print(receipt(Err((error, None))));
+        }
+        Err(e) => return refuse(Code::Locked, format!("拿不到操作锁，没有派：{e}")),
+    };
+    let bin = match ready() {
+        Ok(bin) => bin,
+        Err((code, error)) => return refuse(code, error),
+    };
+    let mut begun = match claimed.begin(None, None) {
+        Ok(begun) => begun,
+        Err(e) => {
+            let error = format!("没有派，但操作日志写失败，这个操作 id 不能再用：{e}");
+            return print(receipt(Err((StartError::unknown(error), None))));
+        }
+    };
+    let done = submit(backend, role, dir, task, bin.as_deref(), Some(&mut begun));
+    let line = receipt(done);
+    match begun.end(line["session_id"].as_str(), Vec::new(), &line) {
+        Ok(()) => print(line),
+        Err(e) => {
+            let id = line["session_id"].as_str();
+            let error = format!(
+                "{}，但结果没能记下来：{e}。不要重派",
+                id.map_or_else(
+                    || "派活已执行".to_owned(),
+                    |id| format!("会话 {id} 已经开工")
+                )
+            );
+            let id = id.map(str::to_owned);
+            print(receipt(Err((StartError::unknown(error), id))))
+        }
     }
-    Ok(receipt_json(
-        true,
-        host,
-        role_id,
-        &dir_text,
-        Some(session_id),
-        None,
-    ))
+}
+
+/// A failed dispatch. Only a caller that gave an id is told how to go on:
+/// the others get what they always got.
+fn submit_failure(
+    host: &str,
+    role: &str,
+    dir: &str,
+    e: StartError,
+    op_id: Option<&str>,
+) -> serde_json::Value {
+    let mut line = receipt_json(false, host, role, dir, None, Some(e.error));
+    if let Some(op_id) = op_id {
+        line["op"] = "dispatch".into();
+        line["op_id"] = op_id.into();
+        line["code"] = serde_json::json!(e.code);
+        let retry = match e.code.retry() {
+            _ if e.unsent => crate::control::Retry::NewOp,
+            crate::control::Retry::NewOp => crate::control::Retry::Check,
+            retry => retry,
+        };
+        line["retry"] = serde_json::json!(retry);
+    }
+    line
 }
 
 /// Start a session as `role` on `task` in `dir`: in the selected host. DSH
@@ -1668,7 +1879,7 @@ pub fn dispatch(
     submit: bool,
 ) -> Result<String> {
     if submit {
-        return dispatch_submit(backend, role, dir, task);
+        return dispatch_submit(backend, role, dir, task, None);
     }
     folder_ready(dir)?;
     if let Some(why) = not_ready(backend, role, terminal) {
@@ -1837,16 +2048,18 @@ pub fn dispatch_cli(args: &[&str]) -> Result<()> {
             .unwrap_or_default();
         let dir = match resolve_dir(d.dir.as_deref()) {
             Ok(dir) => dir,
-            Err(error) => exit_submit(receipt_json(
-                false,
-                host_wire(d.backend),
-                d.role.post().id,
-                &label,
-                None,
-                Some(error),
-            )),
+            Err(error) => {
+                let e = StartError {
+                    code: Code::BadRequest,
+                    error,
+                    unsent: true,
+                };
+                let (host, role) = (host_wire(d.backend), d.role.post().id);
+                let line = submit_failure(host, role, &label, e, d.op_id.as_deref());
+                exit_submit(line.to_string())
+            }
         };
-        return match dispatch(d.backend, d.role, &dir, &d.task, false, true) {
+        return match dispatch_submit(d.backend, d.role, &dir, &d.task, d.op_id.as_deref()) {
             Ok(line) => {
                 println!("{line}");
                 Ok(())
@@ -2561,7 +2774,8 @@ mod tests {
                 dir: Some("/x".into()),
                 task: "跑 测试".into(),
                 terminal: false,
-                submit: false
+                submit: false,
+                op_id: None,
             }
         );
         let auto = parse_dispatch(&["--auto", "--terminal", "做个功能"]).unwrap();
@@ -3098,6 +3312,47 @@ mod tests {
         assert!(!literal.submit && literal.task == "--submit");
     }
 
+    /// The id used to end up in the task, where it did nothing: a retry
+    /// started a second agent. After `--` it is the task's own word.
+    #[test]
+    fn an_operation_id_is_an_option_and_never_part_of_the_task() {
+        let id = "2E40B521-c145-48f3-a1fa-6ebe3a0d6d5c";
+        let base = ["--submit", "--role", "qa"];
+        let parse = |rest: &[&str]| parse_dispatch(&[&base[..], rest].concat());
+        let d = parse(&["--op-id", id, "--", "跑测试"]).unwrap();
+        assert_eq!(d.op_id, Some(id.to_ascii_lowercase()));
+        assert_eq!(d.task, "跑测试");
+        let d = parse(&["--", "--op-id", id]).unwrap();
+        assert_eq!((d.op_id, d.task), (None, format!("--op-id {id}")));
+        for bad in [
+            &["--op-id", "1", "--", "x"][..],
+            &["--op-id", id, "--op-id", id, "--", "x"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        // The window's own dispatch keeps no record the id could be found in.
+        assert!(parse_dispatch(&["--role", "qa", "--op-id", id, "--", "x"]).is_err());
+    }
+
+    /// A native question waits for a click on the Mac, so a remote session
+    /// must ask in text. The task line and the ledger still have to show the
+    /// task alone, and a task that quotes a heading must arrive whole.
+    #[test]
+    fn a_remote_prompt_says_how_to_ask_before_the_task() {
+        let task = "写接口\n任务：这一行是正文";
+        for prompt in [
+            remote_prompt(&prompt(Role::Backend, task, false)),
+            remote_prompt(&cursor_prompt(Role::Backend, task)),
+        ] {
+            let (role, rest) = parse_marker(&prompt).unwrap();
+            assert_eq!((role, task_of(rest)), (Role::Backend, Some(task)));
+            let rule = prompt.find(remote_rule()).unwrap();
+            assert!(rule < prompt.find(task).unwrap());
+            assert!(remote_rule().contains("问："));
+            assert_eq!(prompt.matches(remote_rule()).count(), 1);
+        }
+    }
+
     /// Claude `--submit` must background a real session the office can see.
     /// `--bare` or `--print` would not be that session, and a desktop link
     /// would only prefill.
@@ -3115,30 +3370,19 @@ mod tests {
         assert!(args.iter().any(|a| a == "-n"));
         assert!(!args.iter().any(|a| a == "--bare" || a == "--print"));
         assert!(args.iter().all(|a| !a.contains("claude://")));
+        // The tool list takes every word after it that is not an option.
+        let n = args.len();
+        assert_eq!(
+            &args[n - 3..n - 1],
+            ["--disallowedTools=AskUserQuestion", "--"]
+        );
         let prompt = args.last().unwrap();
         assert_eq!(
             parse_marker(prompt).map(|(r, rest)| (r, task_of(rest))),
             Some((Role::Backend, Some("写接口")))
         );
+        assert!(prompt.contains(remote_rule()));
         assert!(!prompt.contains(card(Role::Backend)));
-    }
-
-    /// The id `--bg` prints is the short one; the office, the ledger and
-    /// `--resume` all key on the full session id behind it.
-    #[test]
-    fn a_background_session_is_known_by_its_full_id() {
-        let out = "backgrounded · b2b6ec5c · probe\n  claude agents             list sessions\n";
-        assert_eq!(bg_short_id(out).as_deref(), Some("b2b6ec5c"));
-        assert_eq!(bg_short_id("warning: something\n"), None);
-        let list = r#"[{"id":"2e40b521","sessionId":"2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c"},
-            {"sessionId":"38450236-502d-4e8b-a68b-3c2074706bf5","kind":"interactive"},
-            {"id":"b2b6ec5c","sessionId":"b2b6ec5c-f6ed-4c5b-8990-2a214bd2d90f"}]"#;
-        assert_eq!(
-            bg_session_id(list, "b2b6ec5c").as_deref(),
-            Some("b2b6ec5c-f6ed-4c5b-8990-2a214bd2d90f")
-        );
-        assert_eq!(bg_session_id(list, "ffffffff"), None);
-        assert_eq!(bg_session_id("not json", "b2b6ec5c"), None);
     }
 
     /// The version and variant bits are what makes the id a UUIDv4. Raw
@@ -3180,6 +3424,7 @@ mod tests {
             prompt.contains(card(Role::Backend)),
             "cursor has no --agent, so the card is in the prompt"
         );
+        assert!(prompt.contains(remote_rule()));
         assert_eq!(
             parse_marker(prompt).map(|(role, _)| role),
             Some(Role::Backend)
@@ -3217,42 +3462,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The office has to be listening before any host starts. Starting Claude
-    /// first would do the work with nobody to report it.
-    #[test]
-    fn submit_does_not_start_a_host_when_the_office_socket_is_down() {
-        let missing = temp_dir("no-sock").join("missing.sock");
-        let mut started = false;
-        let err = prepare_submit(&missing, || {
-            started = true;
-            Ok("sid")
-        })
-        .unwrap_err();
-        assert!(!started, "the host closure ran");
-        assert_eq!(
-            err,
-            "agent-office 没在运行，派不了：先开着它，进度才能送出来"
-        );
-    }
-
-    /// A live socket is the only thing that may start the host. A check that
-    /// always failed would pass the down test and Hermes could never dispatch.
+    /// The office has to be listening before any host starts: otherwise the
+    /// work is done with nobody to report it. A check that always said no
+    /// would never let Hermes dispatch at all.
     #[cfg(unix)]
     #[test]
-    fn submit_starts_the_host_once_the_office_socket_accepts() {
+    fn only_a_socket_that_accepts_is_a_running_office() {
         let dir = temp_dir("sock");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("office.sock");
+        assert!(!listening(&path));
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let mut started = false;
-        let got = prepare_submit(&path, || {
-            started = true;
-            Ok("sid".to_owned())
-        })
-        .unwrap();
-        assert!(started);
-        assert_eq!(got, "sid");
+        assert!(listening(&path));
         drop(listener);
+        assert!(!listening(&path), "a socket file nobody listens on");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3268,7 +3491,7 @@ mod tests {
             Some("sid".into()),
             None,
         );
-        let v: serde_json::Value = serde_json::from_str(&ok).unwrap();
+        let v = ok;
         assert_eq!(v.as_object().unwrap().len(), 6);
         assert_eq!(v["ok"], true);
         assert_eq!(v["host"], "claude");
@@ -3286,7 +3509,7 @@ mod tests {
             None,
             Some("找不到 cursor-agent".into()),
         );
-        let v: serde_json::Value = serde_json::from_str(&bad).unwrap();
+        let v = bad;
         assert_eq!(v.as_object().unwrap().len(), 5);
         assert_eq!(v["ok"], false);
         assert_eq!(v["host"], "cursor");
@@ -3304,7 +3527,7 @@ mod tests {
             Some("s".into()),
             None,
         );
-        let v: serde_json::Value = serde_json::from_str(&dsh).unwrap();
+        let v = dsh;
         assert_eq!(v["host"], "dsh");
         assert_eq!(v["role"], "qa");
     }

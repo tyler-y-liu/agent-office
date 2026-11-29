@@ -3,21 +3,24 @@
 // No @deepseek-ai imports: everything arrives through `ctx`, so this single
 // file mounts from any absolute path.
 //
-// Four outputs, all best-effort:
+// What it does, all best-effort:
 // - The hook socket, through `agent-office hook --source dsh`: the payloads
 //   pixtuoid-core's dsh decoder reads (ids, cwd, tool names, approvals), which
 //   move the figures. Never prompts or tool arguments.
 // - A local task log per session under TRANSCRIPTS, in the subset of Claude
 //   Code's transcript shape the office's task reader parses, so one reader
 //   serves both CLIs. It holds the human's prompts, the agent's replies and
-//   each tool's target fields (path, command, pattern, url, todos), never file
-//   contents or tool output; the office sends it to the summary API only when
-//   one is configured.
+//   each tool's target fields (path, command, pattern, url, todos), plus how
+//   each turn ended, never file contents or tool output; the office sends it
+//   to the summary API only when one is configured.
 // - A file per host under VIEWING: the ids of the sessions a dsh client shows
 //   now, so the office can tell a reply you watched land from one unread.
 //   Per host, since the app and a CLI can share one DSH_HOME.
 // - A local file bridge under DISPATCH: agent-office asks this Host to create
 //   a Session under an office-* preset, optionally submitting its first task.
+// - A second file bridge under CONTROL: say, stop, redirect and state for a
+//   Session that exists. Its own directory, because a plugin from before it
+//   claims and fails every request it finds under DISPATCH.
 // - A local HTTP route the page holds open for the Session a click in
 //   agent-office picked (JUMP): DSH has no deep link to one, and only the page
 //   can switch its main view. The page holds the request instead of polling,
@@ -28,6 +31,7 @@ const HOOK_EXE = __HOOK_EXE__
 const TRANSCRIPTS = __TRANSCRIPTS__
 const VIEWING = __VIEWING__
 const DISPATCH = __DISPATCH__
+const CONTROL = __CONTROL__
 const JUMP = __JUMP__
 
 import { execFileSync, spawn } from "node:child_process"
@@ -66,6 +70,10 @@ const START_MARKER = (() => {
   }
 })()
 
+// Who holds a claim. The office reads it to tell a Host that died from one
+// still working; the marker keeps a reused pid from passing for that Host.
+const CLAIM_OWNER = JSON.stringify({ pid: process.pid, startMarker: START_MARKER }) + "\n"
+
 // How long one page request stays open waiting for a click. Long enough that
 // a tab left in the background is already waiting when the click happens;
 // short enough that a dropped page connects again.
@@ -99,6 +107,101 @@ function jumpResponse(jump) {
       "cache-control": "no-store",
     },
   })
+}
+
+// How long a Host that has not loaded a Session leaves its request to one
+// that has.
+const CONTROL_YIELD_MS = 1500
+// The office stops waiting 30 seconds after a claim. Nothing new may start
+// this long after it, or a message could arrive once its sender was told the
+// outcome is unknown.
+const CONTROL_RUN_MS = 25_000
+const CONTROL_SETTLE_MS = 15_000
+const CONTROL_ACTIVITY_MS = 2000
+
+// Under the request ids of both bridges: what the office put in a queue, and
+// so may take out again.
+const OFFICE_REQUEST = "agent-office-"
+
+// The longest reply kept, in UTF-8 bytes. The end stays, because a question
+// for the reader is the last paragraph.
+const REPLY_BYTES = 64 * 1024
+const REPLY_CUT = "…\n"
+
+function replyText(data) {
+  // DSH wraps the message; before 0.2 its content sat on the event itself.
+  const content = Array.isArray(data?.message?.content) ? data.message.content : data?.content
+  if (!Array.isArray(content)) return ""
+  const text = content
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("\n\n")
+  const bytes = Buffer.from(text)
+  if (bytes.length <= REPLY_BYTES) return text
+  let start = bytes.length - REPLY_BYTES + Buffer.byteLength(REPLY_CUT)
+  while ((bytes[start] & 0xc0) === 0x80) start++
+  return REPLY_CUT + bytes.toString("utf8", start)
+}
+
+// DSH's plugins can add endings, and it ends a turn its Host died in as
+// `interrupted`. None of those may read as success.
+const TURN_ENDS = new Set(["completed", "aborted", "error", "blocked", "max-tokens"])
+
+function writeResult(dir, name, result) {
+  const file = join(dir, `${name}.result.json`)
+  const tmp = `${file}.${process.pid}.tmp`
+  try {
+    rmSync(tmp, { force: true })
+    writeFileSync(tmp, JSON.stringify(result) + "\n", { mode: 0o600, flag: "wx" })
+    renameSync(tmp, file)
+    return true
+  } catch {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {}
+    return false
+  }
+}
+
+// Polls as well as watches: watchers can miss a rename, and requests written
+// while this Host was down are picked up on startup.
+function pollDir(dir, scan) {
+  let watcher
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+    watcher = watch(dir, scan)
+    watcher.on("error", () => {})
+    scan()
+  } catch {}
+  const timer = setInterval(scan, 250)
+  timer.unref?.()
+  return () => {
+    clearInterval(timer)
+    try {
+      watcher?.close()
+    } catch {}
+  }
+}
+
+function isRequest(name) {
+  return name.endsWith(".json") && !name.endsWith(".result.json") && !name.endsWith(".claim.json")
+}
+
+// Why a control request was not carried out, under the office's own codes.
+class Refusal extends Error {
+  constructor(code, message) {
+    super(message)
+    this.code = code
+  }
+}
+
+function messageOf(error) {
+  try {
+    return String(error instanceof Error ? error.message : error)
+  } catch {
+    return "unknown error"
+  }
 }
 
 export const name = "agent-office"
@@ -300,15 +403,13 @@ export function apply(ctx) {
         }
         case "assistant/message":
           // The reply's text, which the office reads a finished turn's outcome from.
-          if (Array.isArray(d?.content)) {
-            const text = d.content
-              .filter((b) => b?.type === "text" && typeof b.text === "string")
-              .map((b) => b.text)
-              .join(" ")
+          {
+            const text = replyText(d)
             if (text.trim())
               log(sid, {
                 type: "assistant",
-                message: { content: [{ type: "text", text: text.slice(-3000) }] },
+                timestamp: new Date().toISOString(),
+                message: { content: [{ type: "text", text }] },
               })
           }
           break
@@ -318,6 +419,20 @@ export function apply(ctx) {
           break
         case "turn/end":
           send({ type: "turn_end", ...base(header) })
+          {
+            const kind = d?.reason?.kind ?? d?.reason
+            const reason = TURN_ENDS.has(kind) ? kind : "error"
+            // A Host shutting down aborts its turns too; only the cause tells
+            // that apart from someone stopping this one.
+            const cause = reason === "aborted" ? d.reason?.reason?.kind : undefined
+            log(sid, {
+              type: "agent-office",
+              event: "turn_end",
+              reason,
+              ...(typeof cause === "string" ? { cause } : {}),
+              timestamp: new Date().toISOString(),
+            })
+          }
           break
         default:
       }
@@ -451,10 +566,8 @@ export function apply(ctx) {
     )
   })
 
-  // The dispatch bridge polls as well as watches: watchers can miss a rename,
-  // and requests written while this Host was down are picked up on startup.
-  // Requests run one at a time so a create and its optional first prompt stay
-  // in order. Every failure is a result file, never an escaped rejection.
+  // The dispatch bridge. Requests run one at a time so a create and its
+  // optional first prompt stay in order. Every failure is a result file, never an escaped rejection.
   ctx.inject(["sessionController"], (ctx) => {
     const roles = new Set([
       "product",
@@ -471,32 +584,16 @@ export function apply(ctx) {
     let dispatchQueue = Promise.resolve()
     let closed = false
 
-    const writeResult = (id, result) => {
-      const file = join(DISPATCH, `${id}.result.json`)
-      const tmp = `${file}.${process.pid}.tmp`
-      try {
-        rmSync(tmp, { force: true })
-        writeFileSync(tmp, JSON.stringify({ id, ...result }) + "\n", { mode: 0o600, flag: "wx" })
-        renameSync(tmp, file)
-        return true
-      } catch {
-        try {
-          rmSync(tmp, { force: true })
-        } catch {}
-        return false
-      }
-    }
-
     // Only a result safely written to disk releases the claim. A failed write
     // leaves it in place: another Host must not execute the request again.
     const finish = (id, claim, result) => {
-      if (!writeResult(id, result)) return
+      if (!writeResult(DISPATCH, id, { id, ...result })) return
       try {
         rmSync(claim, { force: true })
       } catch {}
     }
 
-    const process = async (name, claim) => {
+    const dispatch = async (name, claim) => {
       const id = name.slice(0, -".json".length)
       const path = join(DISPATCH, name)
       let createdIdentity
@@ -564,11 +661,7 @@ export function apply(ctx) {
         }
         finish(id, claim, { ok: true, ...createdIdentity })
       } catch (error) {
-        let message = "unknown dispatch error"
-        try {
-          message = String(error instanceof Error ? error.message : error)
-        } catch {}
-        finish(id, claim, { ok: false, error: message.slice(0, 2000), ...createdIdentity })
+        finish(id, claim, { ok: false, error: messageOf(error).slice(0, 2000), ...createdIdentity })
       }
     }
 
@@ -576,12 +669,7 @@ export function apply(ctx) {
       if (closed) return
       try {
         for (const name of readdirSync(DISPATCH).sort()) {
-          if (
-            !name.endsWith(".json")
-            || name.endsWith(".result.json")
-            || name.endsWith(".claim.json")
-            || queued.has(name)
-          ) continue
+          if (!isRequest(name) || queued.has(name)) continue
           const id = name.slice(0, -".json".length)
           if (existsSync(join(DISPATCH, `${id}.result.json`))) continue
           // A pre-existing claim is never taken over, even if its owner died.
@@ -589,34 +677,410 @@ export function apply(ctx) {
           queued.add(name)
           const claim = join(DISPATCH, `${id}.claim.json`)
           try {
-            writeFileSync(claim, JSON.stringify({ pid: process.pid }) + "\n", {
-              mode: 0o600,
-              flag: "wx",
-            })
+            writeFileSync(claim, CLAIM_OWNER, { mode: 0o600, flag: "wx" })
           } catch {
             continue
           }
-          dispatchQueue = dispatchQueue.then(() => process(name, claim)).catch(() => {})
+          dispatchQueue = dispatchQueue.then(() => dispatch(name, claim)).catch(() => {})
         }
       } catch {}
     }
 
-    let watcher
-    try {
-      mkdirSync(DISPATCH, { recursive: true, mode: 0o700 })
-      chmodSync(DISPATCH, 0o700)
-      watcher = watch(DISPATCH, scan)
-      watcher.on("error", () => {})
-      scan()
-    } catch {}
-    const timer = setInterval(scan, 250)
-    timer.unref?.()
+    const stop = pollDir(DISPATCH, scan)
     ctx.effect(() => () => {
       closed = true
-      clearInterval(timer)
+      stop()
+    })
+  })
+
+  // The control bridge. Unlike a dispatch, a claim and its result stay after
+  // the request is gone: the same operation asked for again gets that answer
+  // and never runs twice. Nor is a claim ever taken over.
+  ctx.inject(["sessionController"], (scope) => {
+    const controller = scope.sessionController
+    // One operation at a time on each Session; others do not wait for it.
+    const chains = new Map()
+    const firstSeen = new Map()
+    let closed = false
+
+    const loaded = (sessionId) => ctx.agents.get(sessionId)
+    // What would still run once the Session goes on. DSH's own context
+    // messages only ride along with a turn someone else starts.
+    const waiting = (queue) => queue.filter((item) => item.placement !== "context")
+    const ours = (item) => typeof item.rpcId === "string" && item.rpcId.startsWith(OFFICE_REQUEST)
+    const signal = () => new AbortController().signal
+
+    // Background work, by kind and count: a job's label is its command line,
+    // which can hold a secret. Null is not knowing, never none. A Host that
+    // has not loaded the Session cannot see what another one runs for it.
+    const activityOf = async (sessionId) => {
+      let timer
       try {
-        watcher?.close()
+        const event = "workspace/session-activity"
+        if (loaded(sessionId) === undefined) return null
+        // With nobody listening, asking would answer "none" as well.
+        if (scope.events.dispatch("waterfall", [event]).length === 0) return null
+        const found = await Promise.race([
+          scope.waterfall(event, { sessionId }, () => Promise.resolve([])),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, CONTROL_ACTIVITY_MS)
+          }),
+        ])
+        if (!Array.isArray(found)) return null
+        // `turn` is what `running` says already.
+        return found
+          .filter((entry) => entry.kind !== "turn")
+          .map((entry) => ({
+            kind: String(entry.kind),
+            count: Array.isArray(entry.items) ? entry.items.length : null,
+          }))
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    // A schedule is not running: it only starts a turn some time later.
+    const working = (activity) => activity === null || activity.some(({ kind }) => kind !== "schedule")
+
+    const control = async (stem, claimedAt) => {
+      const path = join(CONTROL, `${stem}.json`)
+      const unknown = {
+        cursor: null,
+        running: null,
+        active: null,
+        pendingInput: [],
+        queueRemaining: null,
+        activity: null,
+      }
+      const result = { accepted: false, queueRemoved: 0, interrupted: null, ...unknown }
+      let request
+      let refusal
+      // Whether the Session may have been changed. Until then, every failure
+      // proves that nothing was done.
+      let acted = false
+      try {
+        request = JSON.parse(readFileSync(path, "utf8"))
+        const { id, op, sessionId, text, expiresAt } = request ?? {}
+        if (
+          request?.v !== 1
+          || typeof id !== "string"
+          || (op === "state" ? !stem.startsWith(`${id}.state.`) : stem !== `${id}.${op}`)
+          || !["state", "say", "stop", "redirect"].includes(op)
+          || typeof sessionId !== "string"
+          || !sessionId
+          || !Number.isSafeInteger(expiresAt)
+          || ((op === "say" || op === "redirect") && !(typeof text === "string" && text.trim()))
+        ) {
+          throw new Refusal("bad_request", "invalid control request")
+        }
+        if (
+          !["state", "prompt", "cancel", "updateQueue", "wait"].every(
+            (method) => typeof controller?.[method] === "function",
+          )
+        ) {
+          throw new Refusal("unsupported", "this DSH version cannot be controlled; nothing was done")
+        }
+
+        // Both are checked again right before the first change. A request
+        // file that is gone means its sender gave up.
+        const gone = () => closed || !existsSync(path)
+        const ensureActive = () => {
+          if (Date.now() >= expiresAt) throw new Refusal("host_down", "the request expired; nothing was done")
+          if (gone()) throw new Refusal("host_down", "the request was cancelled; nothing was done")
+        }
+
+        const look = async () => {
+          Object.assign(result, unknown)
+          const state = await controller.state({ sessionId }, signal())
+          // For a Session it has not loaded, DSH says `running: false`. That
+          // is only this Host: another one may be running it.
+          Object.assign(result, {
+            cursor: Number.isSafeInteger(state.cursor) && state.cursor >= 0 ? state.cursor : null,
+            active: state.active,
+            running: state.active ? state.running : null,
+            pendingInput: state.pendingInput,
+            queueRemaining: Array.isArray(state.queue) ? waiting(state.queue).length : null,
+          })
+          return state
+        }
+
+        // Loading takes the Session's write lock, the only proof that no
+        // other Host runs it. DSH has no call for that alone; removing an item
+        // no queue holds loads the Session and changes nothing.
+        const load = async () => {
+          if ((await look()).active) return
+          ensureActive()
+          try {
+            await controller.updateQueue({
+              sessionId,
+              itemId: `${OFFICE_REQUEST}none`,
+              action: { kind: "remove" },
+            })
+          } catch (error) {
+            if (error?.code === "session/writer-held") {
+              throw new Refusal(
+                "locked",
+                "another DSH Host has this session open and did not take the request; if it runs an old plugin, run agent-office connect dsh and restart it. Nothing was done",
+              )
+            }
+            if (error?.code !== "session/queue-item-not-found") {
+              throw new Refusal("wake_failed", `DSH could not load the session, nothing was done: ${messageOf(error)}`)
+            }
+          }
+          if (!(await look()).active) {
+            throw new Refusal("wake_failed", "DSH did not load the session; nothing was done")
+          }
+        }
+
+        // DSH accepts a message for an archived Session and never runs it.
+        const ensureNotArchived = (done) => {
+          const archived = scope.get("workspaceRegistry")?.archivedSessionIds
+          if (!Array.isArray(archived)) {
+            throw new Refusal("unsupported", `cannot tell whether the session is archived in DSH; ${done}`)
+          }
+          if (archived.includes(sessionId)) {
+            throw new Refusal("host_archived", `the session is archived in DSH: restore it there first; ${done}`)
+          }
+        }
+
+        // Anything still queued would run before the new message.
+        const ensureIdle = (state, busy, done) => {
+          if (state.pendingInput.length > 0) {
+            throw new Refusal("waiting", `the session is waiting for an answer in DSH; ${done}`)
+          }
+          if (!state.active || state.running) {
+            throw new Refusal(busy, `the session is running; ${done}`)
+          }
+          if (waiting(state.queue).length > 0) {
+            throw new Refusal("queue_pending", `the session has queued messages; ${done}`)
+          }
+        }
+
+        // From here on, every failure is unknown: an error can come after DSH
+        // queued the message, and the office resends on any other code.
+        const prompt = async () => {
+          acted = true
+          const answer = await controller.prompt(
+            {
+              requestId: OFFICE_REQUEST + id,
+              sessionId,
+              mode: "queue",
+              content: [{ type: "text", text }],
+            },
+            signal(),
+          )
+          if (answer?.accepted !== true) throw new Error("DSH did not say it accepted the message")
+          result.accepted = true
+        }
+
+        const say = async () => {
+          const done = "nothing was sent"
+          ensureNotArchived(done)
+          await load()
+          const activity = await activityOf(sessionId)
+          const state = await look()
+          result.activity = activity
+          ensureIdle(state, "busy", done)
+          if (working(activity)) {
+            throw new Refusal(
+              "background",
+              activity === null
+                ? `DSH cannot say whether background work is running; ${done}`
+                : `background work is still running; ${done}`,
+            )
+          }
+          ensureNotArchived(done)
+          ensureActive()
+          await prompt()
+        }
+
+        const ensureNoUserQueue = (state) => {
+          const theirs = waiting(state.queue ?? []).filter((item) => !ours(item)).length
+          if (theirs > 0) {
+            throw new Refusal(
+              "queue_pending",
+              `${theirs} queued message(s) are not the office's: handle them in DSH first; the turn was not stopped`,
+            )
+          }
+        }
+
+        const stop = async () => {
+          await load()
+          const before = await look()
+          ensureNoUserQueue(before)
+          ensureActive()
+          // Cancelling keeps the queue, and the next message would run it.
+          for (const item of waiting(before.queue ?? []).filter(ours)) {
+            acted = true
+            try {
+              await controller.updateQueue({ sessionId, itemId: item.id, action: { kind: "remove" } })
+              result.queueRemoved++
+            } catch (error) {
+              // Its turn has started: cancelling stops it.
+              if (error?.code !== "session/queue-item-not-found") throw error
+            }
+          }
+          ensureNoUserQueue(await look())
+
+          const ends = []
+          const unwatch = scope.on("session/event", (session, event) => {
+            if (event.type === "turn/end" && String(session.header.id) === sessionId) {
+              ends.push(event.data?.reason?.kind)
+            }
+          })
+          const until = Math.min(Date.now() + CONTROL_SETTLE_MS, claimedAt + CONTROL_RUN_MS)
+          let settled = false
+          const wasRunning = loaded(sessionId)?.status === "running"
+          try {
+            acted = true
+            await controller.cancel({ sessionId })
+            // What it was asking for is withdrawn only as the turn unwinds, so
+            // `input-required` is not an end yet.
+            for (let left; !settled && (left = until - Date.now()) > 0; ) {
+              const { reason } = await controller
+                .wait({ sessionId, timeoutMs: left, maxMessages: 1 }, signal())
+                .catch((error) => {
+                  if (error?.code === "session/wait-timeout") return { reason: "timeout" }
+                  throw error
+                })
+              settled = reason === "idle"
+              if (!settled) await hold(Math.min(50, Math.max(0, until - Date.now())))
+            }
+          } finally {
+            unwatch()
+            // A turn that was already ending can complete before the cancel
+            // reaches it, and then nothing was cut off.
+            result.interrupted = !wasRunning
+              ? false
+              : ends.length > 0
+                ? ends[0] === "aborted"
+                : settled || null
+          }
+          const after = await look()
+          if (!settled || !after.active || after.running !== false) {
+            throw new Refusal("stop_timeout", "the session was asked to stop, but DSH did not confirm that it has")
+          }
+          if (after.queue === null || waiting(after.queue).length > 0) {
+            throw new Refusal("queue_pending", "the turn has stopped, but new messages are queued")
+          }
+          result.activity = await activityOf(sessionId)
+        }
+
+        const redirect = async () => {
+          ensureNotArchived("nothing was done")
+          await stop()
+          const done = "the session was stopped, and the new message was not sent"
+          // A cancelled turn's own children can take a moment to end.
+          const until = Math.min(Date.now() + CONTROL_ACTIVITY_MS, claimedAt + CONTROL_RUN_MS)
+          while (result.activity !== null && working(result.activity) && Date.now() < until) {
+            await hold(100)
+            result.activity = await activityOf(sessionId)
+          }
+          const { activity } = result
+          const state = await look()
+          result.activity = activity
+          ensureIdle(state, "raced", done)
+          if (working(activity)) {
+            throw new Refusal(
+              "leftover",
+              activity === null
+                ? `DSH cannot say whether background work is running; ${done}`
+                : `background work is still running; ${done}`,
+            )
+          }
+          ensureNotArchived(done)
+          if (gone() || Date.now() >= claimedAt + CONTROL_RUN_MS) {
+            throw new Refusal("wake_failed", `the request ran out of time; ${done}`)
+          }
+          await prompt()
+        }
+
+        ensureActive()
+        if (op === "state") {
+          await look()
+          result.activity = await activityOf(sessionId)
+        } else {
+          await { say, stop, redirect }[op]()
+        }
+        // Accepted stays accepted whatever this read finds.
+        if (result.accepted) {
+          const { activity } = result
+          await look().catch(() => {})
+          result.activity = activity
+        }
+      } catch (error) {
+        refusal =
+          error instanceof Refusal
+            ? error
+            : acted
+              ? new Refusal("unknown", `the outcome is unknown: ${messageOf(error)}`)
+              : error?.code === "session/not-found"
+                ? new Refusal("no_such_task", "DSH has no such session; nothing was done")
+                : error?.code === "ENOENT"
+                  ? new Refusal("host_down", "the request was cancelled; nothing was done")
+                  : new Refusal("host_down", `DSH failed before anything was done: ${messageOf(error)}`)
+      }
+      writeResult(CONTROL, stem, {
+        id: typeof request?.id === "string" ? request.id : stem,
+        op: request?.op,
+        sessionId: typeof request?.sessionId === "string" ? request.sessionId : "",
+        ok: refusal === undefined,
+        ...result,
+        code: refusal?.code ?? null,
+        error: refusal?.message.slice(0, 2000) ?? null,
+      })
+      // It holds the message, and the claim already keeps it from running
+      // again even when the result could not be written.
+      try {
+        rmSync(path, { force: true })
       } catch {}
+    }
+
+    const scan = () => {
+      if (closed) return
+      try {
+        const names = readdirSync(CONTROL).filter(isRequest)
+        for (const stem of firstSeen.keys()) {
+          if (!names.includes(`${stem}.json`)) firstSeen.delete(stem)
+        }
+        for (const name of names.sort()) {
+          const stem = name.slice(0, -".json".length)
+          const claim = join(CONTROL, `${stem}.claim.json`)
+          if (existsSync(claim) || existsSync(join(CONTROL, `${stem}.result.json`))) continue
+          if (!firstSeen.has(stem)) firstSeen.set(stem, Date.now())
+          let request
+          try {
+            request = JSON.parse(readFileSync(join(CONTROL, name), "utf8"))
+          } catch (error) {
+            if (error?.code === "ENOENT") continue
+          }
+          const sessionId = String(request?.sessionId ?? "")
+          if (
+            loaded(sessionId) === undefined
+            && Date.now() - firstSeen.get(stem) < CONTROL_YIELD_MS
+          ) continue
+          try {
+            writeFileSync(claim, CLAIM_OWNER, { mode: 0o600, flag: "wx" })
+          } catch {
+            continue
+          }
+          const claimedAt = Date.now()
+          const next = (chains.get(sessionId) ?? Promise.resolve())
+            .then(() => control(stem, claimedAt))
+            .catch(() => {})
+            .finally(() => {
+              if (chains.get(sessionId) === next) chains.delete(sessionId)
+            })
+          chains.set(sessionId, next)
+        }
+      } catch {}
+    }
+
+    const stopPolling = pollDir(CONTROL, scan)
+    scope.effect(() => () => {
+      closed = true
+      stopPolling()
     })
   })
 

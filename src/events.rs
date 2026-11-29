@@ -1,801 +1,1814 @@
-//! Ledger of `--submit` sessions and the one-line events the office writes
-//! about them. Both files live beside the hook socket. They are not rotated:
-//! the office truncates the event log the first time it looks, and deleting
-//! either file drops what it held.
+//! What the window tells an owner who is away about each dispatched task: that
+//! it waits for them, is stuck, or ended a turn. One JSON line each in
+//! `events.jsonl`, with what it was decided from in `watch-state.json`.
+//!
+//! The window restarts often, so an event is on disk before the state that
+//! remembers it: a crash between the two reads the event back, and neither
+//! repeats it nor forgets it.
 
-use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use pixtuoid_core::{AgentSlot, SceneState};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::tasks::{TaskView, stuck_at_work};
+use crate::store::{Ask, LedgerRow, Outcome, StoppedBy, WaitKind};
 
-/// How much of a task the ledger keeps. The file is for a person reading one
-/// line per dispatch; the prompt itself can be a whole brief.
-const TASK_CELLS: u16 = 160;
+/// How long a state holds before it is told: shorter ones are the session
+/// passing through.
+const WAITING_AFTER: u64 = 3;
+const STUCK_AFTER: u64 = 10;
+const RESULT_AFTER: u64 = 5;
+/// How much longer a result waits for its summary, which may find that it is
+/// really a question.
+const SUMMARY_WAIT: u64 = 30;
+/// How long a state is left before coming back to it is news.
+const AGAIN_AFTER: u64 = 30;
+const STUCK_AGAIN_AFTER: u64 = 60;
+/// States remembered per turn; each is one thing it was told for.
+const MARKS: usize = 200;
 
-const STARTED: &str = "开始了";
-const DONE: &str = "做完了";
+/// The most of one event's text, in UTF-16 units: what Telegram counts.
+const TEXT_UNITS: usize = 3000;
 
-/// One `--submit` that reached a host. The office emits events only for these
-/// session ids, not for subagents they later start.
+/// The journal is kept this long, and events as long after they were written,
+/// so a failure younger than this still has its event on disk if it was told.
+const FAILURE_DAYS: u64 = 30;
+
+/// Marks the key of a `问：` paragraph, or of a reply its summary calls a
+/// question: told once a turn, however often the agent repeats it.
+const QUESTION: &str = "question:";
+const DONE: &str = "done:";
+/// Marks the key of a reply that only its host says needs someone.
+const ATTENTION: &str = "attention:";
+const QUEUE_FAILED: &str = "queue:";
+const SAY_FAILED: &str = "say:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Waiting,
+    Stuck,
+    Result,
+}
+
+/// One line of `events.jsonl`. `host`, `role` and `dir` are the ledger's, so
+/// the event names the dispatch even when the figure's own directory differs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerRow {
+pub struct OfficeEvent {
+    pub v: u32,
+    /// Only ever grows, across restarts too: a reader's place in the file.
+    pub seq: u64,
+    /// The same for the same event however often it is worked out again.
+    pub id: String,
+    pub at: u64,
+    pub kind: Kind,
+    /// Only on a result.
+    pub outcome: Option<Outcome>,
+    pub by: Option<StoppedBy>,
     pub session_id: String,
+    #[serde(rename = "ref")]
+    pub task_ref: u64,
+    pub turn: u64,
     pub host: String,
     pub role: String,
     pub dir: String,
     pub task: String,
-}
-
-impl LedgerRow {
-    pub fn new(session_id: &str, host: &str, role: &str, dir: &str, task: &str) -> Self {
-        Self {
-            session_id: session_id.to_owned(),
-            host: host.to_owned(),
-            role: role.to_owned(),
-            dir: dir.to_owned(),
-            task: task_line(task),
-        }
-    }
-}
-
-/// `task` as one short line: newlines would still be one JSON string, but a
-/// person reading the file would see a wall of escaped breaks.
-pub fn task_line(task: &str) -> String {
-    crate::text::truncate_cells(&crate::text::one_line(task), TASK_CELLS)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Started,
-    Progress,
-    Stuck,
-    Done,
-}
-
-/// One line of `events.jsonl`. `host`, `role` and `dir` are the ledger's, so
-/// the event names the dispatch Hermes made even when the figure's own source
-/// or directory differs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfficeEvent {
-    pub kind: Kind,
-    pub host: String,
-    pub role: String,
-    pub dir: String,
-    pub session_id: String,
     pub text: String,
+    pub ask: Option<Ask>,
+    /// With `turn_key`, what it takes to remember this event from its line
+    /// alone.
+    pub key: String,
+    #[serde(default)]
+    pub turn_key: Option<String>,
 }
 
-/// What this process has already emitted, plus the last status and stuck
-/// sentences, so a tick that changes nothing writes nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Sent {
-    sessions: HashMap<String, Tracked>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Tracked {
-    started: bool,
-    done: bool,
-    /// Last `panel::status` sentence. `None` until the session has been seen,
-    /// so the first sight is `started` and not also a progress line.
-    status: Option<String>,
-    /// Last `Stuck::describe`. `None` means it was not stuck.
-    stuck: Option<String>,
-    /// `(kind, text)` already written. The same pair is not written again.
-    sent: HashSet<(Kind, String)>,
-}
-
-pub(crate) fn state_dir() -> PathBuf {
-    crate::hook::socket_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn ledger_path() -> PathBuf {
-    state_dir().join("dispatched.jsonl")
-}
-
-pub fn events_path() -> PathBuf {
-    state_dir().join("events.jsonl")
-}
-
-pub fn cursor_log_path(session_id: &str) -> PathBuf {
-    state_dir().join(format!("cursor-{session_id}.log"))
-}
-
-/// Drop the event log. A restart has an empty in-memory [`Sent`], so leaving
-/// the old lines would mix a previous run's events with a fresh `started`.
-pub fn reset_log(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.is_dir()
-    {
-        return Ok(());
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-pub fn append_ledger(path: &Path, row: &LedgerRow) -> std::io::Result<()> {
-    let line = serde_json::to_string(row).map_err(std::io::Error::other)?;
-    append_private(path, &line)
-}
-
-pub fn append_events(path: &Path, events: &[OfficeEvent]) -> std::io::Result<()> {
-    if events.is_empty() {
-        return Ok(());
-    }
-    let mut buf = String::new();
-    for event in events {
-        buf.push_str(&serde_json::to_string(event).map_err(std::io::Error::other)?);
-        buf.push('\n');
-    }
-    append_private(path, &buf)
-}
-
-fn append_private(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` applies only when the file is created.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    if line.is_empty() {
-        return Ok(());
-    }
-    if line.ends_with('\n') {
-        file.write_all(line.as_bytes())
-    } else {
-        writeln!(file, "{line}")
+impl OfficeEvent {
+    /// Whether it is about a message and not about what the session is doing.
+    fn is_failure(&self) -> bool {
+        self.key.starts_with(QUEUE_FAILED) || self.key.starts_with(SAY_FAILED)
     }
 }
 
-/// Rows in the ledger. A missing file is an empty ledger: the office is up
-/// before anyone has dispatched. A line that is not JSON is reported and
-/// skipped so one bad line does not hide the sessions around it.
-pub fn read_ledger(path: &Path) -> Vec<LedgerRow> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => {
-            eprintln!("agent-office: 读派活台账失败：{e}");
-            return Vec::new();
-        }
-    };
-    let mut rows = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<LedgerRow>(line) {
-            Ok(row) => rows.push(row),
-            Err(e) => eprintln!("agent-office: 派活台账第 {} 行读不了：{e}", i + 1),
+/// What a task is doing. `key` is what makes two of them the same: wording
+/// that changes by itself, such as a clock, must not be in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "lowercase")]
+pub enum Phase {
+    /// Not known now, which is not a change: nothing is decided from it.
+    #[default]
+    Unknown,
+    Working,
+    Waiting {
+        key: String,
+        wait: WaitKind,
+        text: String,
+        ask: Option<Ask>,
+    },
+    Stuck {
+        key: String,
+        text: String,
+    },
+    Finished {
+        key: String,
+        outcome: Outcome,
+        by: Option<StoppedBy>,
+        text: String,
+    },
+}
+
+impl Phase {
+    /// Waiting on an answer in words. `id` is the question's fingerprint.
+    pub fn question(id: &str, text: &str) -> Self {
+        Self::Waiting {
+            key: format!("{QUESTION}{id}"),
+            wait: WaitKind::Reply,
+            text: text.to_owned(),
+            ask: None,
         }
     }
-    rows
-}
 
-/// New events for the ledger's sessions. `read` is false: this is whether the
-/// work entered [`crate::panel::Group::Done`], not whether someone opened the
-/// card. The updated [`Sent`] is returned with the events so the next tick
-/// can see a status that was recorded without being written.
-pub fn observe(
-    scene: &SceneState,
-    views: &HashMap<pixtuoid_core::AgentId, TaskView>,
-    ledger: &[LedgerRow],
-    sent: &Sent,
-    now: SystemTime,
-) -> (Vec<OfficeEvent>, Sent) {
-    let mut sent = sent.clone();
-    let mut out = Vec::new();
-    for row in ledger {
-        let Some(slot) = session_slot(scene, &row.session_id) else {
-            continue;
-        };
-        let view = views.get(&slot.agent_id);
-        let tracked = sent.sessions.entry(row.session_id.clone()).or_default();
-        if !tracked.started {
-            push(&mut out, tracked, row, Kind::Started, STARTED);
-            tracked.started = true;
+    /// Waiting on someone, for no reason it gave. `id` is its last reply's
+    /// fingerprint.
+    pub fn attention(id: &str, text: &str) -> Self {
+        Self::Waiting {
+            key: format!("{ATTENTION}{id}"),
+            wait: WaitKind::Reply,
+            text: text.to_owned(),
+            ask: None,
         }
-        let (status, _) = crate::panel::status(slot, view, false, now);
-        // The panel clock (`空闲 1s`, `空闲 2s`, `调研 2m`) is not news. A
-        // resting chip is not news either: Hermes was pinging once a second
-        // while a `--print` turn sat between calls.
-        let key = progress_key(&status);
-        if tracked.status.as_deref() != Some(key.as_str()) {
-            if tracked.status.is_some() && !key.is_empty() {
-                push(&mut out, tracked, row, Kind::Progress, &key);
+    }
+
+    /// A turn that is over. `id` is its reply's fingerprint: a later reply in
+    /// the same turn is another result.
+    pub fn done(id: &str, text: &str) -> Self {
+        Self::Finished {
+            key: format!("{DONE}{id}"),
+            outcome: Outcome::Done,
+            by: None,
+            text: text.to_owned(),
+        }
+    }
+
+    pub fn stopped(by: StoppedBy, text: &str) -> Self {
+        Self::Finished {
+            key: "stopped".into(),
+            outcome: Outcome::Stopped,
+            by: Some(by),
+            text: text.to_owned(),
+        }
+    }
+
+    pub fn failed(text: &str) -> Self {
+        Self::Finished {
+            key: "failed".into(),
+            outcome: Outcome::Failed,
+            by: None,
+            text: text.trim_end().to_owned(),
+        }
+    }
+
+    /// `None` for the two that are never told.
+    fn told_as(&self) -> Option<(Kind, &str)> {
+        match self {
+            Self::Unknown | Self::Working => None,
+            Self::Waiting { key, .. } => Some((Kind::Waiting, key)),
+            Self::Stuck { key, .. } => Some((Kind::Stuck, key)),
+            Self::Finished { key, .. } => Some((Kind::Result, key)),
+        }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && self.told_as() == other.told_as()
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Unknown | Self::Working => "",
+            Self::Waiting { text, .. } | Self::Stuck { text, .. } | Self::Finished { text, .. } => {
+                text
             }
-            tracked.status = Some(key);
-        }
-        let stuck_now = stuck_at_work(slot, view).map(|s| s.describe());
-        if let Some(text) = &stuck_now
-            && tracked.stuck.as_ref() != Some(text)
-        {
-            push(&mut out, tracked, row, Kind::Stuck, text);
-        }
-        tracked.stuck = stuck_now;
-        let entered_done = tracked_done(slot, view, now);
-        if entered_done && !tracked.done {
-            push(&mut out, tracked, row, Kind::Done, DONE);
-            tracked.done = true;
         }
     }
-    (out, sent)
 }
 
-/// What Hermes should hear. Empty means the chip is the figure resting, or
-/// only its clock moved: neither is a new step of the task.
-fn progress_key(status: &str) -> String {
-    let sentence = strip_clock(status);
-    if resting(&sentence) {
-        String::new()
-    } else {
-        sentence
-    }
+/// The session's process when it was last looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Process {
+    At {
+        pid: i32,
+        working: bool,
+    },
+    /// Mid-turn with none: it has crashed and may be coming back.
+    Lost,
+    Ended,
 }
 
-pub(crate) fn strip_clock(status: &str) -> String {
-    let status = status.trim_end();
-    let Some((head, tail)) = status.rsplit_once(' ') else {
-        return status.to_owned();
-    };
-    if clock_token(tail) {
-        head.to_owned()
-    } else {
-        status.to_owned()
-    }
+/// One look at one task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observation {
+    /// Which turn it is on; `None` when that could not be read, which leaves
+    /// it on the turn it was.
+    pub turn_key: Option<String>,
+    pub phase: Phase,
+    /// When `phase` began, in unix seconds, if the host recorded it.
+    pub since: Option<u64>,
+    /// A summary that may make a question of this result is still coming.
+    pub summarizing: bool,
+    /// Waiting with its process gone, as a session is after eight idle hours.
+    pub asleep: bool,
+    /// `None` when the host keeps no process to come back.
+    pub process: Option<Process>,
+    /// When an operation last did anything to the session: a process that
+    /// changed after that did not crash.
+    pub last_op: u64,
 }
 
-fn clock_token(s: &str) -> bool {
-    let Some(unit) = s.chars().last() else {
-        return false;
-    };
-    if !matches!(unit, 's' | 'm' | 'h') {
-        return false;
-    }
-    let n = &s[..s.len() - unit.len_utf8()];
-    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn resting(sentence: &str) -> bool {
-    let s = sentence.trim();
-    s.starts_with("· 空闲")
-        || s.starts_with("· idle")
-        || s.starts_with("✓ 做完")
-        || s.starts_with("✓ done")
-        || s.starts_with("✓ 已看")
-        || s.starts_with("✓ read")
-        || s == "离开中"
-        || s == "leaving"
-}
-
-fn tracked_done(slot: &AgentSlot, view: Option<&TaskView>, now: SystemTime) -> bool {
-    slot.exiting_at.is_some()
-        || crate::panel::Group::of(slot, view, now, false) == crate::panel::Group::Done
-}
-
-/// The dispatched session, not a subagent that happened to reuse its id.
-fn session_slot<'a>(scene: &'a SceneState, session_id: &str) -> Option<&'a AgentSlot> {
-    let mut found: Option<&AgentSlot> = None;
-    for slot in scene.agents.values() {
-        if slot.session_id.as_ref() != session_id {
-            continue;
-        }
-        match found {
-            Some(prev) if prev.parent_id.is_none() => {}
-            _ => found = Some(slot),
-        }
-    }
-    found
-}
-
-fn push(
-    out: &mut Vec<OfficeEvent>,
-    tracked: &mut Tracked,
-    row: &LedgerRow,
+/// Something a session was told for, until its next turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Mark {
     kind: Kind,
-    text: &str,
-) {
-    if !tracked.sent.insert((kind, text.to_owned())) {
-        return;
+    key: String,
+    /// When it was first seen in some other state. Kept across a restart: an
+    /// owner who answered just before one must hear of the next wait.
+    left: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Counts {
+    waiting: u64,
+    stuck: u64,
+    result: u64,
+}
+
+impl Counts {
+    fn of(&mut self, kind: Kind) -> &mut u64 {
+        match kind {
+            Kind::Waiting => &mut self.waiting,
+            Kind::Stuck => &mut self.stuck,
+            Kind::Result => &mut self.result,
+        }
     }
-    out.push(OfficeEvent {
+}
+
+/// What one session has been told for, and how it was last known to be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tracked {
+    pub turn: u64,
+    turn_key: Option<String>,
+    /// The last one known, so a task still says what it waits for while its
+    /// host cannot be asked.
+    pub phase: Phase,
+    pub since: u64,
+    marks: Vec<Mark>,
+    sent: Counts,
+    /// Until its first settled state: one that began before this moment is
+    /// where the task already was, not news.
+    baseline: Option<u64>,
+    /// The process last seen mid-turn, and when.
+    ran: Option<(i32, u64)>,
+    lost: bool,
+    /// It crashed this turn and came back by itself.
+    recovered: bool,
+    /// The state now and when it began to hold. Not kept: a state has to hold
+    /// again after a restart, since nobody saw it meanwhile.
+    #[serde(skip)]
+    held: Option<(Phase, u64)>,
+}
+
+impl Tracked {
+    /// Move to `key`'s turn. `false` when it names an earlier one, which is a
+    /// stale read: everything else in it is stale too.
+    fn enter_turn(&mut self, key: Option<&str>) -> bool {
+        self.turn = self.turn.max(1);
+        let Some(key) = key else { return true };
+        if let Some(had) = &self.turn_key {
+            if had == key {
+                return true;
+            }
+            if let (Ok(had), Ok(key)) = (had.parse::<u64>(), key.parse::<u64>())
+                && key < had
+            {
+                return false;
+            }
+            self.start_turn(self.turn + 1);
+        }
+        self.turn_key = Some(key.to_owned());
+        true
+    }
+
+    fn start_turn(&mut self, turn: u64) {
+        self.turn = turn;
+        self.marks.clear();
+        self.sent = Counts::default();
+        (self.ran, self.lost, self.recovered) = (None, false, false);
+        self.held = None;
+    }
+
+    fn watch_process(&mut self, process: Process, last_op: u64, now: u64) {
+        let touched = self.ran.is_some_and(|(_, at)| last_op >= at);
+        match process {
+            Process::At { pid, working } => {
+                let came_back = self.lost || self.ran.is_some_and(|(ran, _)| ran != pid);
+                self.recovered |= came_back && !touched;
+                self.lost = false;
+                self.ran = working.then(|| match self.ran {
+                    // Its first sighting: rewriting the time would rewrite the
+                    // file every second it works.
+                    Some((ran, at)) if ran == pid && !touched => (pid, at),
+                    _ => (pid, now),
+                });
+            }
+            Process::Lost => self.lost = self.ran.is_some() && !touched,
+            Process::Ended => (self.ran, self.lost) = (None, false),
+        }
+    }
+
+    /// What to say about its state, with what else its owner must know.
+    pub fn text(&self) -> String {
+        let text = self.phase.text();
+        let cut = |most| match self.phase {
+            // A report says what it came to at its end.
+            Phase::Finished { .. } => cut_start(text, most),
+            _ => cut(text, most),
+        };
+        if !self.recovered {
+            return cut(TEXT_UNITS);
+        }
+        let note = crate::i18n::t(
+            "进程异常退出后自动恢复，命令可能重复执行",
+            "its process crashed and came back by itself; commands may have run twice",
+        );
+        if text.is_empty() {
+            return note.to_owned();
+        }
+        let room = TEXT_UNITS.saturating_sub(units(note) + 2);
+        format!("{}\n\n{note}", cut(room))
+    }
+
+    /// As if `event` had just been written.
+    fn replay(&mut self, event: &OfficeEvent) {
+        let Some(n) = event
+            .id
+            .rsplit(':')
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return;
+        };
+        if event.turn != self.turn {
+            self.start_turn(event.turn);
+            self.turn_key = None;
+        }
+        if event.turn_key.is_some() {
+            self.turn_key.clone_from(&event.turn_key);
+        }
+        let sent = self.sent.of(event.kind);
+        *sent = n.max(*sent);
+        self.mark(event.kind, &event.key);
+        self.since = event.at;
+        self.baseline = None;
+        let (key, text) = (event.key.clone(), event.text.clone());
+        self.phase = match (event.kind, event.outcome) {
+            (Kind::Waiting, _) => Phase::Waiting {
+                wait: if event.key.starts_with(QUESTION) {
+                    WaitKind::Reply
+                } else {
+                    WaitKind::Prompt
+                },
+                ask: event.ask.clone(),
+                key,
+                text,
+            },
+            (Kind::Stuck, _) => Phase::Stuck { key, text },
+            (Kind::Result, outcome) => Phase::Finished {
+                outcome: outcome.unwrap_or(Outcome::Done),
+                by: event.by,
+                key,
+                text,
+            },
+        };
+    }
+
+    /// `obs`'s phase, or what this turn was already told for when `obs` only
+    /// knows less about it than it did then. Neither the end of an idle
+    /// process nor a restart of the window is news.
+    fn settle(&mut self, obs: &Observation) -> Phase {
+        let told = match &obs.phase {
+            // Only a summary said that this very reply asks something, and
+            // there is none without a figure, or just after a restart.
+            Phase::Finished { key, text, .. } => key
+                .strip_prefix(DONE)
+                .map(|id| Phase::question(id, text))
+                .filter(|asked| {
+                    asked
+                        .told_as()
+                        .is_some_and(|(k, key)| self.was_told(k, key))
+                }),
+            // What the prompt was for went with the process.
+            Phase::Waiting { key, .. } if obs.asleep && key.starts_with(ATTENTION) => {
+                Some(self.phase.clone()).filter(|before| match before {
+                    Phase::Waiting {
+                        key,
+                        wait: WaitKind::Prompt,
+                        ..
+                    } => self.was_told(Kind::Waiting, key),
+                    _ => false,
+                })
+            }
+            _ => None,
+        };
+        told.unwrap_or_else(|| obs.phase.clone())
+    }
+
+    fn was_told(&self, kind: Kind, key: &str) -> bool {
+        self.marks.iter().any(|m| m.kind == kind && m.key == key)
+    }
+
+    fn mark(&mut self, kind: Kind, key: &str) {
+        if let Some(mark) = self.find(kind, key) {
+            mark.left = None;
+            return;
+        }
+        if self.marks.len() == MARKS {
+            self.marks.remove(0);
+        }
+        self.marks.push(Mark {
+            kind,
+            key: key.to_owned(),
+            left: None,
+        });
+    }
+
+    fn find(&mut self, kind: Kind, key: &str) -> Option<&mut Mark> {
+        self.marks
+            .iter_mut()
+            .find(|m| m.kind == kind && m.key == key)
+    }
+}
+
+/// How long the state `key` is left before it is news again; `None` is never,
+/// within one turn.
+fn again_after(kind: Kind, key: &str) -> Option<u64> {
+    match kind {
+        Kind::Waiting if key.starts_with(QUESTION) => None,
+        Kind::Result if key.starts_with(DONE) => None,
+        Kind::Waiting | Kind::Result => Some(AGAIN_AFTER),
+        Kind::Stuck => Some(STUCK_AGAIN_AFTER),
+    }
+}
+
+/// Take in one look at `row`'s session. The events have no `seq` yet: they
+/// get one as they are written.
+pub fn advance(
+    row: &LedgerRow,
+    old: &mut Tracked,
+    obs: &Observation,
+    now: u64,
+) -> Vec<OfficeEvent> {
+    if !old.enter_turn(obs.turn_key.as_deref()) {
+        old.held = None;
+        return Vec::new();
+    }
+    if let Some(process) = obs.process {
+        old.watch_process(process, obs.last_op, now);
+    }
+    let phase = old.settle(obs);
+    if phase == Phase::Unknown {
+        old.held = None;
+        return Vec::new();
+    }
+    if !old.phase.same_as(&phase) {
+        old.since = obs.since.unwrap_or(now);
+        old.phase = phase.clone();
+    } else if !matches!(phase, Phase::Stuck { .. }) {
+        // How long it has been stuck is worded by the minute.
+        old.phase = phase.clone();
+    }
+    let began = match &old.held {
+        Some((before, at)) if before.same_as(&phase) => *at,
+        _ => {
+            old.held = Some((phase.clone(), now));
+            now
+        }
+    };
+    let told_as = phase.told_as();
+    for mark in &mut old.marks {
+        if Some((mark.kind, mark.key.as_str())) != told_as {
+            mark.left.get_or_insert(now);
+        }
+    }
+    let after = match told_as {
+        None | Some((Kind::Waiting, _)) => WAITING_AFTER,
+        Some((Kind::Stuck, _)) => STUCK_AFTER,
+        Some((Kind::Result, _)) if obs.summarizing => RESULT_AFTER + SUMMARY_WAIT,
+        Some((Kind::Result, _)) => RESULT_AFTER,
+    };
+    let mut news = false;
+    if let Some((kind, key)) = told_as {
+        news = match old.find(kind, key) {
+            None => true,
+            Some(mark) => {
+                let again = again_after(kind, key)
+                    .zip(mark.left)
+                    .is_some_and(|(after, left)| now.saturating_sub(left) >= after);
+                if !again {
+                    mark.left = None;
+                }
+                again
+            }
+        };
+    }
+    if now.saturating_sub(began) < after {
+        return Vec::new();
+    }
+    let was_so = old
+        .baseline
+        .take()
+        .is_some_and(|b| obs.since.unwrap_or(row.at) < b);
+    let Some((kind, key)) = told_as.filter(|_| news) else {
+        return Vec::new();
+    };
+    old.mark(kind, key);
+    if was_so {
+        return Vec::new();
+    }
+    let n = old.sent.of(kind);
+    *n += 1;
+    let word = match kind {
+        Kind::Waiting => "waiting",
+        Kind::Stuck => "stuck",
+        Kind::Result => "result",
+    };
+    let id = format!("{}:t{}:{word}:{n}", row.session_id, old.turn);
+    let mut event = event(row, old, kind, id, key, old.text(), now);
+    if let Phase::Waiting { ask, .. } = &phase {
+        event.ask.clone_from(ask);
+    }
+    if let Phase::Finished { outcome, by, .. } = &phase {
+        (event.outcome, event.by) = (Some(*outcome), *by);
+    }
+    vec![event]
+}
+
+fn event(
+    row: &LedgerRow,
+    tracked: &Tracked,
+    kind: Kind,
+    id: String,
+    key: &str,
+    text: String,
+    now: u64,
+) -> OfficeEvent {
+    OfficeEvent {
+        v: 2,
+        seq: 0,
+        id,
+        at: now,
         kind,
+        outcome: None,
+        by: None,
+        session_id: row.session_id.clone(),
+        task_ref: row.task_ref,
+        turn: tracked.turn.max(1),
         host: row.host.clone(),
         role: row.role.clone(),
         dir: row.dir.clone(),
-        session_id: row.session_id.clone(),
-        text: text.to_owned(),
+        task: row.task.clone(),
+        text,
+        ask: None,
+        key: key.to_owned(),
+        turn_key: tracked.turn_key.clone(),
+    }
+}
+
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// `s` within `most` UTF-16 units, its start kept.
+fn cut(s: &str, most: usize) -> String {
+    if units(s) <= most {
+        return s.to_owned();
+    }
+    let mut left = most.saturating_sub(1);
+    let kept: String = s
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= left;
+            left = left.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    kept + "…"
+}
+
+/// `s` within `most` UTF-16 units, its end kept.
+fn cut_start(s: &str, most: usize) -> String {
+    if units(s) <= most {
+        return s.to_owned();
+    }
+    let mut over = units(s) + 1 - most;
+    let from = s.char_indices().find(|(_, c)| {
+        let cut = over == 0;
+        over = over.saturating_sub(c.len_utf16());
+        cut
     });
+    format!("…{}", from.map_or("", |(i, _)| &s[i..]))
+}
+
+/// A message that did not reach its session, or may not have: one that was
+/// queued, or a `say` that stopped its session first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub op_id: String,
+    pub queued: bool,
+    /// How it ended; `None` when it was cut off part way.
+    pub receipt: Option<Value>,
+    pub at: u64,
+}
+
+impl Failure {
+    fn key(&self) -> String {
+        let what = if self.queued {
+            QUEUE_FAILED
+        } else {
+            SAY_FAILED
+        };
+        format!("{what}{}", self.op_id)
+    }
+
+    /// The outcome and what to do come first: the message is what gets cut.
+    fn text(&self, message: Option<&str>) -> String {
+        let receipt = self.receipt.clone().unwrap_or_default();
+        // Only what its receipt says outright, which is apart from whether it
+        // may be tried again. One cut off part way has none.
+        let sent = receipt.get("sent");
+        let unsent = sent == Some(&Value::Bool(false));
+        let outcome = match (unsent, self.queued) {
+            (true, true) => crate::i18n::t("排队的消息没有送到", "The queued message was not sent"),
+            (true, false) => crate::i18n::t("续聊失败，消息没有送到", "The reply was not sent"),
+            (false, true) => crate::i18n::t(
+                "不确定排队的消息有没有送到",
+                "The queued message may or may not have been sent",
+            ),
+            (false, false) => crate::i18n::t(
+                "续聊失败，不确定消息有没有送到",
+                "The reply failed; it may or may not have been sent",
+            ),
+        };
+        // Nothing here may invite sending again what may have arrived.
+        let next = match receipt["code"].as_str().filter(|_| unsent) {
+            // Something newer came, or it waited too long. Only the words of
+            // the reason tell the two apart, so this has to fit both.
+            Some("stale") => crate::i18n::t(
+                "下一步：先看会话现在的状态和最新消息，再决定要不要重新发送。",
+                "Next: look at the session and its latest messages, then decide whether to send it again.",
+            ),
+            Some("resumes_agents") => crate::i18n::t(
+                "下一步：之前的子代理会先恢复，再由它尝试停掉，期间可能把命令再跑一遍。确认接受这个风险后再重新发送。",
+                "Next: earlier subagents come back first and may run commands again before they are stopped. Send it again only if you accept that.",
+            ),
+            _ if unsent && receipt["retry"] == "new_op" => {
+                crate::i18n::t("下一步：可以重新发送。", "Next: you can send it again.")
+            }
+            _ => crate::i18n::t(
+                "下一步：先看会话现在的状态，不要直接重发。",
+                "Next: look at the session first; do not just send it again.",
+            ),
+        };
+        let mut text = outcome.to_owned();
+        // The reason in a receipt from before `sent` may say that it was not,
+        // which the line above cannot say without it.
+        if let Some(why) = receipt["error"].as_str().filter(|_| sent.is_some()) {
+            text += &format!("\n{}", cut(why, 500));
+        }
+        text += &format!("\n{next}");
+        let Some(message) = message else {
+            return text;
+        };
+        let title = crate::i18n::t("原文：", "Message: ");
+        let room = TEXT_UNITS.saturating_sub(units(&text) + units(title) + 1);
+        format!("{text}\n{title}{}", cut(message, room))
+    }
+}
+
+/// What is known about one task in one step.
+#[derive(Debug, Clone)]
+pub struct Look {
+    pub row: LedgerRow,
+    pub obs: Observation,
+    pub failures: Vec<Failure>,
+    /// Queued messages that have not ended, by operation, and their texts
+    /// where they can still be read: the file is gone once they end.
+    pub queued: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Saved {
+    v: u32,
+    /// Every event up to this one is in what follows.
+    seq: u64,
+    /// The [`Tracked::baseline`] of a task seen for the first time.
+    baseline: u64,
+    sessions: BTreeMap<String, Tracked>,
+    /// Texts of queued messages that have not ended, by operation.
+    queued: BTreeMap<String, String>,
+}
+
+/// The two files. Only the window writes them.
+#[derive(Debug)]
+pub struct Log {
+    events: PathBuf,
+    state: PathBuf,
+    saved: Saved,
+    /// `saved` as it is on disk, and the messages whose texts are in it.
+    written: String,
+    written_texts: HashSet<String>,
+    ids: HashSet<String>,
+    /// A write failed part way, so the files have to be read again.
+    broken: bool,
+}
+
+impl Log {
+    /// `cutover` is when this office took over from one that kept other
+    /// events: what its tasks were already doing then is not news.
+    pub fn open(dir: &Path, cutover: Option<u64>, now: u64) -> io::Result<Self> {
+        let (events, state) = (dir.join("events.jsonl"), dir.join("watch-state.json"));
+        let lines: Vec<Value> = crate::store::read_jsonl(&events)?;
+        let mut written = String::new();
+        let mut lost = false;
+        let mut saved = match std::fs::read(&state) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(saved) => {
+                    written = String::from_utf8_lossy(&bytes).into_owned();
+                    saved
+                }
+                Err(e) => {
+                    let backup = dir.join(format!("watch-state.bad-{now}.json"));
+                    std::fs::rename(&state, &backup)?;
+                    eprintln!(
+                        "agent-office: {} 读不了，已改名为 {}，从已有事件恢复：{e}",
+                        state.display(),
+                        backup.display()
+                    );
+                    lost = true;
+                    Saved::default()
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved {
+                baseline: cutover.unwrap_or(0),
+                ..Saved::default()
+            },
+            Err(e) => return Err(e),
+        };
+        saved.v = 1;
+        let known = saved.seq;
+        let mut ids = HashSet::new();
+        for line in lines {
+            let seq = line["seq"].as_u64().unwrap_or(0);
+            saved.seq = saved.seq.max(seq);
+            if let Some(id) = line["id"].as_str() {
+                ids.insert(id.to_owned());
+            }
+            if seq <= known {
+                continue;
+            }
+            match serde_json::from_value::<OfficeEvent>(line) {
+                Ok(event) => {
+                    if !event.is_failure() {
+                        saved
+                            .sessions
+                            .entry(event.session_id.clone())
+                            .or_default()
+                            .replay(&event);
+                    }
+                }
+                Err(e) => eprintln!("agent-office: 有一条事件读不了：{e}"),
+            }
+        }
+        if lost {
+            // What the events cannot tell is told by nobody: better to miss
+            // one change than to push every old result again.
+            saved.baseline = now;
+            for tracked in saved.sessions.values_mut() {
+                tracked.baseline = Some(now);
+            }
+        }
+        Ok(Self {
+            events,
+            state,
+            written_texts: HashSet::new(),
+            saved,
+            written,
+            ids,
+            broken: false,
+        })
+    }
+
+    pub fn tracked(&self, session_id: &str) -> Option<&Tracked> {
+        self.saved.sessions.get(session_id)
+    }
+
+    /// Take in one look at every task on the ledger, and write what is new.
+    /// After an error nothing has changed: the next step works it out again.
+    pub fn step(&mut self, looks: &[Look], now_ms: u64) -> io::Result<()> {
+        let now = now_ms / 1000;
+        self.written_texts.clear();
+        if self.broken {
+            *self = Self::open(
+                self.events.parent().unwrap_or(Path::new(".")),
+                Some(self.saved.baseline),
+                now,
+            )?;
+        }
+        let mut next = self.saved.clone();
+        let mut fresh = Vec::new();
+        let mut open = BTreeSet::new();
+        for look in looks {
+            let baseline = Some(next.baseline).filter(|b| *b > 0);
+            let tracked = next
+                .sessions
+                .entry(look.row.session_id.clone())
+                .or_insert_with(|| Tracked {
+                    baseline,
+                    ..Tracked::default()
+                });
+            fresh.extend(advance(&look.row, tracked, &look.obs, now));
+            for failure in &look.failures {
+                let key = failure.key();
+                let id = format!("{}:{key}", look.row.session_id);
+                if failure.at + FAILURE_DAYS * 24 * 60 * 60 <= now || self.ids.contains(&id) {
+                    continue;
+                }
+                let message = next.queued.get(&failure.op_id).map(String::as_str);
+                let text = failure.text(message);
+                fresh.push(event(&look.row, tracked, Kind::Stuck, id, &key, text, now));
+            }
+            for (op_id, text) in &look.queued {
+                open.insert(op_id.clone());
+                if let Some(text) = text {
+                    next.queued.insert(op_id.clone(), text.clone());
+                }
+            }
+        }
+        let known: HashSet<&str> = looks.iter().map(|l| l.row.session_id.as_str()).collect();
+        next.sessions.retain(|id, _| known.contains(id.as_str()));
+        next.queued.retain(|op_id, _| open.contains(op_id));
+        for event in &mut fresh {
+            next.seq = now_ms.max(next.seq + 1);
+            event.seq = next.seq;
+        }
+        if let Err(e) = crate::store::append_jsonl(&self.events, &fresh, true) {
+            // It may be on disk all the same.
+            self.broken = true;
+            return Err(e);
+        }
+        self.ids.extend(fresh.into_iter().map(|e| e.id));
+        self.saved = next;
+        let body = serde_json::to_string(&self.saved).map_err(io::Error::other)?;
+        if body != self.written {
+            let tmp = self.state.with_extension("json.tmp");
+            crate::atomic::write_private(&self.state, &tmp, body.as_bytes())?;
+            self.written = body;
+        }
+        self.written_texts = self.saved.queued.keys().cloned().collect();
+        Ok(())
+    }
+
+    /// Whether the text of the queued message `op_id` is on disk here. It has
+    /// to be before that is sent: its own file goes as it ends, and what did
+    /// not arrive has to be quoted, if need be by the next window.
+    pub fn has_text(&self, op_id: &str) -> bool {
+        self.written_texts.contains(op_id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use pixtuoid_core::source::{AgentEvent, Transport};
-    use pixtuoid_core::{ActivityState, AgentId, Reducer};
-
     use super::*;
-    use crate::pipeline::CC_SOURCE;
+    use crate::atomic::tests::scratch;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("agent-office-events-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    const T0: u64 = 1_800_000_000;
 
-    fn at() -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
-    }
-
-    fn add(
-        scene: &mut SceneState,
-        reducer: &mut Reducer,
-        sid: &str,
-        parent: Option<AgentId>,
-    ) -> AgentId {
-        let id = AgentId::from_parts(CC_SOURCE, sid);
-        reducer.apply(
-            scene,
-            AgentEvent::SessionStart {
-                agent_id: id,
-                source: CC_SOURCE.into(),
-                session_id: sid.into(),
-                cwd: "/repo".into(),
-                parent_id: parent,
-            },
-            at(),
-            Transport::Hook,
-        );
-        id
-    }
-
-    fn row(sid: &str) -> LedgerRow {
-        LedgerRow::new(sid, "dsh", "backend", "/abs", "写接口")
-    }
-
-    fn kinds(events: &[OfficeEvent]) -> Vec<Kind> {
-        events.iter().map(|e| e.kind).collect()
-    }
-
-    /// Dispatch and the office are different processes. This file is the only
-    /// thing that joins them: a dropped field, or a task that breaks the line,
-    /// would start work the office never reports.
-    #[test]
-    fn the_ledger_is_one_json_object_per_dispatch_and_reads_back() {
-        let dir = temp_dir("ledger");
-        let path = dir.join("dispatched.jsonl");
-        assert!(
-            read_ledger(&path).is_empty(),
-            "no ledger yet is no sessions, not an error"
-        );
-        let row = LedgerRow::new("sid-1", "claude", "backend", "/abs", "第一行\n第二行");
-        assert_eq!(row.task, "第一行 第二行");
-        assert!(!row.task.contains('\n'));
-        let long = task_line(&"a".repeat(500));
-        assert!(long.ends_with('…') && crate::text::cells(&long) <= TASK_CELLS);
-        append_ledger(&path, &row).unwrap();
-        append_ledger(
-            &path,
-            &LedgerRow::new("sid-2", "dsh", "qa", "/abs", "跑测试"),
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.lines().count(), 2, "one dispatch, one line");
-        let got = read_ledger(&path);
-        assert_eq!(got[0].session_id, "sid-1");
-        assert_eq!(got[0].host, "claude");
-        assert_eq!(got[0].role, "backend");
-        assert_eq!(got[0].dir, "/abs");
-        assert_eq!(got[0].task, "第一行 第二行");
-        assert_eq!(got[1].session_id, "sid-2");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A subagent the session starts has its own id and is not in the ledger.
-    /// Emitting for it would tell Hermes a second worker had started.
-    #[test]
-    fn a_session_outside_the_ledger_emits_nothing_including_its_subagent() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let parent = add(&mut scene, &mut reducer, "parent", None);
-        let child = add(&mut scene, &mut reducer, "child", Some(parent));
-        let other = add(&mut scene, &mut reducer, "other", None);
-        for id in [parent, child, other] {
-            scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
+    fn row() -> LedgerRow {
+        LedgerRow {
+            task_ref: 17,
+            at: T0,
+            ..LedgerRow::new("sid", "claude", "backend", "/abs", "写接口")
         }
-        let views = HashMap::new();
-        let (events, _) = observe(&scene, &views, &[row("parent")], &Sent::default(), now);
-        assert_eq!(
+    }
+
+    fn at(turn: u64, phase: Phase) -> Observation {
+        Observation {
+            turn_key: Some(turn.to_string()),
+            phase,
+            ..Observation::default()
+        }
+    }
+
+    fn input(key: &str) -> Phase {
+        Phase::Waiting {
+            key: key.into(),
+            wait: WaitKind::Prompt,
+            text: "等你确认".into(),
+            ask: None,
+        }
+    }
+
+    fn stuck(key: &str, text: &str) -> Phase {
+        Phase::Stuck {
+            key: key.into(),
+            text: text.into(),
+        }
+    }
+
+    /// The window as its restarts see it: only the two files outlive one.
+    struct Window {
+        dir: PathBuf,
+        log: Log,
+        now: u64,
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+
+    impl Window {
+        fn new(name: &str) -> Self {
+            Self::upgraded(name, None)
+        }
+
+        fn upgraded(name: &str, cutover: Option<u64>) -> Self {
+            let dir = scratch(&format!("events-{name}"));
+            let log = Log::open(&dir, cutover, T0).unwrap();
+            Self { dir, log, now: T0 }
+        }
+
+        fn restart(&mut self) {
+            self.log = Log::open(&self.dir, None, self.now).unwrap();
+        }
+
+        fn look(&mut self, obs: &Observation) {
+            self.look_with(obs, Vec::new(), BTreeMap::new());
+        }
+
+        fn look_with(
+            &mut self,
+            obs: &Observation,
+            failures: Vec<Failure>,
+            queued: BTreeMap<String, Option<String>>,
+        ) {
+            let look = Look {
+                row: row(),
+                obs: obs.clone(),
+                failures,
+                queued,
+            };
+            self.log.step(&[look], self.now * 1000).unwrap();
+        }
+
+        /// `obs` for `secs` seconds, looked at every second as the window does.
+        fn hold(&mut self, obs: &Observation, secs: u64) {
+            for _ in 0..secs {
+                self.look(obs);
+                self.now += 1;
+            }
+        }
+
+        fn events(&self) -> Vec<OfficeEvent> {
+            let events: Vec<OfficeEvent> =
+                crate::store::read_jsonl(&self.dir.join("events.jsonl")).unwrap();
+            let ids: HashSet<&str> = events.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids.len(), events.len(), "an id was written twice");
+            assert!(events.windows(2).all(|w| w[0].seq < w[1].seq));
             events
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.events()
                 .iter()
-                .map(|e| e.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["parent"]
-        );
-        assert!(events.iter().all(|e| e.kind == Kind::Started));
-    }
-
-    /// The first time the office sees the session is the start signal. The
-    /// status it already has is the baseline, not a progress line Hermes
-    /// would treat as news from before the start.
-    #[test]
-    fn the_first_sight_of_a_ledger_session_is_started() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let id = add(&mut scene, &mut reducer, "sid", None);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("sid")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-        assert_eq!(events[0].text, "开始了");
-        assert_eq!(events[0].host, "dsh");
-        assert_eq!(events[0].role, "backend");
-        assert_eq!(events[0].dir, "/abs");
-        assert_eq!(events[0].session_id, "sid");
-        let wire = serde_json::to_value(&events[0]).unwrap();
-        assert_eq!(wire["kind"], "started");
-        let (again, _) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(again.is_empty(), "the same sight is not another start");
-    }
-
-    /// Hermes pings on progress. The sentence is the panel's own, including
-    /// 「等你确认」, and the same sentence twice would ping twice for one wait.
-    #[test]
-    fn a_changed_status_sentence_is_progress_and_is_not_repeated() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let id = add(&mut scene, &mut reducer, "sid", None);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("sid")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::RequiresAction { reason: None };
-        let (status, _) = crate::panel::status(scene.agents.get(&id).unwrap(), None, false, now);
-        assert!(
-            status.contains("等你确认"),
-            "the fixture must be the approval sentence, got {status}"
-        );
-        let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert_eq!(kinds(&events), vec![Kind::Progress]);
-        assert_eq!(events[0].text, status);
-
-        let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(events.is_empty(), "the same sentence is not progress again");
-
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert_eq!(kinds(&events), vec![Kind::Progress]);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::RequiresAction { reason: None };
-        let (events, _) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(
-            events.is_empty(),
-            "「等你确认」 was already sent; a return to it is not a new wait"
-        );
-    }
-
-    /// Telegram was getting one message a second (`空闲 1s`, `空闲 2s`) while
-    /// the figure sat between calls. The clock and a resting chip are not a
-    /// step of the task; the next phase still is, once.
-    #[test]
-    fn a_resting_chip_and_its_clock_are_not_progress() {
-        assert_eq!(progress_key("· 空闲 1s"), "");
-        assert_eq!(progress_key("· 空闲 2s"), progress_key("· 空闲 14s"));
-        assert_eq!(progress_key("· idle 3m"), "");
-        assert_eq!(progress_key("✓ 做完 0s"), "");
-        assert_eq!(progress_key("✓ read · idle 1h"), "");
-        assert_eq!(progress_key("离开中"), "");
-        assert_eq!(progress_key("? 等你回复 1s"), "? 等你回复");
-        assert_eq!(progress_key("? 等你回复 2s"), "? 等你回复");
-        assert_eq!(progress_key("▸ 调研 1m"), "▸ 调研");
-        assert_eq!(progress_key("▸ 调研 2m"), "▸ 调研");
-        assert_eq!(progress_key("… 思考中"), "… 思考中");
-
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let id = add(&mut scene, &mut reducer, "sid", None);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("sid")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Idle;
-        let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(events.is_empty(), "sitting down is not a step: {events:?}");
-        let (events, sent) = observe(&scene, &HashMap::new(), &[row("sid")], &sent, now);
-        assert!(events.is_empty(), "the same rest is not another step");
-
-        let view = TaskView {
-            phase: Some(crate::tasks::Phase::Research),
-            ..TaskView::default()
-        };
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running {
-            item: Some(pixtuoid_core::ToolUse {
-                tool_use_id: None,
-                detail: None,
-                kind: pixtuoid_core::ToolKind::Other,
-            }),
-        };
-        let (events, _) = observe(
-            &scene,
-            &HashMap::from([(id, view)]),
-            &[row("sid")],
-            &sent,
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Progress]);
-        assert_eq!(events[0].text, "▸ 调研");
-    }
-
-    /// Stuck is the verdict the card already shows. A new sentence here would
-    /// be a second definition of stuck.
-    #[test]
-    fn stuck_at_work_emits_the_existing_stuck_sentence() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let id = add(&mut scene, &mut reducer, "sid", None);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("sid")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-
-        let view = TaskView {
-            stuck: Some(crate::tasks::Stuck::Failing(3)),
-            ..TaskView::default()
-        };
-        let views = HashMap::from([(id, view.clone())]);
-        assert!(stuck_at_work(scene.agents.get(&id).unwrap(), Some(&view)).is_some());
-        let (events, sent) = observe(&scene, &views, &[row("sid")], &sent, now);
-        let stuck: Vec<_> = events.iter().filter(|e| e.kind == Kind::Stuck).collect();
-        assert_eq!(
-            stuck.len(),
-            1,
-            "stuck_at_work becoming Some is one stuck: {events:?}"
-        );
-        assert_eq!(stuck[0].text, crate::tasks::Stuck::Failing(3).describe());
-
-        let (events, _) = observe(&scene, &views, &[row("sid")], &sent, now);
-        assert!(
-            events.is_empty(),
-            "the same stuck sentence is not sent again"
-        );
-    }
-
-    /// Done is the first moment the work is finished, not the end of the 15
-    /// minutes `Group::Done` keeps the card up, and not a second time when
-    /// the figure then leaves. An idle session that never ran is not done.
-    #[test]
-    fn entering_done_or_exiting_emits_done_once() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let idle = add(&mut scene, &mut reducer, "idle", None);
-        scene.agents.get_mut(&idle).unwrap().state = ActivityState::Idle;
-        scene.agents.get_mut(&idle).unwrap().state_started_at = now;
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("idle")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(
-            kinds(&events),
-            vec![Kind::Started],
-            "idle without a prompt never ran, so it is not done"
-        );
-
-        let view = TaskView {
-            prompt: Some("写接口".into()),
-            ..TaskView::default()
-        };
-        let views = HashMap::from([(idle, view.clone())]);
-        assert_eq!(
-            crate::panel::Group::of(scene.agents.get(&idle).unwrap(), Some(&view), now, false),
-            crate::panel::Group::Done,
-            "the fixture must be inside the done window at once, not after it"
-        );
-        let (events, sent) = observe(&scene, &views, &[row("idle")], &sent, now);
-        let done: Vec<_> = events.iter().filter(|e| e.kind == Kind::Done).collect();
-        assert_eq!(
-            done.len(),
-            1,
-            "entering Group::Done is one done: {events:?}"
-        );
-        assert_eq!(done[0].text, "做完了");
-        let (events, _) = observe(&scene, &views, &[row("idle")], &sent, now);
-        assert!(
-            events.iter().all(|e| e.kind != Kind::Done),
-            "done is once: {events:?}"
-        );
-
-        let leaving = add(&mut scene, &mut reducer, "leaving", None);
-        let slot = scene.agents.get_mut(&leaving).unwrap();
-        slot.state = ActivityState::Running { item: None };
-        slot.exiting_at = Some(now);
-        assert_ne!(
-            crate::panel::Group::of(scene.agents.get(&leaving).unwrap(), None, now, false),
-            crate::panel::Group::Done,
-            "exiting while it still runs is not Group::Done; the event is the other arm"
-        );
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("leaving")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started, Kind::Done]);
-        assert_eq!(events[1].text, "做完了");
-        let (events, _) = observe(&scene, &HashMap::new(), &[row("leaving")], &sent, now);
-        assert!(events.iter().all(|e| e.kind != Kind::Done));
-    }
-
-    /// Hermes reads every kind, not only `started`. A progress, stuck or done
-    /// line that dropped the ledger's host, role or directory would attach the
-    /// update to the wrong dispatch.
-    #[test]
-    fn every_kind_names_the_dispatch_it_came_from() {
-        let now = at();
-        let mut scene = SceneState::uniform(8);
-        let mut reducer = Reducer::new();
-        let id = add(&mut scene, &mut reducer, "sid", None);
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let ledger = [row("sid")];
-        let (events, sent) = observe(&scene, &HashMap::new(), &ledger, &Sent::default(), now);
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-        assert_names_dispatch(&events[0], "sid");
-
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::RequiresAction { reason: None };
-        let (events, sent) = observe(&scene, &HashMap::new(), &ledger, &sent, now);
-        let progress: Vec<_> = events.iter().filter(|e| e.kind == Kind::Progress).collect();
-        assert_eq!(progress.len(), 1, "{events:?}");
-        assert_names_dispatch(progress[0], "sid");
-        assert!(
-            progress[0].text.contains("等你确认"),
-            "{}",
-            progress[0].text
-        );
-
-        scene.agents.get_mut(&id).unwrap().state = ActivityState::Running { item: None };
-        let view = TaskView {
-            stuck: Some(crate::tasks::Stuck::Failing(3)),
-            ..TaskView::default()
-        };
-        let (events, _) = observe(&scene, &HashMap::from([(id, view)]), &ledger, &sent, now);
-        let stuck: Vec<_> = events.iter().filter(|e| e.kind == Kind::Stuck).collect();
-        assert_eq!(stuck.len(), 1, "{events:?}");
-        assert_names_dispatch(stuck[0], "sid");
-        assert_eq!(stuck[0].text, crate::tasks::Stuck::Failing(3).describe());
-
-        let idle = add(&mut scene, &mut reducer, "idle", None);
-        let slot = scene.agents.get_mut(&idle).unwrap();
-        slot.state = ActivityState::Idle;
-        slot.state_started_at = now;
-        let (events, sent) = observe(
-            &scene,
-            &HashMap::new(),
-            &[row("idle")],
-            &Sent::default(),
-            now,
-        );
-        assert_eq!(kinds(&events), vec![Kind::Started]);
-        let done_view = TaskView {
-            prompt: Some("写接口".into()),
-            ..TaskView::default()
-        };
-        let (events, _) = observe(
-            &scene,
-            &HashMap::from([(idle, done_view)]),
-            &[row("idle")],
-            &sent,
-            now,
-        );
-        let done: Vec<_> = events.iter().filter(|e| e.kind == Kind::Done).collect();
-        assert_eq!(done.len(), 1, "{events:?}");
-        assert_names_dispatch(done[0], "idle");
-        assert_eq!(done[0].text, "做完了");
-    }
-
-    fn assert_names_dispatch(event: &OfficeEvent, session_id: &str) {
-        let wire = serde_json::to_value(event).unwrap();
-        assert_eq!(wire["host"], "dsh");
-        assert_eq!(wire["role"], "backend");
-        assert_eq!(wire["dir"], "/abs");
-        assert_eq!(wire["session_id"], session_id);
-        assert_eq!(wire["text"], event.text);
-        assert!(!event.text.is_empty());
-        assert_eq!(wire["kind"], serde_json::to_value(event.kind).unwrap());
-        for key in ["kind", "host", "role", "dir", "session_id", "text"] {
-            assert!(wire.get(key).is_some(), "missing {key}: {wire}");
+                .map(|e| e.id.replace("sid:", ""))
+                .collect()
         }
     }
 
-    /// The office and Hermes are different processes. The jsonl file is the
-    /// only copy of an event: a missing break would glue two dispatches into
-    /// one line Hermes cannot parse.
+    /// A session taken up again is the same session: what the first turn was
+    /// told for must not swallow the second turn's result, question or stall,
+    /// or an owner who replied once never hears from it again.
     #[test]
-    fn appended_events_are_one_json_object_per_line() {
-        let dir = temp_dir("events-file");
-        let path = dir.join("events.jsonl");
-        let events = [
-            OfficeEvent {
-                kind: Kind::Started,
-                host: "claude".into(),
-                role: "backend".into(),
-                dir: "/abs".into(),
-                session_id: "sid".into(),
-                text: "开始了".into(),
-            },
-            OfficeEvent {
-                kind: Kind::Done,
-                host: "claude".into(),
-                role: "backend".into(),
-                dir: "/abs".into(),
-                session_id: "sid".into(),
-                text: "做完了".into(),
-            },
+    fn every_turn_tells_its_own_result_wait_and_stall() {
+        let mut w = Window::new("turns");
+        for turn in 1..=3 {
+            w.hold(&at(turn, Phase::Working), 10);
+            w.hold(&at(turn, stuck("quiet", "5 分钟没动静")), 15);
+            w.hold(&at(turn, Phase::question("q", "问：继续吗")), 5);
+            // The same words as the turn before, which is still an answer.
+            w.hold(&at(turn, Phase::done("r", "改好了")), 10);
+        }
+        let want: Vec<String> = (1..=3)
+            .flat_map(|t| ["stuck", "waiting", "result"].map(|k| format!("t{t}:{k}:1")))
+            .collect();
+        assert_eq!(w.ids(), want);
+        let last = w.events().pop().unwrap();
+        assert_eq!((last.turn, last.outcome), (3, Some(Outcome::Done)));
+        assert_eq!(last.text, "改好了");
+    }
+
+    /// The replay the owner was promised: three turns and three real waits
+    /// are six messages. An hour on the clock, twenty flips between working
+    /// and waiting and three restarts add none, and what began while the
+    /// window was down is told once when it is back.
+    #[test]
+    fn a_long_day_tells_each_thing_once() {
+        let mut w = Window::new("day");
+        let working = at(1, Phase::Working);
+        // Past the hour, where `59m` turns into `1h00m`.
+        for m in 55..75 {
+            let text = format!("{m} 分钟没动静");
+            w.hold(&at(1, stuck("quiet", &text)), 60);
+        }
+        assert_eq!(w.ids(), ["t1:stuck:1"]);
+        for _ in 0..20 {
+            w.hold(&working, 5);
+            w.hold(&at(1, input("input:a")), 5);
+        }
+        assert_eq!(w.ids()[1..], ["t1:waiting:1"]);
+        for _ in 0..3 {
+            w.restart();
+            w.look(&at(1, Phase::Unknown));
+            w.hold(&at(1, input("input:a")), 20);
+        }
+        assert_eq!(w.ids().len(), 2, "{:?}", w.ids());
+        // Answered, and asked again once it has gone on for a while.
+        for _ in 0..2 {
+            w.hold(&working, 31);
+            w.hold(&at(1, input("input:a")), 5);
+        }
+        assert_eq!(w.ids()[2..], ["t1:waiting:2", "t1:waiting:3"]);
+        w.hold(&at(1, Phase::done("r1", "一")), 10);
+
+        w.hold(&at(2, Phase::Working), 10);
+        w.now += 600;
+        w.restart();
+        w.hold(&at(2, Phase::done("r2", "二")), 10);
+        w.restart();
+        w.hold(&at(2, Phase::done("r2", "二")), 10);
+        w.hold(&at(3, Phase::Working), 10);
+        w.now += 600;
+        w.restart();
+        w.hold(&at(3, Phase::question("q", "问：三")), 10);
+        w.restart();
+        w.hold(&at(3, Phase::question("q", "问：三")), 10);
+        w.hold(&at(3, Phase::done("r3", "三")), 10);
+        assert_eq!(
+            w.ids()[4..],
+            ["t1:result:1", "t2:result:1", "t3:waiting:1", "t3:result:1"]
+        );
+    }
+
+    /// Someone who answered within half a minute is not asked again for the
+    /// same thing, but a new question is asked at once: one way spams, the
+    /// other leaves the agent waiting for good.
+    #[test]
+    fn a_wait_is_new_after_half_a_minute_away_or_with_another_question() {
+        let mut w = Window::new("again");
+        let (a, b) = (at(1, input("ask:a")), at(1, input("ask:b")));
+        let working = at(1, Phase::Working);
+        w.hold(&a, 2);
+        w.hold(&working, 5);
+        assert_eq!(w.ids().len(), 0, "a prompt answered at once is not news");
+        w.hold(&a, 5);
+        w.hold(&b, 5);
+        w.hold(&a, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        w.hold(&working, 29);
+        w.hold(&a, 5);
+        assert_eq!(w.ids().len(), 2);
+        // Not knowing for a while is not going away.
+        w.hold(&at(1, Phase::Unknown), 100);
+        w.hold(&a, 5);
+        assert_eq!(w.ids().len(), 2);
+        w.hold(&working, 30);
+        w.hold(&a, 5);
+        assert_eq!(w.ids().len(), 3);
+        // Answered just before a restart and asked again after it: forgetting
+        // when it was left would lose this one.
+        w.hold(&working, 10);
+        w.restart();
+        w.now += 25;
+        w.hold(&a, 5);
+        assert_eq!(w.ids().len(), 4);
+    }
+
+    /// An agent repeats its question each time a subagent reports back, which
+    /// can be minutes apart. It is one question until its words change.
+    #[test]
+    fn a_repeated_question_is_told_once_and_a_changed_one_again() {
+        let mut w = Window::new("question");
+        let a = at(1, Phase::question("a", "问：红还是蓝"));
+        w.hold(&a, 5);
+        for _ in 0..3 {
+            w.hold(&at(1, Phase::Working), 120);
+            w.hold(&a, 5);
+        }
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        w.hold(&at(1, Phase::question("b", "问：大还是小")), 5);
+        w.hold(&at(1, Phase::Working), 120);
+        w.hold(&a, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        // A question ends the turn, and is told instead of its result.
+        assert!(w.events().iter().all(|e| e.kind == Kind::Waiting));
+    }
+
+    /// The clock in "5 minutes quiet" moves by itself. Told by its words, one
+    /// stall was a message a minute.
+    #[test]
+    fn a_stall_is_told_by_its_kind_and_again_after_a_minute_of_work() {
+        let mut w = Window::new("stuck");
+        w.hold(&at(1, stuck("quiet", "5 分钟没动静")), 9);
+        w.hold(&at(1, Phase::Working), 5);
+        assert!(w.ids().is_empty(), "a moment's stall is not news");
+        w.hold(&at(1, stuck("quiet", "5 分钟没动静")), 60);
+        w.hold(&at(1, stuck("quiet", "6 分钟没动静")), 60);
+        assert_eq!(w.events()[0].text, "5 分钟没动静");
+        assert_eq!(w.ids(), ["t1:stuck:1"]);
+        w.hold(&at(1, stuck("failing", "连续失败 3 次")), 15);
+        assert_eq!(w.ids().len(), 2);
+        w.hold(&at(1, Phase::Working), 59);
+        w.hold(&at(1, stuck("failing", "连续失败 4 次")), 15);
+        assert_eq!(w.ids().len(), 2);
+        w.hold(&at(1, Phase::Working), 60);
+        w.hold(&at(1, stuck("failing", "连续失败 4 次")), 15);
+        assert_eq!(w.ids().len(), 3);
+    }
+
+    /// A subagent can report after the turn's result was told. What the agent
+    /// then adds is news; the same reply, read again, is not.
+    #[test]
+    fn a_later_reply_in_the_same_turn_is_another_result() {
+        let mut w = Window::new("reply");
+        w.hold(&at(1, Phase::done("a", "先这样")), 10);
+        w.hold(&at(1, Phase::Working), 100);
+        w.hold(&at(1, Phase::done("a", "先这样")), 10);
+        assert_eq!(w.ids(), ["t1:result:1"]);
+        w.hold(&at(1, Phase::done("b", "子代理也做完了")), 10);
+        assert_eq!(w.ids(), ["t1:result:1", "t1:result:2"]);
+    }
+
+    /// A summary can turn a result into a question, so it gets its chance.
+    /// One that never comes must not keep the result from its owner.
+    #[test]
+    fn a_result_waits_for_its_summary_but_not_for_ever() {
+        let mut waiting = at(1, Phase::done("a", "要不要合并？"));
+        waiting.summarizing = true;
+        let mut w = Window::new("summary");
+        w.hold(&waiting, 30);
+        w.hold(&at(1, Phase::question("a", "要不要合并？")), 5);
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+
+        let mut w = Window::new("no-summary");
+        w.hold(&waiting, 35);
+        assert!(w.ids().is_empty());
+        w.hold(&waiting, 1);
+        assert_eq!(w.ids(), ["t1:result:1"]);
+    }
+
+    /// Not being able to tell is not an ending, and a read from before the
+    /// turn it names must not bring an old result back.
+    #[test]
+    fn an_unknown_or_stale_look_changes_nothing() {
+        let mut w = Window::new("unknown");
+        w.hold(&at(5, Phase::question("q", "问：哪个")), 5);
+        let before = std::fs::read(w.dir.join("watch-state.json")).unwrap();
+        w.hold(&at(5, Phase::Unknown), 300);
+        w.hold(&at(4, Phase::done("old", "旧的")), 300);
+        assert_eq!(
+            std::fs::read(w.dir.join("watch-state.json")).unwrap(),
+            before
+        );
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        let tracked = w.log.tracked("sid").unwrap();
+        assert_eq!(tracked.text(), "问：哪个");
+        assert_eq!(tracked.turn, 1);
+        // A turn that cannot be read is the one it was on, not a new one.
+        let mut unread = at(5, Phase::question("q", "问：哪个"));
+        unread.turn_key = None;
+        w.hold(&unread, 10);
+        assert_eq!(w.ids().len(), 1);
+    }
+
+    /// The window is killed wherever it happens to be. Before the event is
+    /// written it must still be told, after that never again, and the next
+    /// question must not be taken for it.
+    #[test]
+    fn a_crash_between_the_two_writes_neither_repeats_nor_loses_an_event() {
+        let (a, b) = (at(1, input("ask:a")), at(1, input("ask:b")));
+        let mut w = Window::new("crash");
+        let state = w.dir.join("watch-state.json");
+        w.hold(&a, 3);
+        w.restart();
+        assert!(w.ids().is_empty());
+        let before = std::fs::read(&state).unwrap();
+        w.hold(&a, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        // Killed after the event and before the state.
+        std::fs::write(&state, &before).unwrap();
+        w.restart();
+        w.hold(&a, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        std::fs::write(&state, &before).unwrap();
+        w.restart();
+        w.hold(&b, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        assert_eq!(w.events()[1].key, "ask:b");
+        // Killed after both.
+        w.restart();
+        w.hold(&b, 5);
+        assert_eq!(w.ids().len(), 2);
+        // The first write of all, with no state yet to go back to.
+        std::fs::remove_file(&state).unwrap();
+        w.restart();
+        w.hold(&b, 5);
+        assert_eq!(w.ids().len(), 2);
+    }
+
+    /// A reader keeps one number: an event below it is never read, so a clock
+    /// set back, or a restart, must not write one.
+    #[test]
+    fn seq_only_grows_across_restarts_and_a_clock_set_back() {
+        let mut w = Window::new("seq");
+        w.hold(&at(1, Phase::done("a", "一")), 10);
+        let first = w.events()[0].seq;
+        assert!(first >= T0 * 1000);
+        w.now -= 5000;
+        w.restart();
+        w.hold(&at(2, Phase::done("a", "二")), 10);
+        let seqs: Vec<u64> = w.events().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [first, first + 1]);
+    }
+
+    /// Upgrading once pushed seven old results. What a task was already doing
+    /// stays quiet; whatever it does after that does not.
+    #[test]
+    fn the_first_start_keeps_quiet_about_what_was_already_so() {
+        let mut old = at(1, Phase::done("a", "旧结果"));
+        old.since = Some(T0 - 100);
+        let mut w = Window::upgraded("cutover", Some(T0));
+        w.hold(&at(1, Phase::Unknown), 5);
+        w.hold(&old, 20);
+        w.restart();
+        w.hold(&old, 20);
+        assert!(w.ids().is_empty(), "{:?}", w.ids());
+        let mut stopped = at(1, Phase::stopped(StoppedBy::Local, ""));
+        stopped.since = old.since; // stopping writes nothing to the transcript
+        w.hold(&stopped, 10);
+        assert_eq!(w.ids(), ["t1:result:1"]);
+
+        // Began after the switch, before the new window's first look.
+        let mut fresh = at(1, Phase::question("q", "问：新的"));
+        fresh.since = Some(T0 + 1);
+        let mut w = Window::upgraded("cutover-new", Some(T0));
+        w.hold(&fresh, 10);
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+    }
+
+    /// Losing the state must cost at most one missed change. Starting over
+    /// would push every old result again.
+    #[test]
+    fn a_broken_state_file_is_kept_aside_and_rebuilt_from_the_events() {
+        let mut w = Window::new("broken");
+        w.hold(&at(1, Phase::done("a", "一")), 10);
+        w.hold(&at(2, Phase::question("q", "问：二")), 10);
+        let state = w.dir.join("watch-state.json");
+        std::fs::write(&state, "{\"v\":1,\"se").unwrap();
+        w.now += 100;
+        let broken_at = w.now;
+        w.restart();
+        let kept = w.dir.join(format!("watch-state.bad-{broken_at}.json"));
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{\"v\":1,\"se");
+        let tracked = w.log.tracked("sid").unwrap();
+        assert_eq!((tracked.turn, tracked.text()), (2, "问：二".to_owned()));
+        let mut missed = at(3, Phase::done("c", "三"));
+        missed.since = Some(broken_at - 50);
+        w.hold(&missed, 10);
+        assert_eq!(w.ids().len(), 2, "what is so now is only the baseline");
+        w.hold(&at(4, Phase::done("d", "四")), 10);
+        assert_eq!(w.ids().last().unwrap(), "t4:result:1");
+    }
+
+    /// A failed write must be tried again and not be taken for a told event.
+    #[test]
+    fn an_event_that_could_not_be_written_is_told_later() {
+        let mut w = Window::new("disk");
+        let events = w.dir.join("events.jsonl");
+        std::fs::create_dir(&events).unwrap();
+        let look = Look {
+            row: row(),
+            obs: at(1, Phase::done("a", "一")),
+            failures: Vec::new(),
+            queued: BTreeMap::new(),
+        };
+        let failed = (0..10).any(|i| {
+            w.log
+                .step(std::slice::from_ref(&look), (T0 + i) * 1000)
+                .is_err()
+        });
+        assert!(failed);
+        std::fs::remove_dir(&events).unwrap();
+        w.now += 20;
+        w.hold(&look.obs, 10);
+        assert_eq!(w.ids(), ["t1:result:1"]);
+
+        // Written all the same, and only the sync failed.
+        let line = std::fs::read(&events).unwrap();
+        let mut w = Window::new("disk-sync");
+        let events = w.dir.join("events.jsonl");
+        std::fs::create_dir(&events).unwrap();
+        let failed = (0..10).any(|i| {
+            w.log
+                .step(std::slice::from_ref(&look), (T0 + i) * 1000)
+                .is_err()
+        });
+        assert!(failed);
+        std::fs::remove_dir(&events).unwrap();
+        std::fs::write(&events, line).unwrap();
+        w.now += 20;
+        w.hold(&look.obs, 10);
+        assert_eq!(w.ids(), ["t1:result:1"]);
+    }
+
+    /// Commands may have run twice, and the owner has to know before taking
+    /// the result as it is. Our own stop and restart is no crash, and a crash
+    /// alone is not worth a message.
+    #[test]
+    fn a_session_that_came_back_by_itself_says_so_in_its_next_event() {
+        let seen = |phase: Phase, process: Process| Observation {
+            process: Some(process),
+            ..at(1, phase)
+        };
+        let run = |pid| seen(Phase::Working, Process::At { pid, working: true });
+        let done = |pid| {
+            let process = Process::At {
+                pid,
+                working: false,
+            };
+            seen(Phase::done("a", "改好了"), process)
+        };
+        let mut w = Window::new("recovered");
+        w.hold(&run(10), 5);
+        w.hold(&seen(Phase::Unknown, Process::Lost), 13);
+        w.restart();
+        w.hold(&run(11), 20);
+        assert!(w.ids().is_empty(), "coming back is not told by itself");
+        assert!(w.log.tracked("sid").unwrap().text().contains("自动恢复"));
+        w.hold(&done(11), 10);
+        let event = w.events().pop().unwrap();
+        assert!(event.text.starts_with("改好了\n"), "{}", event.text);
+        assert!(event.text.contains("命令可能重复执行"));
+        // The next turn is a clean one.
+        w.hold(&at(2, Phase::done("b", "第二轮")), 10);
+        assert_eq!(w.events().pop().unwrap().text, "第二轮");
+
+        // Too quick for anyone to see it without a process.
+        let mut w = Window::new("recovered-fast");
+        w.hold(&run(10), 5);
+        w.hold(&done(11), 10);
+        assert!(w.events()[0].text.contains("自动恢复"));
+
+        let mut w = Window::new("resumed");
+        w.hold(&run(10), 5);
+        let mut ours = done(11);
+        ours.last_op = w.now;
+        w.hold(&ours, 10);
+        assert_eq!(w.events()[0].text, "改好了");
+    }
+
+    /// However long it was in the state before, each has to hold for itself.
+    /// Counted from the first one, a result is told at the moment a turn
+    /// pauses, and every passing prompt is a message.
+    #[test]
+    fn each_state_has_to_hold_for_its_own_time() {
+        for (i, (phase, after)) in [
+            (input("ask:a"), WAITING_AFTER),
+            (stuck("quiet", "5 分钟没动静"), STUCK_AFTER),
+            (Phase::done("a", "好"), RESULT_AFTER),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut w = Window::new(&format!("own-time-{i}"));
+            for before in [Phase::Working, Phase::question("other", "问：别的")] {
+                let told = w.ids().len();
+                w.hold(&at(1, before), 100);
+                let more = w.ids().len() - told;
+                w.hold(&at(1, phase.clone()), after);
+                assert_eq!(w.ids().len(), told + more, "{phase:?} was told early");
+            }
+            w.hold(&at(1, phase.clone()), 1);
+            assert_eq!(w.events().pop().unwrap().key, phase.told_as().unwrap().1);
+        }
+    }
+
+    /// A session left waiting ends its process after eight hours, and what
+    /// it knows of its own prompt with it. Told again, its owner is woken by
+    /// nothing; a question that did come in between must still be told.
+    #[test]
+    fn a_process_that_ends_while_waiting_is_no_news() {
+        let gone = |phase: Phase| Observation {
+            asleep: true,
+            ..at(1, phase)
+        };
+        let mut w = Window::new("asleep");
+        w.hold(&at(1, input("input:permission prompt:Bash")), 5);
+        w.now += 8 * 60 * 60;
+        for _ in 0..3 {
+            w.hold(&gone(Phase::attention("r", "需要你处理")), 60);
+            let tracked = w.log.tracked("sid").unwrap();
+            assert_eq!(tracked.text(), "等你确认");
+            w.restart();
+        }
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        w.hold(&gone(Phase::question("q", "问：换一种做法吗")), 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        // With a process, the same words are the host's, and news.
+        let mut w = Window::new("awake");
+        w.hold(&at(1, input("input:permission prompt:Bash")), 5);
+        w.hold(&at(1, Phase::attention("r", "需要你处理")), 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t1:waiting:2"]);
+        // So is a wait of a turn that was never told of the one before.
+        let mut w = Window::new("asleep-next");
+        w.hold(&at(1, input("input:permission prompt:Bash")), 5);
+        let next = Observation {
+            turn_key: Some("2".into()),
+            ..gone(Phase::attention("r", "需要你处理"))
+        };
+        w.hold(&next, 5);
+        assert_eq!(w.ids(), ["t1:waiting:1", "t2:waiting:1"]);
+        assert_eq!(w.events()[1].key, "attention:r", "and not turn 1's prompt");
+    }
+
+    /// Only the summary can tell that some replies ask something. It is gone
+    /// with the figure, and for a moment after a restart. Taken for a result
+    /// then, the question is told twice, the second time as done.
+    #[test]
+    fn a_reply_told_as_a_question_never_becomes_a_result() {
+        let mut w = Window::new("summary-gone");
+        w.hold(&at(1, Phase::question("a", "要不要合并？")), 5);
+        for _ in 0..3 {
+            w.hold(&at(1, Phase::done("a", "要不要合并？")), 60);
+            assert!(matches!(
+                w.log.tracked("sid").unwrap().phase,
+                Phase::Waiting { .. }
+            ));
+            w.restart();
+        }
+        assert_eq!(w.ids(), ["t1:waiting:1"]);
+        w.hold(&at(1, Phase::done("b", "合并好了")), 10);
+        w.hold(&at(2, Phase::done("a", "要不要合并？")), 10);
+        assert_eq!(w.ids()[1..], ["t1:result:1", "t2:result:1"]);
+    }
+
+    /// Each ending asks something else of the owner, and one that reads as
+    /// "done" hides work that was cut off.
+    #[test]
+    fn each_ending_says_what_it_was_and_who_stopped_it() {
+        use StoppedBy::{Local, Remote};
+        let ends = [
+            (Phase::done("a", "好"), "done", None),
+            (Phase::stopped(Remote, ""), "stopped", Some("remote")),
+            (Phase::stopped(Local, ""), "stopped", Some("local")),
+            (Phase::failed("异常"), "failed", None),
         ];
-        append_events(&path, &events).unwrap();
-        append_events(&path, &[]).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.lines().count(), 2, "{text}");
-        for (line, event) in text.lines().zip(events.iter()) {
-            let got: OfficeEvent = serde_json::from_str(line).unwrap();
-            assert_eq!(&got, event);
+        for (i, (phase, outcome, by)) in ends.into_iter().enumerate() {
+            let mut w = Window::new(&format!("end-{i}"));
+            w.hold(&at(1, phase), 10);
+            let wire = serde_json::to_value(&w.events()[0]).unwrap();
+            assert_eq!(wire["kind"], "result");
+            assert_eq!(wire["outcome"], outcome);
+            assert_eq!(wire["by"], Value::from(by));
         }
+    }
+
+    /// Hermes and the watcher read these fields by name. One missing sends
+    /// the owner's answer to another task, or to none.
+    #[test]
+    fn every_event_names_the_dispatch_and_turn_it_came_from() {
+        let ask = Ask {
+            id: "ask-1".into(),
+            questions: vec![],
+        };
+        let mut w = Window::new("wire");
+        w.hold(
+            &at(
+                1,
+                Phase::Waiting {
+                    key: "ask:ask-1".into(),
+                    wait: WaitKind::Prompt,
+                    text: "用哪种颜色？".into(),
+                    ask: Some(ask.clone()),
+                },
+            ),
+            5,
+        );
+        w.hold(&at(1, stuck("failing", "连续失败 3 次")), 15);
+        w.hold(&at(1, Phase::done("a", "好")), 10);
+        let text = std::fs::read_to_string(w.dir.join("events.jsonl")).unwrap();
+        let wire: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let kinds: Vec<&str> = wire.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["waiting", "stuck", "result"]);
+        for e in &wire {
+            assert_eq!(e["v"], 2);
+            assert!(e["seq"].as_u64().unwrap() >= T0 * 1000);
+            assert!(e["at"].as_u64().unwrap() >= T0);
+            assert_eq!((&e["session_id"], &e["ref"]), (&"sid".into(), &17.into()));
+            assert_eq!(
+                (&e["host"], &e["role"]),
+                (&"claude".into(), &"backend".into())
+            );
+            assert_eq!((&e["dir"], &e["task"]), (&"/abs".into(), &"写接口".into()));
+            assert_eq!(e["turn"], 1);
+            assert!(!e["text"].as_str().unwrap().is_empty());
+            assert_eq!(e["outcome"].is_null(), e["kind"] != "result");
+        }
+        assert_eq!(wire[0]["ask"], serde_json::to_value(ask).unwrap());
+    }
+
+    /// Two sessions at once, one of them off the ledger by the next step: the
+    /// other's memory must not go with it.
+    #[test]
+    fn tasks_are_told_apart_and_one_gone_takes_only_its_own_memory() {
+        let dir = scratch("events-two");
+        let mut log = Log::open(&dir, None, T0).unwrap();
+        let look = |sid: &str| Look {
+            row: LedgerRow {
+                session_id: sid.into(),
+                ..row()
+            },
+            obs: at(1, Phase::done("same", "好")),
+            failures: Vec::new(),
+            queued: BTreeMap::new(),
+        };
+        for i in 0..10 {
+            log.step(&[look("a"), look("b")], (T0 + i) * 1000).unwrap();
+        }
+        for i in 10..20 {
+            log.step(&[look("b")], (T0 + i) * 1000).unwrap();
+        }
+        let events: Vec<OfficeEvent> = crate::store::read_jsonl(&dir.join("events.jsonl")).unwrap();
+        let ids: Vec<&str> = events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a:t1:result:1", "b:t1:result:1"]);
+        assert!(events[0].seq < events[1].seq);
+        assert!(log.tracked("a").is_none() && log.tracked("b").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn failed(code: &str, retry: &str) -> Failure {
+        Failure {
+            op_id: "op-1".into(),
+            queued: true,
+            receipt: Some(serde_json::json!({
+                "ok": false, "code": code, "retry": retry, "error": "后来有了新消息",
+                "sent": false,
+            })),
+            at: T0,
+        }
+    }
+
+    /// Its sender was told "queued" and has gone. Not telling them leaves them
+    /// sure it arrived; telling them twice reads as two lost messages. The
+    /// text is deleted with the queue entry, so it has to be remembered, or
+    /// they cannot even see what to send again.
+    #[test]
+    fn a_queued_message_that_failed_is_told_once_with_its_text() {
+        let mut w = Window::new("queue");
+        let unknown = at(1, Phase::Unknown);
+        let body = format!("选蓝色{}", "😀".repeat(4000));
+        let waiting = BTreeMap::from([("op-1".to_owned(), Some(body))]);
+        w.look_with(&unknown, Vec::new(), waiting);
+        assert!(w.log.has_text("op-1"));
+        // Sent by a process that outlived this window.
+        w.restart();
+        let gone = BTreeMap::from([("op-1".to_owned(), None)]);
+        w.look_with(&unknown, Vec::new(), gone);
+        let state = w.dir.join("watch-state.json");
+        let before = std::fs::read(&state).unwrap();
+        let failure = failed("stale", "new_op");
+        w.look_with(&unknown, vec![failure.clone()], BTreeMap::new());
+        let told = w.events();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].id, "sid:queue:op-1");
+        assert_eq!(
+            (told[0].kind, told[0].key.as_str()),
+            (Kind::Stuck, "queue:op-1")
+        );
+        let order = ["没有送到", "后来有了新消息", "下一步", "原文：选蓝色"];
+        let places: Vec<usize> = order
+            .iter()
+            .map(|part| told[0].text.find(part).expect(part))
+            .collect();
+        assert!(places.is_sorted(), "{}", told[0].text);
+        let n = units(&told[0].text);
+        assert!((TEXT_UNITS - 2..=TEXT_UNITS).contains(&n), "{n}");
+        // Killed before the state was written, then restarted twice more.
+        std::fs::write(&state, before).unwrap();
+        for _ in 0..3 {
+            w.restart();
+            w.look_with(&unknown, vec![failure.clone()], BTreeMap::new());
+        }
+        assert_eq!(w.events().len(), 1);
+        // Both are kept for 30 days, so past that nothing says it was told.
+        std::fs::remove_file(w.dir.join("events.jsonl")).unwrap();
+        w.now += 30 * 24 * 60 * 60;
+        w.restart();
+        w.look_with(&unknown, vec![failure], BTreeMap::new());
+        assert!(w.events().is_empty());
+        let saved = std::fs::read_to_string(&state).unwrap();
+        assert!(
+            !saved.contains("选蓝色"),
+            "it is kept no longer than needed"
+        );
+    }
+
+    /// "Not sent" invites sending it again. Said of one that may have arrived,
+    /// the agent gets it twice. And a failed message says nothing about what
+    /// the session is doing: its question is still there to answer.
+    #[test]
+    fn a_failure_says_if_it_may_have_arrived_and_leaves_the_question_alone() {
+        let mut w = Window::new("failure");
+        let question = at(1, Phase::question("q", "问：红还是蓝"));
+        w.hold(&question, 5);
+        let cut_off = Failure {
+            receipt: None,
+            ..failed("", "")
+        };
+        let risky = Failure {
+            op_id: "op-2".into(),
+            ..failed("resumes_agents", "new_op")
+        };
+        let mut say = Failure {
+            op_id: "op-3".into(),
+            queued: false,
+            ..failed("wake_failed", "check")
+        };
+        say.receipt.as_mut().unwrap()["sent"] = Value::Null;
+        w.look_with(&question, vec![cut_off, risky, say], BTreeMap::new());
+        let texts: Vec<String> = w.events()[1..].iter().map(|e| e.text.clone()).collect();
+        assert!(
+            texts[0].starts_with("不确定排队的消息有没有送到"),
+            "{}",
+            texts[0]
+        );
+        assert!(texts[0].contains("不要直接重发"));
+        assert!(texts[1].contains("没有送到") && texts[1].contains("子代理会先恢复"));
+        assert!(texts[2].starts_with("续聊失败，不确定"), "{}", texts[2]);
+        w.restart();
+        w.hold(&question, 40);
+        assert_eq!(w.events().len(), 4);
+        assert_eq!(w.log.tracked("sid").unwrap().text(), "问：红还是蓝");
+        let english = crate::i18n::with(crate::i18n::Lang::En, || {
+            failed("stale", "new_op").text(Some("blue"))
+        });
+        assert!(english.starts_with("The queued message was not sent"));
+        assert!(english.ends_with("Message: blue"));
+    }
+
+    /// Whether it was sent and whether to try again are two answers. Taken for
+    /// one another, the first line says "may have been sent" above a reason
+    /// that says it was not, and its owner believes neither; or it invites
+    /// sending twice what did arrive.
+    #[test]
+    fn a_failure_goes_only_by_what_its_receipt_says_was_sent() {
+        let (unsent, unsure) = ("没有送到", "不确定");
+        let (again, look) = ("可以重新发送", "先看会话现在的状态，不要直接重发");
+        let no = Some(Value::Bool(false));
+        let cases = [
+            ("busy", "new_op", no.clone(), unsent, again),
+            // Seen of a stop that did nothing: not sent, but look first.
+            ("stop_timeout", "check", no.clone(), unsent, look),
+            ("identity", "never", no.clone(), unsent, look),
+            (
+                "stale",
+                "new_op",
+                no.clone(),
+                unsent,
+                "现在的状态和最新消息",
+            ),
+            ("resumes_agents", "new_op", no, unsent, "接受这个风险"),
+            ("wake_failed", "check", Some(Value::Null), unsure, look),
+            ("copy_running", "check", Some(Value::Null), unsure, look),
+            // Whatever else it says, it does not say that it was not sent.
+            ("busy", "new_op", Some(Value::Null), unsure, look),
+            ("stale", "new_op", None, unsure, look),
+            ("resumes_agents", "new_op", None, unsure, look),
+            ("busy", "new_op", Some("false".into()), unsure, look),
+            ("busy", "new_op", Some(0.into()), unsure, look),
+        ];
+        for (code, retry, sent, first, next) in cases {
+            for queued in [true, false] {
+                let mut failure = Failure {
+                    queued,
+                    ..failed(code, retry)
+                };
+                let receipt = failure.receipt.as_mut().unwrap();
+                receipt["error"] = "原因写在这里".into();
+                match &sent {
+                    Some(sent) => receipt["sent"] = sent.clone(),
+                    None => drop(receipt.as_object_mut().unwrap().remove("sent")),
+                }
+                let text = failure.text(Some("选蓝色"));
+                let what = format!("{code} {retry} {sent:?} {queued}: {text}");
+                let line = text.lines().next().unwrap();
+                // "有没有送到" holds "没有送到", so neither word alone tells.
+                assert_eq!(line.ends_with("有没有送到"), first == unsure, "{what}");
+                assert_eq!(text.contains(unsure), first == unsure, "{what}");
+                assert_eq!(text.contains("有没有送到"), first == unsure, "{what}");
+                assert!(line.ends_with(unsent), "{what}");
+                assert_eq!(text.contains("重新发送"), next != look, "{what}");
+                assert!(text.contains(next), "{what}");
+                // Words from before the field could contradict the line.
+                assert_eq!(text.contains("原因写在这里"), sent.is_some(), "{what}");
+                assert!(text.ends_with("原文：选蓝色"), "{what}");
+            }
+        }
+        // Begun and cut off: there is no receipt to go by.
+        let cut_off = Failure {
+            receipt: None,
+            ..failed("", "")
+        };
+        let text = cut_off.text(Some("选蓝色"));
+        assert!(text.starts_with(unsure) && text.contains(look), "{text}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let text = failed("stop_timeout", "check").text(None);
+            assert!(text.starts_with("The queued message was not sent"));
+            assert!(text.contains("do not just send it again"), "{text}");
+        });
+    }
+
+    /// A message can be stale for being overtaken, or for waiting a month. Told
+    /// to read a newer message there is not, its owner looks for one in vain.
+    #[test]
+    fn what_to_do_about_a_stale_message_fits_both_reasons() {
+        for why in [
+            "没有送到：排队之后有了新消息或新问题。看过再决定要不要重发",
+            "没有送到：这条消息已经排队超过 30 天，不再发给 DSH。看过再决定要不要重发",
+        ] {
+            let mut failure = failed("stale", "new_op");
+            failure.receipt.as_mut().unwrap()["error"] = why.into();
+            let text = failure.text(Some("选蓝色"));
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(
+                lines,
+                [
+                    "排队的消息没有送到",
+                    why,
+                    "下一步：先看会话现在的状态和最新消息，再决定要不要重新发送。",
+                    "原文：选蓝色",
+                ]
+            );
+            // The same step for both, so it names neither reason.
+            assert!(!lines[2].contains("新问题") && !lines[2].contains("30 天"));
+        }
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let text = failed("stale", "new_op").text(None);
+            assert!(text.contains("look at the session and its latest messages"));
+            assert!(!text.contains("newer"), "{text}");
+        });
+    }
+
+    /// A long report ends with what it came to, a question starts with what
+    /// it asks: cutting the wrong end pushes a message that says nothing.
+    #[test]
+    fn long_text_is_cut_where_it_matters_least_and_never_inside_a_character() {
+        for (phase, start, end) in [
+            (Phase::done("a", ""), "…", "结论"),
+            (Phase::question("a", ""), "开头", "…"),
+        ] {
+            let mut t = Tracked {
+                phase,
+                ..Tracked::default()
+            };
+            let long = format!("开头{}结论", "😀".repeat(3000));
+            match &mut t.phase {
+                Phase::Finished { text, .. } | Phase::Waiting { text, .. } => *text = long,
+                other => panic!("{other:?}"),
+            }
+            for recovered in [false, true] {
+                t.recovered = recovered;
+                let text = t.text();
+                assert!(units(&text) <= TEXT_UNITS, "{}", units(&text));
+                let body = text.split("\n\n").next().unwrap();
+                assert!(body.starts_with(start) && body.ends_with(end));
+            }
+        }
     }
 }

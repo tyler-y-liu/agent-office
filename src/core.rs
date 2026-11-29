@@ -214,13 +214,9 @@ pub struct Core {
     picked_host: Option<crate::roles::Backend>,
     /// When the empty office last looked again at what is set up.
     setup_checked: Option<Instant>,
-    /// Events already written for `--submit` sessions. In memory: the file
-    /// is cleared on the first watch of this process.
-    submit_sent: crate::events::Sent,
-    submit_log_cleared: bool,
-    /// What `remote-state.json` last said, so an unchanged office is not rewritten.
-    remote_last: Option<String>,
-    remote_at: Option<Instant>,
+    /// Starts with the first watch, which `--shot` never reaches: that must
+    /// neither write to the real office's files nor send its messages.
+    office: Option<crate::remote::Office>,
 }
 
 type Jumped = (AgentId, Arc<SceneState>, Result<&'static str, String>);
@@ -695,17 +691,14 @@ impl Core {
             dispatches: Dispatches::default(),
             host_at: None,
             picked_host: None,
-            submit_sent: crate::events::Sent::default(),
-            submit_log_cleared: false,
-            remote_last: None,
-            remote_at: None,
+            office: None,
         }
     }
 
     /// Every live session, as the transcripts date their idle stretches.
     fn live(&self, views: &tasks::TaskViews) -> Arc<SceneState> {
         let now = SystemTime::now();
-        named_subagents(
+        let live = named_subagents(
             &working_through_todos(
                 &working_through_background(
                     &working_through_helpers(
@@ -722,7 +715,11 @@ impl Core {
                 now,
             ),
             views,
-        )
+        );
+        match &self.office {
+            Some(office) => crate::remote::calibrate(&live, &office.calibration(), now),
+            None => live,
+        }
     }
 
     /// The sessions the window shows: [`without_long_idle`] of the live ones.
@@ -807,12 +804,15 @@ impl Core {
         let views = self.views_rx.borrow().clone();
         // Also counted here: a covered window draws no frames, and a turn
         // that starts and ends while it is covered still counts.
-        // Submit sessions are noted here, not from `frame`: a covered window
-        // draws nothing, and `--shot` never reaches this clock.
-        let office = self.live(&views);
-        self.watch.observe(&office, &views, SystemTime::now());
-        self.record_submit_events(&office, &views);
-        self.record_remote_state(&office, &views);
+        let now = SystemTime::now();
+        let scene = self.live(&views);
+        self.watch.observe(&scene, &views, now);
+        // Here for the same reason, and because `--shot` never reaches this
+        // clock. Only left for the other thread, which does all the work.
+        let seen = crate::remote::seen(&live, &scene, &views, &self.ui.seen, now);
+        self.office
+            .get_or_insert_with(crate::remote::Office::start)
+            .show(seen);
         let tick = self.notifier.tick(
             &self.scene(),
             &views,
@@ -826,50 +826,6 @@ impl Core {
         if let Some(n) = tick.badge {
             notify::set_badge(n);
         }
-    }
-
-    /// Keep `remote-state.json` saying what the panel says, for the remote
-    /// bridge. On this clock, like the events: a covered window draws nothing.
-    fn record_remote_state(&mut self, scene: &SceneState, views: &tasks::TaskViews) {
-        let snap = crate::remote::snapshot(scene, views, &self.ui.seen, SystemTime::now());
-        // Rewritten at least this often even when unchanged: the bridge reads
-        // a file that stops being touched as an office that stopped running.
-        let beat = self
-            .remote_at
-            .is_none_or(|at| at.elapsed() >= crate::remote::HEARTBEAT);
-        let last = if beat { None } else { self.remote_last.as_deref() };
-        match crate::remote::write_if_changed(&crate::remote::state_path(), &snap, last) {
-            Ok(Some(body)) => {
-                self.remote_last = Some(body);
-                self.remote_at = Some(Instant::now());
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("agent-office: 写远程状态失败：{e}"),
-        }
-    }
-
-    /// Read the `--submit` ledger and append events for sessions in it.
-    /// The event file is truncated once per process so a restart does not
-    /// append onto the previous run.
-    fn record_submit_events(&mut self, scene: &SceneState, views: &tasks::TaskViews) {
-        if !self.submit_log_cleared {
-            self.submit_log_cleared = true;
-            if let Err(e) = crate::events::reset_log(&crate::events::events_path()) {
-                eprintln!("agent-office: 清空进度事件失败：{e}");
-            }
-        }
-        let ledger = crate::events::read_ledger(&crate::events::ledger_path());
-        let (fresh, next) =
-            crate::events::observe(scene, views, &ledger, &self.submit_sent, SystemTime::now());
-        if fresh.is_empty() {
-            self.submit_sent = next;
-            return;
-        }
-        if let Err(e) = crate::events::append_events(&crate::events::events_path(), &fresh) {
-            eprintln!("agent-office: 写进度事件失败：{e}");
-            return;
-        }
-        self.submit_sent = next;
     }
 
     /// The window came back in front: after a banner, select who waits
@@ -1719,11 +1675,28 @@ mod tests {
             host_at: None,
             picked_host: None,
             setup_checked: None,
-            submit_sent: crate::events::Sent::default(),
-            submit_log_cleared: false,
-            remote_last: None,
-            remote_at: None,
+            office: None,
         }
+    }
+
+    /// Everything that can hang is on other threads. Were one of them waited
+    /// for, a `claude` that does not answer would freeze the whole window.
+    #[test]
+    fn a_frame_and_a_watch_do_not_wait_for_a_stuck_claude() {
+        let (scene, _) = one_worker(pipeline::CC_SOURCE);
+        let mut core = core_with_scene(scene);
+        let dir = crate::atomic::tests::scratch("core-stuck");
+        core.office = Some(crate::remote::Office::stuck(&dir));
+        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..20 {
+            let start = Instant::now();
+            core.watch_waits(false);
+            let frame = core.frame();
+            assert!(start.elapsed() < Duration::from_millis(500));
+            assert_eq!(frame.scene.agents.len(), 1);
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn land_until_done(core: &mut Core) {

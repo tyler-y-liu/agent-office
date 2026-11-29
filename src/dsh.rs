@@ -52,6 +52,12 @@ pub fn dispatch_dir() -> Option<PathBuf> {
     our_dir().map(|d| d.join("dispatch"))
 }
 
+/// Operations on a Session that exists. Not `dispatch_dir`: a plugin from
+/// before these claims and fails every request it finds there.
+pub fn control_dir() -> Option<PathBuf> {
+    our_dir().map(|d| d.join("control"))
+}
+
 /// The Session a click asked to see, left for this Host's page: DSH has no
 /// deep link to one, so the page asks its own Host for the id.
 fn jump_file(dir: &Path) -> PathBuf {
@@ -83,6 +89,7 @@ fn plugin_source(
     transcripts: &Path,
     viewing: &Path,
     dispatch: &Path,
+    control: &Path,
     jump: &Path,
 ) -> Result<String> {
     // JSON string literals are valid JS string literals.
@@ -92,6 +99,7 @@ fn plugin_source(
         .replace("__TRANSCRIPTS__", &js(transcripts)?)
         .replace("__VIEWING__", &js(viewing)?)
         .replace("__DISPATCH__", &js(dispatch)?)
+        .replace("__CONTROL__", &js(control)?)
         .replace("__JUMP__", &js(jump)?))
 }
 
@@ -407,13 +415,24 @@ pub fn connect() -> Result<()> {
         "找不到 dsh 目录",
         "cannot find the dsh directory",
     ))?;
+    let control = control_dir().context(crate::i18n::t(
+        "找不到 dsh 目录",
+        "cannot find the dsh directory",
+    ))?;
     std::fs::create_dir_all(&transcripts)
         .with_context(|| crate::tr!("建 {} 失败", "could not create {}", transcripts.display()))?;
     let exe = crate::hook::exe_for_hooks()?;
     let plugin = plugin_path(&dir);
     std::fs::write(
         &plugin,
-        plugin_source(&exe, &transcripts, &viewing, &dispatch, &jump_file(&dir))?,
+        plugin_source(
+            &exe,
+            &transcripts,
+            &viewing,
+            &dispatch,
+            &control,
+            &jump_file(&dir),
+        )?,
     )
     .with_context(|| crate::tr!("写 {} 失败", "could not write {}", plugin.display()))?;
     let web = web_dir(&dir);
@@ -505,6 +524,8 @@ pub fn installed() -> bool {
             && says_what_you_view(&t)
             && supports_dispatch(&t)
             && supports_jump(&t)
+            && supports_control(&t)
+            && records_replies(&t)
     });
     forwards
         && web_current(&web_dir(&dir))
@@ -572,6 +593,22 @@ fn supports_dispatch(plugin: &str) -> bool {
     plugin.contains("const DISPATCH = ")
         && plugin.contains("sessionController.create")
         && plugin.contains("workspaceId: workspace.id")
+}
+
+/// One from before control leaves every operation to time out. One whose
+/// claims do not say which process made them hides that its Host died.
+fn supports_control(plugin: &str) -> bool {
+    plugin.contains("const CONTROL = ")
+        && plugin.contains(
+            "const CLAIM_OWNER = JSON.stringify({ pid: process.pid, startMarker: START_MARKER })",
+        )
+        && plugin.contains("pollDir(CONTROL, scan)")
+}
+
+/// One that reads replies where DSH no longer puts them logs none, and one
+/// that marks no turn's end leaves a stopped session looking finished.
+fn records_replies(plugin: &str) -> bool {
+    plugin.contains("data?.message?.content") && plugin.contains("event: \"turn_end\"")
 }
 
 /// One from before the jump route leaves a click's Session unopened: the
@@ -672,6 +709,38 @@ mod tests {
             "a newer click stays"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An old plugin never answers a control request, hides that its Host died
+    /// and logs no reply. Reading it as connected would leave the user with
+    /// timeouts and empty chats instead of being told to reconnect.
+    #[test]
+    fn a_plugin_without_control_or_replies_is_not_connected() {
+        assert!(supports_control(TEMPLATE));
+        assert!(records_replies(TEMPLATE));
+        for needed in [
+            "const CONTROL = ",
+            "const CLAIM_OWNER = ",
+            "pollDir(CONTROL, scan)",
+        ] {
+            assert!(
+                !supports_control(&TEMPLATE.replace(needed, "x")),
+                "{needed}"
+            );
+        }
+        for needed in ["data?.message?.content", "event: \"turn_end\""] {
+            assert!(!records_replies(&TEMPLATE.replace(needed, "x")), "{needed}");
+        }
+    }
+
+    /// A running Host keeps its old plugin until it restarts. That one claims
+    /// and fails whatever lands in `dispatch/`, so it must never see these.
+    #[test]
+    fn control_requests_stay_out_of_the_dispatch_directory() {
+        let (Some(control), Some(dispatch)) = (control_dir(), dispatch_dir()) else {
+            return;
+        };
+        assert!(!control.starts_with(&dispatch) && !dispatch.starts_with(&control));
     }
 
     /// A pre-marker or partially backported plugin writes files desktop must
@@ -985,6 +1054,7 @@ mod tests {
             Path::new("/t"),
             Path::new("/v"),
             Path::new("/d"),
+            Path::new("/c"),
             Path::new("/j/jump.json"),
         )
         .unwrap();
@@ -992,9 +1062,10 @@ mod tests {
         assert!(src.contains(r#"const TRANSCRIPTS = "/t""#));
         assert!(src.contains(r#"const VIEWING = "/v""#));
         assert!(src.contains(r#"const DISPATCH = "/d""#));
+        assert!(src.contains(r#"const CONTROL = "/c""#));
         assert!(src.contains(r#"const JUMP = "/j/jump.json""#));
         assert!(!src.contains("__HOOK_EXE__") && !src.contains("__TRANSCRIPTS__"));
         assert!(!src.contains("__VIEWING__") && !src.contains("__DISPATCH__"));
-        assert!(!src.contains("__JUMP__"));
+        assert!(!src.contains("__CONTROL__") && !src.contains("__JUMP__"));
     }
 }

@@ -127,8 +127,8 @@ pub fn read_since_idle(slot: &AgentSlot, seen: &HashMap<AgentId, SystemTime>) ->
 pub enum Wait {
     /// A prompt: a permission, a dialog. It holds the session mid-turn.
     Prompt,
-    /// Its turn is done and ended on a question to you (the outcome's
-    /// 「问：」).
+    /// Its turn is done and ended on a question to you (a 「问：」 paragraph,
+    /// or the outcome's 「问：」).
     Reply,
 }
 
@@ -140,12 +140,7 @@ pub fn waits_on_you(slot: &AgentSlot, view: Option<&TaskView>, read: bool) -> Op
         _ if slot.exiting_at.is_some() => None,
         ActivityState::RequiresAction { .. } => Some(Wait::Prompt),
         ActivityState::Idle
-            if !read
-                && view.is_some_and(|v| {
-                    v.needs_task
-                        || v.outcome_summarized
-                            && v.outcome.as_deref().is_some_and(crate::i18n::is_ask)
-                }) =>
+            if !read && view.is_some_and(|v| v.needs_task || v.asks || v.summary_asks()) =>
         {
             Some(Wait::Reply)
         }
@@ -2169,6 +2164,38 @@ mod tests {
         assert_eq!(color, WAIT);
         // Opened, you have seen what it asked, as with any question.
         assert_eq!(waits_on_you(slot, Some(&view), true), None);
+    }
+
+    /// Remote questions cannot depend on an optional service, nor on the
+    /// language the office speaks: with no summary, and in either language, a
+    /// `问：` paragraph lines its session up and says what it asks.
+    #[test]
+    fn a_question_paragraph_waits_on_you_without_a_summary() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut scene = SceneState::uniform(8);
+        let mut r = Reducer::new();
+        let id = start(&mut scene, &mut r, "asks", None, t0);
+        scene.agents.get_mut(&id).unwrap().state = ActivityState::Idle;
+        let slot = &scene.agents[&id];
+        let mut view = TaskView {
+            prompt: Some("改按钮".into()),
+            outcome: Some("问：红还是蓝？".into()),
+            asks: true,
+            ..TaskView::default()
+        };
+        for (lang, chip) in [
+            (crate::i18n::Lang::Zh, "等你回复"),
+            (crate::i18n::Lang::En, "your reply"),
+        ] {
+            crate::i18n::with(lang, || {
+                assert_eq!(waits_on_you(slot, Some(&view), false), Some(Wait::Reply));
+                assert!(status(slot, Some(&view), false, t0).0.contains(chip));
+                let says = head_wait(slot, Some(&view), false, 40);
+                assert_eq!(says.as_deref(), Some("红还是蓝？"));
+            });
+        }
+        view.asks = false;
+        assert_eq!(waits_on_you(slot, Some(&view), false), None);
     }
 
     /// A done session asking you a question needs you as much as a prompt

@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use crate::roles::Role;
+use crate::store::{Ask, AskOption, AskQuestion};
 use crate::text::{one_line, truncate_cells};
 
 const KEEP_PROMPTS: usize = 3;
@@ -21,7 +22,7 @@ const KEEP_PROMPTS: usize = 3;
 const FIRST_READ: u64 = 4 << 20;
 const KEEP_TOOLS: usize = 5;
 /// How much of the agent's last reply is kept, in characters.
-const KEEP_REPLY: usize = 3000;
+pub(crate) const KEEP_REPLY: usize = 3000;
 
 /// Which reply in which human turn an asynchronous outcome belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,16 @@ pub struct Transcript {
     /// The agent's last words to the human since they last spoke: once the
     /// turn is over, its answer, its report, or its question.
     pub last_reply: Option<String>,
+    /// `last_reply` with its line breaks, which is what says where the last
+    /// paragraph starts. Not cut: a question may be longer than is kept.
+    pub(crate) reply_text: Option<String>,
+    /// The AskUserQuestion nobody has answered yet.
+    pub ask: Option<Ask>,
+    /// The message `ask` came in: what else that same message holds is written
+    /// after it and does not answer it.
+    pub(super) ask_message: Option<String>,
+    /// How DSH's plugin says the last turn ended, until another begins.
+    pub(crate) turn_end: Option<TurnEnd>,
     /// Human turns and replies read so far: equal text can still be new work.
     pub(super) turn: u64,
     pub(super) replies: u64,
@@ -74,6 +85,14 @@ pub struct Transcript {
     /// dispatched empty and can only ask what to do, so it waits on you
     /// whether or not a summary says it asked.
     pub needs_task: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnEnd {
+    pub reason: String,
+    /// What aborted it: a Host shutting down does that too.
+    pub cause: Option<String>,
+    pub at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,15 +179,75 @@ fn notification_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 /// The completed task and original call. The origin is authoritative: a human
 /// quoting the same markup must not make live background work look finished.
 fn background_completion(v: &Value, text: &str) -> Option<(String, String)> {
-    if v.pointer("/origin/kind").and_then(Value::as_str) != Some("task-notification")
-        || !text.trim_start().starts_with("<task-notification>")
-    {
+    if v.pointer("/origin/kind").and_then(Value::as_str) != Some("task-notification") {
         return None;
     }
+    notified_completion(text)
+}
+
+/// What a notification says is over. One with no status is not about an end:
+/// it says, for one, that a task was started again.
+fn notified_completion(text: &str) -> Option<(String, String)> {
+    if !text.trim_start().starts_with("<task-notification>") {
+        return None;
+    }
+    notification_tag(text, "status")?;
     Some((
         notification_tag(text, "task-id")?.to_owned(),
         notification_tag(text, "tool-use-id")?.to_owned(),
     ))
+}
+
+/// What the page is given of one question, and of all of them together.
+const ASK_BYTES: usize = 8 * 1024;
+
+/// `input` of an AskUserQuestion within the snapshot's limits. Too big drops
+/// the descriptions first, then shortens the questions, and the labels only
+/// when they alone are over.
+fn ask_of(id: &str, input: &Value) -> Option<Ask> {
+    let text = |v: &Value, key: &str, most: usize| -> String {
+        let all = v.get(key).and_then(Value::as_str).unwrap_or_default();
+        all.chars().take(most).collect()
+    };
+    let asked = input.get("questions")?.as_array()?;
+    let shape = |question: usize, label: usize, description: usize| Ask {
+        id: id.to_owned(),
+        questions: asked
+            .iter()
+            .filter(|q| !text(q, "question", 1).is_empty())
+            .take(4)
+            .map(|q| AskQuestion {
+                header: text(q, "header", label),
+                question: text(q, "question", question),
+                multi: q.get("multiSelect").and_then(Value::as_bool) == Some(true),
+                options: q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| !text(o, "label", 1).is_empty())
+                    .take(6)
+                    .map(|o| AskOption {
+                        label: text(o, "label", label),
+                        description: text(o, "description", description),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let fits = |ask: &Ask| serde_json::to_vec(ask).is_ok_and(|b| b.len() <= ASK_BYTES);
+    let ask = [
+        (1000, 200, 500),
+        (1000, 200, 0),
+        (300, 200, 0),
+        (100, 200, 0),
+        (100, 60, 0),
+        (50, 10, 0),
+    ]
+    .into_iter()
+    .map(|(q, l, d)| shape(q, l, d))
+    .find(fits)?;
+    (!ask.questions.is_empty()).then_some(ask)
 }
 
 /// A tool result's text, however its content is shaped.
@@ -300,7 +379,9 @@ impl Transcript {
                         | "event_msg"
                         | "response_item"
                         | "last-prompt"
-                        | "agent-office",
+                        | "agent-office"
+                        | "attachment"
+                        | "queue-operation",
                 )
             )
         });
@@ -314,6 +395,26 @@ impl Transcript {
             Some("user") => self.feed_user(&v),
             Some("assistant") => self.feed_assistant(&v),
             Some("event_msg" | "response_item") => self.feed_codex(&v),
+            // Word that a background task is over, when it came mid-turn: it
+            // may be written nowhere else.
+            Some("attachment") => self.feed_attachment(&v),
+            Some("queue-operation") => {
+                if let Some(done) = v
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .and_then(notified_completion)
+                {
+                    self.background_done(&done);
+                }
+            }
+            Some("agent-office") if v["event"] == "turn_end" => {
+                let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+                self.turn_end = text("reason").map(|reason| TurnEnd {
+                    reason,
+                    cause: text("cause"),
+                    at: line_time(&v),
+                });
+            }
             Some("agent-office") => {
                 if let Some(t) = v.get("agentPreset").and_then(Value::as_str) {
                     self.agent_type = Some(t.to_owned());
@@ -363,6 +464,26 @@ impl Transcript {
         self.prompts.push_back(p);
     }
 
+    fn background_done(&mut self, (task, call): &(String, String)) {
+        self.background.retain(|(t, c)| !(t == task && c == call));
+        self.outstanding.retain(|(o, _)| o != call);
+    }
+
+    fn feed_attachment(&mut self, v: &Value) {
+        let a = &v["attachment"];
+        if a["type"] != "queued_command" {
+            return;
+        }
+        if a["commandMode"] == "task-notification" {
+            if let Some(done) = a["prompt"].as_str().and_then(notified_completion) {
+                self.background_done(&done);
+            }
+        } else if a["commandMode"] == "prompt" && a["origin"]["kind"] == "human" {
+            // What a person says next instead of choosing.
+            self.ask = None;
+        }
+    }
+
     fn feed_user(&mut self, v: &Value) {
         // isMeta: harness caveats. The other two mark the summary /compact
         // writes as a user turn, which would replace the real request.
@@ -393,6 +514,8 @@ impl Transcript {
                             }
                         } else if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
                             self.outstanding.retain(|(o, _)| o != id);
+                            // Answered, or turned down: over either way.
+                            self.ask.take_if(|ask| ask.id == id);
                         }
                     }
                     let failed = |b: &&Value| {
@@ -424,10 +547,16 @@ impl Transcript {
             }
             _ => return,
         };
-        if let Some((task, call)) = background_completion(v, &text) {
-            self.background.retain(|(t, c)| !(t == &task && c == &call));
-            self.outstanding.retain(|(o, _)| o != &call);
+        if let Some(done) = background_completion(v, &text) {
+            self.background_done(&done);
             return;
+        }
+        self.turn_end = None;
+        if v.pointer("/origin/kind")
+            .is_none_or(|kind| *kind == "human")
+            && human_prompt(&text).is_some()
+        {
+            self.ask = None;
         }
         if human_prompt(&text).is_some() {
             self.human_spoke(v);
@@ -440,6 +569,7 @@ impl Transcript {
     fn human_spoke(&mut self, v: &Value) {
         self.fail_streak = 0;
         self.last_reply = None;
+        self.reply_text = None;
         self.turn = self.turn.checked_add(1).expect("turn sequence exhausted");
         // Set even when the words repeat the last prompt: it is a new turn.
         self.turn_started = v
@@ -460,12 +590,18 @@ impl Transcript {
             .checked_add(1)
             .expect("reply sequence exhausted");
         self.last_reply = Some(t.chars().skip(n.saturating_sub(KEEP_REPLY)).collect());
+        self.reply_text = Some(text.trim().to_owned());
     }
 
     fn feed_assistant(&mut self, v: &Value) {
         let Some(Value::Array(blocks)) = v.pointer("/message/content") else {
             return;
         };
+        let message = v.pointer("/message/id").and_then(Value::as_str);
+        if self.ask.is_some() && (message.is_none() || self.ask_message.as_deref() != message) {
+            self.ask = None;
+        }
+        self.turn_end = None;
         let mut said = Vec::new();
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {
@@ -473,13 +609,18 @@ impl Transcript {
                 Some("tool_use") => {
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
                     let input = b.get("input").unwrap_or(&Value::Null);
-                    self.tool_call(b.get("id").and_then(Value::as_str), name, input);
+                    let id = b.get("id").and_then(Value::as_str);
+                    self.tool_call(id, name, input);
+                    if name == "AskUserQuestion" {
+                        self.ask = id.and_then(|id| ask_of(id, input));
+                        self.ask_message = message.map(str::to_owned);
+                    }
                 }
                 _ => {}
             }
         }
         if !said.is_empty() {
-            self.set_reply(&said.join(" "));
+            self.set_reply(&said.join("\n\n"));
         }
     }
 
@@ -671,7 +812,7 @@ fn human_prompt(text: &str) -> Option<String> {
 }
 
 /// When a transcript line was written, if it says.
-fn line_time(v: &Value) -> Option<SystemTime> {
+pub(crate) fn line_time(v: &Value) -> Option<SystemTime> {
     v.get("timestamp")
         .and_then(Value::as_str)
         .and_then(parse_timestamp)
@@ -1460,6 +1601,189 @@ mod tests {
             t.outstanding.is_empty(),
             "a failed background task is over too"
         );
+    }
+
+    fn background_call(t: &mut Transcript, call_id: &str, task: &str) {
+        let input = json!({"command":"make","run_in_background":true});
+        t.feed(&call(call_id, "Bash", input));
+        let result = json!([{"type":"tool_result","tool_use_id":call_id,"content":"started"}]);
+        let line = json!({"type":"user","toolUseResult":{"backgroundTaskId":task},
+            "message":{"content":result}});
+        t.feed(&line.to_string());
+        assert!(t.has_background_work());
+    }
+
+    /// Word that arrives while the session is mid-turn is written as an
+    /// attachment, its origin sometimes missing, or only as a queue operation.
+    /// Miss one and the session counts as busy for good: nobody could ever
+    /// reply to it. One with no status says a task started again, and taking
+    /// that for its end would let a reply stop it.
+    #[test]
+    fn a_background_task_ends_wherever_its_notification_is_written() {
+        let note = |status: &str| {
+            format!(
+                "<task-notification>\n<task-id>bg-1</task-id>\n\
+                 <tool-use-id>call-1</tool-use-id>\n{status}\n</task-notification>"
+            )
+        };
+        let attachment = |text: &str| {
+            json!({"type":"attachment","attachment":{"type":"queued_command",
+                "commandMode":"task-notification","prompt":text}})
+        };
+        let with_origin = |text: &str| {
+            let mut v = attachment(text);
+            v["attachment"]["origin"] = json!({"kind":"task-notification"});
+            v
+        };
+        let queued =
+            |text: &str| json!({"type":"queue-operation","operation":"enqueue","content":text});
+        let user = |text: &str| {
+            json!({"type":"user","origin":{"kind":"task-notification"},
+                "message":{"content":text}})
+        };
+        let lines: [&dyn Fn(&str) -> Value; 4] = [&attachment, &with_origin, &queued, &user];
+        for line in lines {
+            let mut t = Transcript::default();
+            background_call(&mut t, "call-1", "bg-1");
+            t.feed(&line(&note("<summary>was restarted</summary>")).to_string());
+            assert!(t.has_background_work(), "{}", line("restarted"));
+            assert_eq!(t.outstanding.len(), 1);
+            let done = line(&note("<status>completed</status>")).to_string();
+            // The same word is often written in two of them.
+            for _ in 0..2 {
+                t.feed(&done);
+                assert!(!t.has_background_work(), "{done}");
+                assert!(t.outstanding.is_empty(), "{done}");
+            }
+        }
+        // A person's own words, sent mid-turn, end nothing.
+        let mut t = Transcript::default();
+        background_call(&mut t, "call-1", "bg-1");
+        let mut typed = with_origin(&note("<status>completed</status>"));
+        typed["attachment"]["commandMode"] = "prompt".into();
+        typed["attachment"]["origin"]["kind"] = "human".into();
+        t.feed(&typed.to_string());
+        assert!(t.has_background_work());
+    }
+
+    fn asking(id: &str, message: &str) -> String {
+        json!({"type":"assistant","message":{"id":message,"content":[{
+            "type":"tool_use","name":"AskUserQuestion","id":id,
+            "input":{"questions":[{"header":"颜色","question":"用哪种颜色？","multiSelect":true,
+                "options":[{"label":"红","description":"醒目","preview":"不外发"},
+                           {"label":"蓝","description":"安静"}]}]}}]}})
+        .to_string()
+    }
+
+    /// The page shows this as the question the owner has to answer. One that
+    /// stays after it was answered, turned down or talked past asks them to
+    /// decide something that is settled; one that goes too early hides it.
+    #[test]
+    fn an_ask_is_open_until_it_is_answered_turned_down_or_talked_past() {
+        let asked = || {
+            let mut t = Transcript::default();
+            t.feed(&asking("ask-1", "m1"));
+            t
+        };
+        let ask = asked().ask.expect("the question reads");
+        assert_eq!(ask.id, "ask-1");
+        let q = &ask.questions[0];
+        assert_eq!(
+            (q.header.as_str(), q.question.as_str()),
+            ("颜色", "用哪种颜色？")
+        );
+        assert!(q.multi);
+        assert_eq!(q.options[1].label, "蓝");
+        assert_eq!(q.options[1].description, "安静");
+        assert!(!serde_json::to_string(&ask).unwrap().contains("不外发"));
+
+        let result = |id: &str, error: bool| {
+            user(json!([{"type":"tool_result","tool_use_id":id,"is_error":error,"content":"红"}]))
+        };
+        let human = json!({"type":"attachment","attachment":{"type":"queued_command",
+            "commandMode":"prompt","origin":{"kind":"human"},"prompt":"先别管颜色"}});
+        for over in [
+            result("ask-1", false),
+            result("ask-1", true),
+            user(json!("先别管颜色")),
+            human.to_string(),
+            json!({"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"继续"}]}})
+                .to_string(),
+        ] {
+            let mut t = asked();
+            t.feed(&over);
+            assert_eq!(t.ask, None, "{over}");
+        }
+
+        let note = json!({"type":"user","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification><status>completed</status></task-notification>"}});
+        let peer =
+            json!({"type":"user","origin":{"kind":"peer"},"message":{"content":"子代理交回了"}});
+        let same = json!({"type":"assistant","message":{"id":"m1","content":[
+            {"type":"tool_use","name":"Read","id":"r","input":{}}]}});
+        for not_over in [
+            result("another", false),
+            note.to_string(),
+            peer.to_string(),
+            same.to_string(),
+        ] {
+            let mut t = asked();
+            t.feed(&not_over);
+            assert!(t.ask.is_some(), "{not_over}");
+        }
+    }
+
+    /// The whole office is one message to the page. A question padded with
+    /// long descriptions must not push every other task out of it, and what
+    /// goes first is what the owner can decide without.
+    #[test]
+    fn a_huge_ask_loses_its_descriptions_before_its_options() {
+        let option = |i: usize| {
+            json!({"label":format!("{i}{}", "选".repeat(400)),
+            "description":"述".repeat(900)})
+        };
+        let question = |_| {
+            json!({"header":"头","question":"题".repeat(2000),
+            "options":(0..9).map(option).collect::<Vec<_>>()})
+        };
+        let one = ask_of("a", &json!({"questions":[question(0)]})).unwrap();
+        assert_eq!(one.questions[0].options.len(), 6);
+        assert_eq!(one.questions[0].question.chars().count(), 1000);
+        assert_eq!(one.questions[0].options[0].label.chars().count(), 200);
+        assert_eq!(one.questions[0].options[0].description, "");
+        let all = ask_of(
+            "a",
+            &json!({"questions":(0..6).map(question).collect::<Vec<_>>()}),
+        )
+        .unwrap();
+        assert_eq!(all.questions.len(), 4);
+        assert!(all.questions.iter().all(|q| q.options.len() == 6));
+        assert!(serde_json::to_vec(&all).unwrap().len() <= ASK_BYTES);
+        assert_eq!(ask_of("a", &json!({"questions":[]})), None);
+    }
+
+    /// How a DSH turn ended is written once, after it. Kept into the next
+    /// turn, work in progress would read as done.
+    #[test]
+    fn a_dsh_turn_end_lasts_until_the_next_turn() {
+        let end = json!({"type":"agent-office","event":"turn_end","reason":"aborted",
+            "cause":"user"})
+        .to_string();
+        for next in [
+            user(json!("再来")),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"好"}]}})
+                .to_string(),
+        ] {
+            let mut t = Transcript::default();
+            t.feed(&end);
+            let seen = t.turn_end.clone().unwrap();
+            assert_eq!(
+                (seen.reason.as_str(), seen.cause.as_deref()),
+                ("aborted", Some("user"))
+            );
+            t.feed(&next);
+            assert_eq!(t.turn_end, None, "{next}");
+        }
     }
 
     /// Errors in a row are what an agent going round in circles looks like;

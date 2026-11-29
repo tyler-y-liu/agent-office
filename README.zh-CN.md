@@ -211,7 +211,7 @@ Cursor 派活把角色说明放在 prompt 里（Cursor 没有以 agent 身份开
 | `AGENT_OFFICE_THEME` | 主题：默认 `harbour`，另有 `paper`，以及 pixtuoid 自带的 `normal`、`cyberpunk`、`dracula`、`tokyo-night`、`catppuccin`、`gruvbox` |
 | `AGENT_OFFICE_UTC_OFFSET` | 天色、午饭、加班和节日用的时区，单位秒（默认 `28800`，香港） |
 | `AGENT_OFFICE_WEATHER=hko` | 窗外天气和风球跟香港天文台公开数据走（每 10 分钟请求一次，不发你的任何内容） |
-| `AGENT_OFFICE_SOCKET` | hook socket 路径（默认 `/tmp/agent-office-<uid>/agent-office.sock`） |
+| `AGENT_OFFICE_SOCKET` | hook socket 路径（默认 `/tmp/agent-office-<uid>/agent-office.sock`）。设置后，派活台账、操作日志、事件和快照也放到 socket 所在目录（默认 `~/.config/agent-office/state/`） |
 | `AGENT_OFFICE_DEBUG=<file>` | 把每次摘要结果追加写到这个文件 |
 
 ## 隐私

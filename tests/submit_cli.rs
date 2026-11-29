@@ -322,6 +322,16 @@ fn assert_fail(value: &serde_json::Value, host: &str) -> String {
     value["error"].as_str().unwrap().to_owned()
 }
 
+/// The page and Telegram see a question only as this kind of paragraph.
+fn assert_asks_in_text(prompt: &str) {
+    let rule = prompt
+        .find("以「问：」开头")
+        .expect("no rule for questions");
+    let again = prompt.find("同一段「问：」原样放在最后").unwrap();
+    let task = prompt.find(&format!("任务：{TASK}")).expect("no task");
+    assert!(rule < task && again < task, "{prompt}");
+}
+
 fn args_of(path: &Path) -> Vec<String> {
     let raw = std::fs::read(path).unwrap_or_default();
     raw.split(|byte| *byte == 0)
@@ -614,10 +624,14 @@ fn claude_submit_spawns_the_planned_args_and_prints_a_receipt() {
         args.iter().all(|arg| !arg.contains("claude://")),
         "{args:?}"
     );
-    assert!(
-        args.iter().any(|arg| arg.contains(TASK)),
-        "the task never reached claude: {args:?}"
+    // A native question waits for a click on the Mac. The tool list takes
+    // every word after it, so the prompt needs the `--`.
+    let n = args.len();
+    assert_eq!(
+        &args[n - 3..n - 1],
+        ["--disallowedTools=AskUserQuestion", "--"]
     );
+    assert_asks_in_text(&args[n - 1]);
     assert_ledger(&launch, "claude", &session_id, &launch.work);
 }
 
@@ -661,10 +675,7 @@ fn cursor_submit_spawns_the_planned_args_and_prints_a_receipt() {
         args.iter().all(|arg| !arg.contains("cursor://")),
         "{args:?}"
     );
-    assert!(
-        args.iter().any(|arg| arg.contains(TASK)),
-        "the task never reached cursor-agent: {args:?}"
-    );
+    assert_asks_in_text(args.last().unwrap());
     assert_ledger(&launch, "cursor", &session_id, &launch.work);
 }
 
@@ -763,7 +774,7 @@ fn dsh_submit_uses_the_bridge_and_prints_a_receipt() {
     );
     let prompt = request["prompt"].as_str().unwrap();
     assert!(prompt.contains("[office:backend]"), "{prompt}");
-    assert!(prompt.contains(TASK), "{prompt}");
+    assert_asks_in_text(prompt);
     assert!(!prompt.contains("claude://") && !prompt.contains("cursor://"));
     let value = one_json(&finished.stdout);
     let session_id = assert_ok(&value, "dsh", &launch.work);
@@ -881,4 +892,210 @@ fn answer_dsh(dsh_home: &Path, stop: &AtomicBool) -> Option<serde_json::Value> {
         std::thread::sleep(Duration::from_millis(15));
     }
     None
+}
+
+const OP: &str = "2e40b521-c145-48f3-a1fa-6ebe3a0d6d5c";
+
+fn with_op(mut cmd: Vec<String>, id: &str) -> Vec<String> {
+    cmd.splice(2..2, ["--op-id".to_owned(), id.to_owned()]);
+    cmd
+}
+
+fn launch_with(name: &str, claude: &str) -> Launch {
+    let launch = Launch::new(name);
+    let stub = launch.path.join("claude");
+    write_exe(&stub, claude);
+    let hits = claude_hits(&launch.home, &launch.path);
+    assert_eq!(hits.first(), Some(&stub), "not the stub: {hits:?}");
+    write_hooks(&launch.claude_config);
+    launch
+}
+
+/// The page times out while the agent starts, and asks again. Without the
+/// id, or with it taken for a part of the task, that starts a second agent
+/// in the same folder.
+#[test]
+fn the_same_operation_never_dispatches_twice() {
+    let launch = launch_with("op", CLAUDE_STUB);
+    let listener = listen(&launch);
+    let cmd = with_op(submit_cmd("claude", &launch.work), &OP.to_uppercase());
+    let first = launch.run(&cmd, FAST);
+    let line = one_json(&first.stdout);
+    let session_id = assert_ok(&line, "claude", &launch.work);
+    assert_eq!(
+        (
+            &line["op"],
+            &line["op_id"],
+            &line["task"],
+            &line["replayed"]
+        ),
+        (&"dispatch".into(), &OP.into(), &1.into(), &false.into())
+    );
+    assert!(
+        args_of(&launch.stub_args)
+            .iter()
+            .all(|a| !a.contains("op-id"))
+    );
+    assert_ledger(&launch, "claude", &session_id, &launch.work);
+
+    // Also when the office has gone since: it did start.
+    drop(listener);
+    let mut again = one_json(&launch.run(&cmd, FAST).stdout);
+    assert_eq!(again["replayed"], true);
+    again["replayed"] = false.into();
+    assert_eq!(again, line);
+    let mut other = cmd.clone();
+    *other.last_mut().unwrap() = "别的任务".into();
+    let other = launch.run(&other, FAST);
+    let refused = one_json(&other.stdout);
+    assert_fail(&refused, "claude");
+    assert_eq!(
+        (&refused["code"], &refused["retry"]),
+        (&"op_conflict".into(), &"never".into())
+    );
+    assert!(other.stderr.is_empty(), "{}", other.stderr);
+    assert_eq!(launch.invocations(), 1);
+}
+
+/// `new_op` makes the page offer to dispatch again, so it may only stand for
+/// what never started. A caller with no id is answered as it always was.
+#[test]
+fn a_failed_dispatch_says_if_it_may_be_sent_again() {
+    let ask = |launch: &Launch, dir: &Path| {
+        let plain = launch.run(&submit_cmd("claude", dir), Duration::from_secs(60));
+        let old = one_json(&plain.stdout);
+        assert_eq!(old.as_object().unwrap().len(), 5, "{old}");
+        let cmd = with_op(submit_cmd("claude", dir), OP);
+        let got = launch.run(&cmd, Duration::from_secs(60));
+        assert_eq!((got.status.code(), got.stderr.as_str()), (Some(1), ""));
+        let line = one_json(&got.stdout);
+        assert_fail(&line, "claude");
+        assert_eq!(
+            (&line["op"], &line["op_id"]),
+            (&"dispatch".into(), &OP.into())
+        );
+        let word = |key: &str| line[key].as_str().unwrap().to_owned();
+        (word("code"), word("retry"))
+    };
+    let want = |code: &str, retry: &str| (code.to_owned(), retry.to_owned());
+
+    let launch = launch_with("op-unsent", CLAUDE_SIGNED_OUT_STUB);
+    assert_eq!(ask(&launch, &launch.work), want("office_down", "new_op"));
+    let listener = listen(&launch);
+    let gone = launch.root.join("gone");
+    assert_eq!(ask(&launch, &gone), want("bad_request", "new_op"));
+    assert_eq!(ask(&launch, &launch.work), want("host_down", "new_op"));
+    assert_eq!(launch.invocations(), 0);
+    // None of these began, so the same id can still be used.
+    write_exe(&launch.path.join("claude"), CLAUDE_STUB);
+    let cmd = with_op(submit_cmd("claude", &launch.work), OP);
+    assert_ok(
+        &one_json(&launch.run(&cmd, FAST).stdout),
+        "claude",
+        &launch.work,
+    );
+    drop(listener);
+
+    let failing = CLAUDE_STUB.replace("echo invoked", "exit 3; echo invoked");
+    let launch = launch_with("op-failed", &failing);
+    let _listener = listen(&launch);
+    assert_eq!(ask(&launch, &launch.work), want("wake_failed", "check"));
+}
+
+/// A hung `claude` may have started the agent before it hung. The dispatch
+/// has to end, and must not say it can be tried again.
+#[test]
+fn a_hung_start_ends_as_unknown() {
+    let hung = CLAUDE_STUB.replace("for arg in", "exec /bin/sleep 60\nfor arg in");
+    let launch = launch_with("op-hung", &hung);
+    let _listener = listen(&launch);
+    let cmd = with_op(submit_cmd("claude", &launch.work), OP);
+    let line = one_json(&launch.run(&cmd, Duration::from_secs(50)).stdout);
+    let error = assert_fail(&line, "claude");
+    assert!(error.contains("别重派"), "{error}");
+    let unknown = (&"unknown".into(), &"check".into());
+    assert_eq!((&line["code"], &line["retry"]), unknown);
+    let again = one_json(&launch.run(&cmd, FAST).stdout);
+    assert_eq!((&again["code"], &again["retry"]), unknown);
+    assert_eq!(launch.invocations(), 1);
+}
+
+/// The agent runs, and only this answer can say where. With no id in it the
+/// session can be neither watched nor stopped, and a second one follows.
+#[test]
+fn a_dispatch_that_cannot_be_recorded_still_names_its_session() {
+    for id in [None, Some(OP)] {
+        // The ledger turns into a directory once the agent is started.
+        let stub = CLAUDE_STUB.replace(
+            "for arg in",
+            "/bin/mv \"$STUB_LEDGER\" \"$STUB_LEDGER.old\" 2>/dev/null; /bin/mkdir \"$STUB_LEDGER\"\nfor arg in",
+        );
+        let launch = Launch::new(&format!("op-ledger-{}", id.is_some()));
+        let stub = stub.replace("$STUB_LEDGER", &launch.ledger().display().to_string());
+        write_exe(&launch.path.join("claude"), &stub);
+        write_hooks(&launch.claude_config);
+        let _listener = listen(&launch);
+        let cmd = submit_cmd("claude", &launch.work);
+        let cmd = id.map_or(cmd.clone(), |id| with_op(cmd, id));
+        let got = launch.run(&cmd, FAST);
+        let line = one_json(&got.stdout);
+        assert_eq!(line["ok"], false, "{line}");
+        assert_eq!(line["session_id"], "1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab");
+        let error = line["error"].as_str().unwrap();
+        assert!(
+            error.contains("已经开工") && error.contains("不要重派"),
+            "{error}"
+        );
+        if id.is_some() {
+            assert_eq!(
+                (&line["code"], &line["retry"]),
+                (&"unknown".into(), &"check".into())
+            );
+        } else {
+            assert!(line.get("code").is_none(), "{line}");
+        }
+        assert_eq!(launch.invocations(), 1);
+    }
+}
+
+/// Killed while `claude --bg` runs, nobody knows if the agent started. The
+/// retry must find that out from a person, not by starting another.
+#[test]
+fn a_dispatch_that_died_halfway_is_never_run_again() {
+    let slow = CLAUDE_STUB.replace(
+        "for arg in",
+        "/bin/sleep 20 </dev/null >/dev/null 2>&1\nfor arg in",
+    );
+    let launch = launch_with("op-died", &slow);
+    let _listener = listen(&launch);
+    let cmd = with_op(submit_cmd("claude", &launch.work), OP);
+    let mut child = Command::new(office_bin())
+        .args(&cmd)
+        .env_clear()
+        .env("AGENT_OFFICE_SOCKET", &launch.socket)
+        .env("HOME", &launch.home)
+        .env("PATH", &launch.path)
+        .env("CLAUDE_CONFIG_DIR", &launch.claude_config)
+        .env("STUB_ARGS", &launch.stub_args)
+        .env("STUB_COUNT", &launch.stub_count)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while launch.invocations() == 0 {
+        assert!(start.elapsed() < FAST, "claude was never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    write_exe(&launch.path.join("claude"), CLAUDE_STUB);
+    let line = one_json(&launch.run(&cmd, FAST).stdout);
+    assert_eq!(
+        (&line["code"], &line["retry"]),
+        (&"unknown".into(), &"check".into()),
+        "{line}"
+    );
+    assert_eq!(launch.invocations(), 1);
 }

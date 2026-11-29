@@ -62,6 +62,20 @@ pub struct TaskView {
     pub written_at: Option<SystemTime>,
     /// Dispatched in a role with no task yet ([`Transcript::needs_task`]).
     pub needs_task: bool,
+    /// Its last reply ends on a `问：` paragraph, which needs no model to
+    /// tell: whoever dispatched it may have none set up.
+    pub asks: bool,
+    /// The AskUserQuestion it has not been answered.
+    pub ask: Option<crate::store::Ask>,
+    /// The model has not read its last reply yet.
+    pub summarizing: bool,
+}
+
+impl TaskView {
+    /// The model calls its last reply a question.
+    pub fn summary_asks(&self) -> bool {
+        self.outcome_summarized && self.outcome.as_deref().is_some_and(crate::i18n::is_ask)
+    }
 }
 
 /// Why an agent looks stuck.
@@ -623,10 +637,12 @@ async fn run(
             .iter()
             .map(|(id, e)| {
                 let long = stuck_limits().quiet_long_call;
-                (
-                    *id,
-                    view(e, quiet_counts(&scene, *id, SystemTime::now(), long), now),
-                )
+                let working = quiet_counts(&scene, *id, SystemTime::now(), long);
+                let mut view = view(e, working, now);
+                let read = e.outcome.as_ref().map(|(reply, _)| *reply);
+                view.summarizing =
+                    summarizer.is_some() && view.reply.is_some() && read != e.transcript.reply_id();
+                (*id, view)
             })
             .collect();
         views_tx.send_if_modified(|cur| {
@@ -818,10 +834,23 @@ fn role_of(e: &Entry) -> Option<crate::roles::Role> {
 
 fn view(e: &Entry, working: bool, now: Instant) -> TaskView {
     let t = &e.transcript;
+    let question = t
+        .reply_text
+        .as_deref()
+        .and_then(crate::claude_state::question_in)
+        .map(crate::text::one_line);
     // Equal words in a new turn cannot inherit the previous turn's outcome.
     let outcome = t.last_reply.as_ref().map(|r| match &e.outcome {
-        Some((of, line)) if Some(*of) == t.reply_id() => (line.clone(), true),
-        _ => (truncate_cells(r, SUMMARY_CELLS), false),
+        Some((of, line))
+            if Some(*of) == t.reply_id() && (question.is_none() || crate::i18n::is_ask(line)) =>
+        {
+            (line.clone(), true)
+        }
+        // What is asked, not how the reply that ends on it begins.
+        _ => (
+            truncate_cells(question.as_deref().unwrap_or(r), SUMMARY_CELLS),
+            false,
+        ),
     });
     let desc = e.sub.as_ref().and_then(|s| s.description.clone());
     // A line asked for an earlier prompt describes an earlier task: until the
@@ -863,6 +892,9 @@ fn view(e: &Entry, working: bool, now: Instant) -> TaskView {
         cheer: t.cheer,
         written_at: e.tail.modified,
         needs_task: t.needs_task,
+        asks: question.is_some(),
+        ask: t.ask.clone(),
+        summarizing: false,
     }
 }
 
@@ -1499,6 +1531,32 @@ mod tests {
         assert!(!v.outcome_summarized);
         e.transcript.last_reply = None;
         assert_eq!(view(&e, false, Instant::now()).outcome, None);
+    }
+
+    /// A remote task is told to end on `问：`, and whoever dispatched it may
+    /// have no model set up to find that. A model that sums the reply up as
+    /// done must not hide the question either.
+    #[test]
+    fn a_question_paragraph_is_the_outcome_with_or_without_a_summary() {
+        let mut e = entry();
+        let said = "查完了，两种都行。\n\n问：红还是蓝？\n1. 红\n2. 蓝";
+        let line = serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"text","text":said}]}});
+        e.transcript.feed(&line.to_string());
+        let asks = |e: &Entry| {
+            let v = view(e, false, Instant::now());
+            (v.asks, v.outcome.unwrap())
+        };
+        let raw = (true, "问：红还是蓝？ 1. 红 2. 蓝".to_owned());
+        assert_eq!(asks(&e), raw);
+        let reply = e.transcript.reply_id().unwrap();
+        e.outcome = Some((reply, "查完了两种方案".into()));
+        assert_eq!(asks(&e), raw);
+        e.outcome = Some((reply, "问：选红还是选蓝".into()));
+        assert_eq!(asks(&e), (true, "问：选红还是选蓝".into()));
+        e.transcript
+            .feed(&serde_json::json!({"type":"user","message":{"content":"红"}}).to_string());
+        assert!(!view(&e, false, Instant::now()).asks);
     }
 
     /// The user moved on and the gateway failed: the card must say what the
