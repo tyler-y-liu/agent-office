@@ -1,11 +1,12 @@
-import test from 'node:test';
+import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, readFileSync, existsSync, statSync, symlinkSync, rmSync, utimesSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 
 // Before the bridge loads, so that a default path can only name something in
 // here: an old installed agent-office opens its window and clears its events
@@ -13,6 +14,40 @@ import { execFileSync } from 'node:child_process';
 const HOME = mkdtempSync(join(tmpdir(), 'ao-home-'));
 for (const k of Object.keys(process.env)) if (/^(AGENT_OFFICE_|DSH_HOME$|CLAUDE_CONFIG_DIR$)/.test(k)) delete process.env[k];
 Object.assign(process.env, { HOME, AGENT_OFFICE_SOCKET: join(HOME, 'office.sock') });
+// `git commit` may leave maintenance running in a folder about to be removed.
+Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'maintenance.auto', GIT_CONFIG_VALUE_0: 'false' });
+
+// Each test's folders go when it ends, also when it fails: they otherwise
+// pile up with every run. Only the very paths made here, never a pattern,
+// which could match another run's. A test that fails half way can leave a
+// request that starts the stand-in later, so first every request is answered
+// and every process the bridge started, known by its handle, has exited. One
+// still there after ten seconds is killed; if that does not help, its folders
+// stay and the test fails.
+const made = [];
+const tmpDir = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); made.push(d); return d; };
+const children = new Set();
+const requests = new Set();
+for (const name of ['spawn', 'execFile']) {
+  const real = childProcess[name];
+  childProcess[name] = (...args) => {
+    const child = real(...args);
+    if (child.pid) { children.add(child); child.once('exit', () => children.delete(child)); }
+    return child;
+  };
+}
+syncBuiltinESMExports(); // before the bridge loads, so that it gets these
+async function clean() {
+  for (let i = 0; children.size || requests.size; i++) {
+    if (i >= 1500) throw new Error(`still busy: ${children.size} processes, ${requests.size} requests; kept ${made.join(', ')}`);
+    if (i >= 1000) for (const child of children) child.kill('SIGKILL');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  while (made.length) { rmSync(made.at(-1), { recursive: true, force: true }); made.pop(); }
+}
+afterEach(clean);
+after(async () => { await clean(); rmSync(HOME, { recursive: true, force: true }); });
+
 const { checkDispatch, checkTask, allowedDir, readLedger, parseArchived, recentRows, pickSnapshot, stateMessage, STATE_BYTES, respond, startBridge, Refusal, hideOther, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, once, within, transcriptReply, readTranscript, transcriptStats, handle, transcriptRev, TRANSCRIPT_FORMAT } = await import('./bridge.mjs');
 
 const dirs = [{ path: '/code/app', name: 'app' }];
@@ -87,7 +122,7 @@ chmodSync(FAKE_BIN, 0o755);
 // excluded `ro`, a folder outside the root, and the stand-in binary.
 function office(plan = {}) {
   if (!plan.query) OP1 = randomUUID();
-  const top = realpathSync(mkdtempSync(join(tmpdir(), 'ao-ops-')));
+  const top = realpathSync(tmpDir('ao-ops-'));
   const at = (...p) => join(top, ...p);
   for (const d of ['root/app', 'root/ro', 'outside', 'bin', 'state']) mkdirSync(at(d), { recursive: true });
   execFileSync('git', ['-C', at('root/app'), 'init', '-q']);
@@ -104,7 +139,13 @@ function office(plan = {}) {
     effects: () => (existsSync(at('bin/effects')) ? readFileSync(at('bin/effects'), 'utf8').trim().split('\n') : []),
   };
   o.ctx = { cfg, state: () => o.live, ledger: () => readLedger(cfg.stateDirs) };
-  o.ask = (op, args, bridge = respond) => bridge({ type: 'req', id: 'r1', op, args }, o.ctx);
+  o.ask = (op, args, bridge = respond) => {
+    const answer = bridge({ type: 'req', id: 'r1', op, args }, o.ctx);
+    requests.add(answer);
+    const done = () => requests.delete(answer);
+    answer.then(done, done);
+    return answer;
+  };
   return o;
 }
 const NEW_OPS = ['redirect', 'stop', 'finish', 'unarchive', 'cancel'];
@@ -1057,7 +1098,7 @@ const noisySession = (n) => jsonl(Array.from({ length: n }, (_, i) => [
   { type: 'user', message: { content: [{ type: 'tool_result', content: 'o'.repeat(4000) }] } },
 ]).flat()) + '\n';
 
-const tmpFile = (text) => { const f = join(mkdtempSync(join(tmpdir(), 'ao-tr-')), 's.jsonl'); writeFileSync(f, text); return f; };
+const tmpFile = (text) => { const f = join(tmpDir('ao-tr-'), 's.jsonl'); writeFileSync(f, text); return f; };
 const bytesRead = (fn) => { const b = transcriptStats.bytes; const r = fn(); return [r, transcriptStats.bytes - b]; };
 
 test('a long file is read backwards only as far as the chat needs', () => {
@@ -1181,7 +1222,7 @@ test('a truncated reply says why', () => {
 test('a poll of an unchanged session gets no messages back', async () => {
   // The page polls every 4 s; a full reply each time is up to 900 KB, about
   // 13 MB a minute on a phone's network for a chat that did not change.
-  const base = mkdtempSync(join(tmpdir(), 'ao-rev-'));
+  const base = tmpDir('ao-rev-');
   mkdirSync(join(base, 'projects', '-code-app'), { recursive: true });
   const f = join(base, 'projects', '-code-app', 'ab-12.jsonl');
   writeFileSync(f, jsonl([{ type: 'user', message: { content: '你好' } }]) + '\n');
@@ -1208,7 +1249,7 @@ test('a poll of an unchanged session gets no messages back', async () => {
 });
 
 test('repositories and their worktrees are offered, other folders are not', () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ao-dirs-')));
+  const root = realpathSync(tmpDir('ao-dirs-'));
   const repo = join(root, 'app');
   mkdirSync(repo);
   execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'main']);
@@ -1228,7 +1269,7 @@ test('repositories and their worktrees are offered, other folders are not', () =
 test('repositories a few levels down are found, named by their path, excluded ones left out', async () => {
   // With all of ~/code as the root, work repos sit at work/x and work/team/x;
   // a read-only checkout listed in the exclusions must not be offered.
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ao-deep-')));
+  const root = realpathSync(tmpDir('ao-deep-'));
   const mk = (rel) => { const d = join(root, rel); mkdirSync(d, { recursive: true }); execFileSync('git', ['-C', d, 'init', '-q']); return d; };
   mk('personal/app');
   mk('work/team/api');
@@ -1248,7 +1289,7 @@ test('worktree list is read branch by branch, bare entries kept apart', () => {
 });
 
 test('a transcript is looked up by a session id only, never a path', () => {
-  const base = mkdtempSync(join(tmpdir(), 'ao-proj-'));
+  const base = tmpDir('ao-proj-');
   mkdirSync(join(base, '-code-app'));
   writeFileSync(join(base, '-code-app', 'ab-12.jsonl'), '');
   assert.equal(findTranscript('ab-12', base), join(base, '-code-app', 'ab-12.jsonl'));
@@ -1276,7 +1317,7 @@ test('a retried call with the same client id runs once', async () => {
 });
 
 test('config comes from the env file when the environment has none', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ao-cfg-'));
+  const dir = tmpDir('ao-cfg-');
   const f = join(dir, 'remote.env');
   writeFileSync(f, 'AGENT_OFFICE_REMOTE_URL=wss://x/office-bridge\nAGENT_OFFICE_REMOTE_TOKEN="t0k"\nAGENT_OFFICE_REMOTE_ROOTS=/a:/b\n');
   const c = loadConfig({}, f);
@@ -1305,21 +1346,21 @@ test('state is looked for where the office keeps it, and in /tmp only when the s
 test('rows only in the old place are kept, and the new place wins', () => {
   // A dispatch started before the upgrade finishes after the import and
   // writes to /tmp. Until it is imported, its task must not be lost.
-  const dirs = ['new', 'old'].map(() => mkdtempSync(join(tmpdir(), 'ao-led-')));
+  const dirs = ['new', 'old'].map(() => tmpDir('ao-led-'));
   assert.deepEqual(readLedger(dirs), [], 'no file yet is an empty ledger');
   writeFileSync(join(dirs[0], 'dispatched.jsonl'), '{"session_id":"a","dir":"/new"}\nnot json\nnull\n{"session_id":"b"}\n');
   writeFileSync(join(dirs[1], 'dispatched.jsonl'), '{"session_id":"a","dir":"/old"}\n{"session_id":"late"}\n{"session_id":"half');
   assert.deepEqual(readLedger(dirs).map((r) => r.session_id), ['late', 'b', 'a'], 'newest first');
   assert.equal(readLedger(dirs)[2].dir, '/new');
   // Unreadable is not empty: that would say every task is gone.
-  const broken = mkdtempSync(join(tmpdir(), 'ao-led-'));
+  const broken = tmpDir('ao-led-');
   mkdirSync(join(broken, 'dispatched.jsonl'));
   assert.throws(() => readLedger([broken]));
 });
 
 test('the snapshot of whichever office wrote last is the one used', () => {
   // During the upgrade, the old window may still be writing to /tmp.
-  const dirs = [0, 1].map(() => mkdtempSync(join(tmpdir(), 'ao-snap-')));
+  const dirs = [0, 1].map(() => tmpDir('ao-snap-'));
   assert.equal(pickSnapshot(dirs), null);
   const files = dirs.map((d) => join(d, 'remote-state.json'));
   files.forEach((f, i) => { writeFileSync(f, '{}'); utimesSync(f, 1000 + i, 1000 + i); });

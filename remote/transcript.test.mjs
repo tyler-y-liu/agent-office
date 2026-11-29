@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, utimesSync, rmSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,17 @@ import { readTranscript, transcriptReply, transcriptStats, TRANSCRIPT_FORMAT, ha
 // here shows replies twice, loses them, or folds tool runs wrongly, and only
 // in long-running sessions, where nobody re-opens the chat to notice.
 
-const tmpFile = (text) => { const f = join(mkdtempSync(join(tmpdir(), 'ao-inc-')), 's.jsonl'); writeFileSync(f, text); return f; };
+// Each test's folders go when it ends, also when it fails: thousands a run
+// otherwise fill the disk. Only the very paths made here, never a pattern,
+// which could match another run's. One that will not go stays listed, for
+// the next try.
+const made = [];
+const tmpDir = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); made.push(d); return d; };
+const clean = () => { while (made.length) { rmSync(made.at(-1), { recursive: true, force: true }); made.pop(); } };
+afterEach(clean);
+after(clean);
+
+const tmpFile = (text) => { const f = join(tmpDir('ao-inc-'), 's.jsonl'); writeFileSync(f, text); return f; };
 const fresh = (text, opts) => readTranscript(tmpFile(text), opts);
 
 // A small deterministic PRNG so a failure reproduces.
@@ -323,7 +333,7 @@ test('a huge attachment of another kind is not read a second time', () => {
 
 // ── DSH, and what may be read ──────────────────────────────────────────────
 function office() {
-  const top = realpathSync(mkdtempSync(join(tmpdir(), 'ao-dsh-')));
+  const top = realpathSync(tmpDir('ao-dsh-'));
   for (const d of ['root/app', 'outside', 'dsh/agent-office/transcripts', 'new', 'old']) mkdirSync(join(top, d), { recursive: true });
   const o = { at: (...p) => join(top, ...p), agents: [], rows: [] };
   o.ctx = { cfg: { roots: [o.at('root')], exclude: [], stateDirs: [o.at('new'), o.at('old')], dshHome: o.at('dsh') }, state: () => ({ agents: o.agents }), ledger: () => o.rows };
