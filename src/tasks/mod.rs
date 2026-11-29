@@ -9,8 +9,9 @@ pub mod memo;
 pub mod trigger;
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use pixtuoid_core::state::ActivityState;
@@ -329,13 +330,54 @@ impl Locator {
 
 /// Every transcript under `projects/`, keyed as pixtuoid keys agents:
 /// `<session>.jsonl` and `<session>/subagents/agent-<id>.jsonl` by stem.
-/// Directory reads only, no per-file stat: there are thousands.
+/// Directory reads only, no per-file stat: there are thousands. A few have
+/// one name in two projects, and those are looked into. Which of them is the
+/// one may not be told, and then none is shown rather than the wrong one.
 fn scan(root: &Path) -> HashMap<AgentId, PathBuf> {
-    let mut out = HashMap::new();
+    static REPORTED: Mutex<Option<HashMap<AgentId, String>>> = Mutex::new(None);
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (found, errors) = pick_all(|| list(root), crate::claude_cli::pick_transcript);
+    let before = reported.replace(errors).unwrap_or_default();
+    for (id, e) in reported.iter().flatten() {
+        if before.get(id) != Some(e) {
+            eprintln!("agent-office: 找对话记录失败：{e}");
+        }
+    }
+    found
+}
+
+/// One for each id out of what `list` finds, and why not for those without.
+fn pick_all(
+    list: impl Fn() -> HashMap<AgentId, Vec<PathBuf>>,
+    pick: impl Fn(&[PathBuf]) -> io::Result<Option<PathBuf>>,
+) -> (HashMap<AgentId, PathBuf>, HashMap<AgentId, String>) {
+    let (mut out, mut errors) = (HashMap::new(), HashMap::new());
+    let mut again = None;
+    for (id, mut paths) in list() {
+        let mut picked = match paths.len() {
+            1 => Ok(paths.pop()),
+            _ => pick(&paths),
+        };
+        // One that was listed can be gone again: look once more.
+        if matches!(&picked, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            let now = again.get_or_insert_with(&list);
+            picked = pick(now.get(&id).map_or(&[], Vec::as_slice));
+        }
+        match picked {
+            Ok(path) => out.extend(path.map(|p| (id, p))),
+            Err(e) => drop(errors.insert(id, e.to_string())),
+        }
+    }
+    (out, errors)
+}
+
+fn list(root: &Path) -> HashMap<AgentId, Vec<PathBuf>> {
+    let mut out: HashMap<AgentId, Vec<PathBuf>> = HashMap::new();
     let mut add = |p: PathBuf| {
         if p.extension().is_some_and(|e| e == "jsonl") {
             let stem = pixtuoid_core::source::claude_code::cc_id_from_path(&p);
-            out.insert(AgentId::from_parts(CC_SOURCE, &stem), p);
+            let id = AgentId::from_parts(CC_SOURCE, &stem);
+            out.entry(id).or_default().push(p);
         }
     };
     let Ok(projects) = std::fs::read_dir(root) else {
@@ -1141,6 +1183,71 @@ mod tests {
         assert!(!log.exists(), "a month quiet goes");
         assert!(other.exists(), "not a task log");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Moving between worktrees can leave a second file of one session with
+    /// only closing records. Which of the two was read depended on the order
+    /// the folders came in. When both have a conversation neither may be
+    /// guessed: the panel would tell of the wrong one.
+    #[test]
+    fn a_session_with_two_files_is_read_from_the_one_with_the_conversation() {
+        let root = std::env::temp_dir().join(format!("ao-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |dir: &str, sid: &str, line: &str| {
+            let path = root.join(dir).join(format!("{sid}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            path
+        };
+        let talk = r#"{"type":"user","message":{"role":"user","content":"hi"}}"#;
+        let closing = r#"{"type":"last-prompt"}"#;
+        // Either way round, whichever folder comes first.
+        let first = put("a", "first", talk);
+        put("b", "first", closing);
+        put("a", "last", closing);
+        let last = put("b", "last", talk);
+        put("a", "both", talk);
+        put("b", "both", talk);
+        put("a", "neither", closing);
+        put("b", "neither", closing);
+        let alone = put("a", "alone", closing);
+        let found = scan(&root);
+        let of = |sid: &str| found.get(&AgentId::from_parts(CC_SOURCE, sid));
+        assert_eq!(of("first"), Some(&first));
+        assert_eq!(of("last"), Some(&last));
+        assert_eq!(of("both"), None);
+        assert_eq!(of("neither"), None);
+        assert_eq!(of("alone"), Some(&alone), "nothing to mistake it for");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// One of two files is gone by the time it is looked into: the folders
+    /// are read once more for all of those. What is still not certain then is
+    /// left out, with the reason.
+    #[test]
+    fn a_file_that_goes_while_it_is_looked_into_is_looked_for_once_more() {
+        let id = |sid: &str| AgentId::from_parts(CC_SOURCE, sid);
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let lists = std::cell::Cell::new(0);
+        let list = || {
+            lists.set(lists.get() + 1);
+            let moved = if lists.get() == 1 { "gone" } else { "moved" };
+            HashMap::from([
+                (id("moved"), paths(&["old", moved])),
+                (id("unsteady"), paths(&["old", "gone"])),
+                (id("alone"), paths(&["gone"])),
+            ])
+        };
+        let pick = |found: &[PathBuf]| match found {
+            [_, p] if p == Path::new("gone") => Err(io::ErrorKind::NotFound.into()),
+            found => Ok(found.last().cloned()),
+        };
+        let (found, errors) = pick_all(list, pick);
+        assert_eq!(lists.get(), 2);
+        assert_eq!(found.get(&id("moved")), Some(&PathBuf::from("moved")));
+        assert_eq!(found.get(&id("alone")), Some(&PathBuf::from("gone")));
+        assert!(!found.contains_key(&id("unsteady")));
+        assert_eq!(errors.keys().collect::<Vec<_>>(), [&id("unsteady")]);
     }
 
     static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

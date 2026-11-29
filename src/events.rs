@@ -42,6 +42,8 @@ const QUESTION: &str = "question:";
 const DONE: &str = "done:";
 /// Marks the key of a reply that only its host says needs someone.
 const ATTENTION: &str = "attention:";
+/// Marks the key of a reply that may not be its turn's last word.
+const UNSURE: &str = "unsure:";
 const QUEUE_FAILED: &str = "queue:";
 const SAY_FAILED: &str = "say:";
 
@@ -92,7 +94,9 @@ impl OfficeEvent {
 }
 
 /// What a task is doing. `key` is what makes two of them the same: wording
-/// that changes by itself, such as a clock, must not be in it.
+/// that changes by itself, such as a clock, must not be in it. It is of the
+/// whole reply, and `text` is no more of that than is ever told: a reply can
+/// be megabytes, and this is kept and compared every second.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "lowercase")]
 pub enum Phase {
@@ -124,7 +128,7 @@ impl Phase {
         Self::Waiting {
             key: format!("{QUESTION}{id}"),
             wait: WaitKind::Reply,
-            text: text.to_owned(),
+            text: cut(text, TEXT_UNITS),
             ask: None,
         }
     }
@@ -135,7 +139,18 @@ impl Phase {
         Self::Waiting {
             key: format!("{ATTENTION}{id}"),
             wait: WaitKind::Reply,
-            text: text.to_owned(),
+            text: cut(text, TEXT_UNITS),
+            ask: None,
+        }
+    }
+
+    /// It may have more to say, and nothing will tell. `id` is its last
+    /// reply's fingerprint. Told, that reply is not told again as a result.
+    pub fn unsure(id: &str, text: &str) -> Self {
+        Self::Waiting {
+            key: format!("{UNSURE}{id}"),
+            wait: WaitKind::Reply,
+            text: cut(text, TEXT_UNITS),
             ask: None,
         }
     }
@@ -147,7 +162,7 @@ impl Phase {
             key: format!("{DONE}{id}"),
             outcome: Outcome::Done,
             by: None,
-            text: text.to_owned(),
+            text: cut_start(text, TEXT_UNITS),
         }
     }
 
@@ -156,7 +171,7 @@ impl Phase {
             key: "stopped".into(),
             outcome: Outcome::Stopped,
             by: Some(by),
-            text: text.to_owned(),
+            text: cut_start(text, TEXT_UNITS),
         }
     }
 
@@ -165,7 +180,7 @@ impl Phase {
             key: "failed".into(),
             outcome: Outcome::Failed,
             by: None,
-            text: text.trim_end().to_owned(),
+            text: cut_start(text.trim_end(), TEXT_UNITS),
         }
     }
 
@@ -276,6 +291,11 @@ pub struct Tracked {
     /// again after a restart, since nobody saw it meanwhile.
     #[serde(skip)]
     held: Option<(Phase, u64)>,
+    /// It waits or has ended, has for long enough, and whatever there was to
+    /// tell of that is told. Sending it a message before then starts another
+    /// turn, and what this one came to is never told.
+    #[serde(skip)]
+    pub settled: bool,
 }
 
 impl Tracked {
@@ -402,6 +422,11 @@ impl Tracked {
             Phase::Finished { key, text, .. } => key
                 .strip_prefix(DONE)
                 .map(|id| Phase::question(id, text))
+                // Its start was kept then, and only its end is here.
+                .map(|asked| match self.phase.same_as(&asked) {
+                    true => self.phase.clone(),
+                    false => asked,
+                })
                 .filter(|asked| {
                     asked
                         .told_as()
@@ -421,6 +446,22 @@ impl Tracked {
             _ => None,
         };
         told.unwrap_or_else(|| obs.phase.clone())
+    }
+
+    /// Whether turn `turn_key` was told for the reply or question `id`, in
+    /// whichever way it was seen then.
+    pub fn heard(&self, turn_key: Option<&str>, id: &str) -> bool {
+        let of = |m: &Mark| m.key.split_once(':').is_some_and(|(_, had)| had == id);
+        self.turn_key.as_deref() == turn_key && self.marks.iter().any(of)
+    }
+
+    /// Whether the turn `turn_key` was last known to have been stopped, or to
+    /// have crashed: whatever it had said by then is not what it came to.
+    pub fn cut_off(&self, turn_key: Option<&str>) -> bool {
+        let Phase::Finished { outcome, .. } = &self.phase else {
+            return false;
+        };
+        self.turn_key.as_deref() == turn_key && *outcome != Outcome::Done
     }
 
     fn was_told(&self, kind: Kind, key: &str) -> bool {
@@ -453,7 +494,7 @@ impl Tracked {
 /// within one turn.
 fn again_after(kind: Kind, key: &str) -> Option<u64> {
     match kind {
-        Kind::Waiting if key.starts_with(QUESTION) => None,
+        Kind::Waiting if key.starts_with(QUESTION) || key.starts_with(UNSURE) => None,
         Kind::Result if key.starts_with(DONE) => None,
         Kind::Waiting | Kind::Result => Some(AGAIN_AFTER),
         Kind::Stuck => Some(STUCK_AGAIN_AFTER),
@@ -468,6 +509,7 @@ pub fn advance(
     obs: &Observation,
     now: u64,
 ) -> Vec<OfficeEvent> {
+    old.settled = false;
     if !old.enter_turn(obs.turn_key.as_deref()) {
         old.held = None;
         return Vec::new();
@@ -508,8 +550,10 @@ pub fn advance(
     };
     let mut news = false;
     if let Some((kind, key)) = told_as {
+        let unsure = key.strip_prefix(DONE).map(|id| format!("{UNSURE}{id}"));
+        let unsure = unsure.is_some_and(|key| old.was_told(Kind::Waiting, &key));
         news = match old.find(kind, key) {
-            None => true,
+            None => !unsure,
             Some(mark) => {
                 let again = again_after(kind, key)
                     .zip(mark.left)
@@ -524,6 +568,7 @@ pub fn advance(
     if now.saturating_sub(began) < after {
         return Vec::new();
     }
+    old.settled = told_as.is_some();
     let was_so = old
         .baseline
         .take()
@@ -726,10 +771,15 @@ pub struct Log {
     saved: Saved,
     /// `saved` as it is on disk, and the messages whose texts are in it.
     written: String,
+    /// It may not be what `written` is.
+    unwritten: bool,
     written_texts: HashSet<String>,
     ids: HashSet<String>,
     /// A write failed part way, so the files have to be read again.
     broken: bool,
+    /// How often the state was put together.
+    #[cfg(test)]
+    wrote: usize,
 }
 
 impl Log {
@@ -800,11 +850,14 @@ impl Log {
         Ok(Self {
             events,
             state,
+            unwritten: true,
             written_texts: HashSet::new(),
             saved,
             written,
             ids,
             broken: false,
+            #[cfg(test)]
+            wrote: 0,
         })
     }
 
@@ -867,20 +920,36 @@ impl Log {
             return Err(e);
         }
         self.ids.extend(fresh.into_iter().map(|e| e.id));
-        self.saved = next;
+        if next != self.saved {
+            self.saved = next;
+            self.unwritten = true;
+        }
+        if self.unwritten {
+            self.write_state()?;
+        }
+        self.written_texts = self.saved.queued.keys().cloned().collect();
+        Ok(())
+    }
+
+    fn write_state(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.wrote += 1;
+        }
         let body = serde_json::to_string(&self.saved).map_err(io::Error::other)?;
         if body != self.written {
             let tmp = self.state.with_extension("json.tmp");
             crate::atomic::write_private(&self.state, &tmp, body.as_bytes())?;
             self.written = body;
         }
-        self.written_texts = self.saved.queued.keys().cloned().collect();
+        self.unwritten = false;
         Ok(())
     }
 
-    /// Whether the text of the queued message `op_id` is on disk here. It has
-    /// to be before that is sent: its own file goes as it ends, and what did
-    /// not arrive has to be quoted, if need be by the next window.
+    /// Whether the last step got all of it to disk, the text of the queued
+    /// message `op_id` too. It has to be before that is sent: its own file
+    /// goes as it ends, and what did not arrive has to be quoted, if need be
+    /// by the next window.
     pub fn has_text(&self, op_id: &str) -> bool {
         self.written_texts.contains(op_id)
     }
@@ -1783,6 +1852,72 @@ mod tests {
             assert!(text.contains("look at the session and its latest messages"));
             assert!(!text.contains("newer"), "{text}");
         });
+    }
+
+    /// A reply can be megabytes. Kept whole it was copied and written out
+    /// every second for as long as the task was there. What tells two apart is
+    /// still all of it: these differ only in what is cut.
+    #[test]
+    fn a_huge_reply_is_kept_short_and_still_told_from_another() {
+        let mut w = Window::new("huge");
+        let reply = |mark: &str| {
+            format!(
+                "开头{}{mark}{}结论",
+                "长".repeat(400_000),
+                "长".repeat(400_000)
+            )
+        };
+        let [a, b] = ["甲", "乙"].map(|m| reply(m));
+        let key = |text: &str| crate::claude_state::Text::new(text).key;
+        w.hold(&at(1, Phase::done(&key(&a), &a)), 10);
+        w.hold(&at(1, Phase::done(&key(&b), &b)), 10);
+        w.hold(&at(1, Phase::question(&key(&a), &a)), 10);
+        w.hold(&at(1, Phase::attention(&key(&b), &b)), 10);
+        let told = w.events();
+        assert_eq!(told.len(), 4, "each is another one");
+        assert!(told.iter().all(|e| units(&e.text) <= TEXT_UNITS));
+        assert!(told[0].text.starts_with('…') && told[0].text.ends_with("结论"));
+        assert!(told[2].text.starts_with("开头") && told[2].text.ends_with('…'));
+        for phase in [
+            Phase::done("k", &a),
+            Phase::question("k", &a),
+            Phase::attention("k", &a),
+            Phase::stopped(StoppedBy::Local, &a),
+            Phase::failed(&a),
+        ] {
+            assert!(units(phase.text()) <= TEXT_UNITS, "{:?}", phase.told_as());
+        }
+        let state = w.dir.join("watch-state.json");
+        assert!(std::fs::metadata(&state).unwrap().len() < 20_000);
+        // Nothing new: it is not even put together again.
+        let wrote = w.log.wrote;
+        w.hold(&at(1, Phase::attention(&key(&b), &b)), 60);
+        assert_eq!(w.log.wrote, wrote);
+        // A write that failed is still tried again, with nothing new since.
+        let tmp = w.dir.join("watch-state.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let look = Look {
+            row: row(),
+            obs: at(2, Phase::Working),
+            failures: Vec::new(),
+            queued: BTreeMap::new(),
+        };
+        assert!(
+            w.log
+                .step(std::slice::from_ref(&look), w.now * 1000)
+                .is_err()
+        );
+        assert!(
+            w.log
+                .step(std::slice::from_ref(&look), w.now * 1000)
+                .is_err()
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        w.log
+            .step(std::slice::from_ref(&look), w.now * 1000)
+            .unwrap();
+        w.restart();
+        assert_eq!(w.log.tracked("sid").unwrap().turn, 2);
     }
 
     /// A long report ends with what it came to, a question starts with what

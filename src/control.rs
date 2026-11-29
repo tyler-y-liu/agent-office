@@ -9,7 +9,7 @@ use pixtuoid_core::source::pid_start_marker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::claude_cli::{self, Field, RunError, Session};
+use crate::claude_cli::{self, Field, Lineage, RunError, Session};
 use crate::claude_state::{self, Known, Takes, Text, Turn};
 use crate::dsh_bridge::{ControlError, ControlOp, ControlRequest, ControlResult};
 use crate::roles::Role;
@@ -169,7 +169,7 @@ pub struct Final {
 /// The line an operation answers with. Built by [`Receipt::success`],
 /// [`Receipt::queued`] and [`Receipt::failure`], which give each outcome its
 /// own fields.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Receipt {
     pub ok: bool,
     pub op: &'static str,
@@ -232,15 +232,8 @@ impl Receipt {
             copy: Some(false),
             replayed: Some(false),
             interrupted: Some(interrupted),
-            code: None,
-            error: None,
-            retry: None,
-            queued: None,
-            blocked_by: None,
-            queue_cancelled: None,
-            other: None,
-            sent: None,
             final_state: Some(final_state),
+            ..Self::default()
         }
     }
 
@@ -292,20 +285,22 @@ impl Receipt {
             op_id: op_id.map(str::to_owned),
             task: row.map(|r| r.task_ref),
             session_id: row.map(|r| r.session_id.clone()),
-            host: None,
-            copy: None,
-            replayed: None,
-            interrupted: None,
             code: Some(code),
             error: Some(error.into()),
             retry: Some(code.retry()),
-            queued: None,
-            blocked_by: None,
-            queue_cancelled: None,
-            other: None,
-            sent: None,
-            final_state: None,
+            ..Self::default()
         }
+    }
+
+    /// The last thing done to a receipt, before it is recorded or printed:
+    /// what got there, or may have, is never offered for sending again.
+    fn settled(mut self) -> Self {
+        self.retry = match (self.sent, self.retry) {
+            (Some(Some(true)), Some(Retry::NewOp | Retry::SameOp))
+            | (Some(None), Some(Retry::NewOp)) => Some(Retry::Check),
+            (_, retry) => retry,
+        };
+        self
     }
 }
 
@@ -323,6 +318,7 @@ struct Request {
     /// Send even though old subagents may start again. Never with `queue`:
     /// that consent is for now, not for whenever the message gets its turn.
     allow_resume: bool,
+    expect_turn: Option<u64>,
     /// The queued operation a `cancel` is for.
     target: Option<String>,
     /// The host and folder an older bridge names along with the session.
@@ -331,7 +327,7 @@ struct Request {
 }
 
 /// What every command here takes: options, then words after `--`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Options<'a> {
     op_id: Option<&'a str>,
     task: Option<&'a str>,
@@ -339,6 +335,7 @@ struct Options<'a> {
     host: Option<&'a str>,
     session: Option<&'a str>,
     dir: Option<&'a str>,
+    expect_turn: Option<&'a str>,
     queue: bool,
     allow_resume: bool,
     all: bool,
@@ -374,6 +371,9 @@ fn parse_options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
             "--dir" if o.dir.is_none() => {
                 o.dir = Some(it.next().ok_or("--dir 后面要有目录")?);
             }
+            "--expect-turn" if o.expect_turn.is_none() => {
+                o.expect_turn = Some(it.next().ok_or("--expect-turn 后面要有轮次")?);
+            }
             "--queue" if !o.queue => o.queue = true,
             "--allow-resume" if !o.allow_resume => o.allow_resume = true,
             "--all" if !o.all => o.all = true,
@@ -386,7 +386,7 @@ fn parse_options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
 
 /// The id a failed request is answered under, so its caller can match the
 /// two even when the rest of the request is wrong.
-fn named_op_id(args: &[&str]) -> Option<String> {
+pub(crate) fn named_op_id(args: &[&str]) -> Option<String> {
     args.iter()
         .take_while(|a| **a != "--")
         .skip_while(|a| **a != "--op-id")
@@ -409,6 +409,16 @@ fn parse_request(kind: OpKind, args: &[&str]) -> Result<Request, String> {
     if o.allow_resume && o.queue {
         return Err("--allow-resume 不能和 --queue 一起用：排队的消息不能恢复旧的子代理".into());
     }
+    let expect_turn = match o.expect_turn {
+        None => None,
+        Some(_) if !speaks(kind) => {
+            return Err("只有 say 和 redirect 能带 --expect-turn".into());
+        }
+        Some(n) => match n.parse() {
+            Ok(turn) if turn > 0 && n.bytes().all(|b| b.is_ascii_digit()) => Some(turn),
+            _ => return Err(format!("--expect-turn 不是正整数：{n}")),
+        },
+    };
     let target = match o.target {
         Some(id) if kind == OpKind::Cancel && is_uuid(id) => Some(id.to_ascii_lowercase()),
         None if kind != OpKind::Cancel => None,
@@ -449,6 +459,7 @@ fn parse_request(kind: OpKind, args: &[&str]) -> Result<Request, String> {
         text,
         queue: o.queue,
         allow_resume: o.allow_resume,
+        expect_turn,
         target,
         from,
     })
@@ -519,7 +530,7 @@ pub fn cli(cmd: &str, args: &[&str]) -> anyhow::Result<i32> {
         }
     };
     let ok = receipt.ok;
-    let line = serde_json::to_value(receipt)?;
+    let line = serde_json::to_value(receipt.settled())?;
     finish(if ok { Ok(line) } else { Err(line) })
 }
 
@@ -530,7 +541,7 @@ fn speaks(kind: OpKind) -> bool {
 /// What is known of the message under `op_id` by a request that was refused
 /// before it had claimed that id. It sent nothing itself, but it may be the
 /// retry of one that did.
-fn sent_before(store: &Store, op_id: Option<&str>) -> Option<bool> {
+pub(crate) fn sent_before(store: &Store, op_id: Option<&str>) -> Option<bool> {
     let Some(op_id) = op_id else {
         return Some(false);
     };
@@ -563,20 +574,12 @@ fn query_failed(op: &'static str, args: &[&str], code: Code, error: String) -> V
 /// The operation id of a command that takes nothing else.
 fn only_op_id(args: &[&str]) -> Result<String, String> {
     let o = parse_options(args)?;
-    match o {
-        Options {
-            op_id: Some(id),
-            task: None,
-            target: None,
-            host: None,
-            session: None,
-            dir: None,
-            queue: false,
-            allow_resume: false,
-            all: false,
-            json: false,
-            text: None,
-        } if is_uuid(id) => Ok(id.to_ascii_lowercase()),
+    let only = Options {
+        op_id: o.op_id,
+        ..Options::default()
+    };
+    match o.op_id {
+        Some(id) if o == only && is_uuid(id) => Ok(id.to_ascii_lowercase()),
         _ => Err("只能带 --op-id <UUID>".into()),
     }
 }
@@ -613,17 +616,12 @@ fn op_status(store: &Store, args: &[&str]) -> Result<Value, Value> {
 fn tasks(store: &Store, args: &[&str]) -> Result<Value, Value> {
     let bad = |error: String| query_failed("tasks", args, Code::BadRequest, error);
     let o = parse_options(args).map_err(bad)?;
-    if !o.json
-        || o.queue
-        || o.allow_resume
-        || o.task.is_some()
-        || o.target.is_some()
-        || o.host.is_some()
-        || o.session.is_some()
-        || o.dir.is_some()
-        || o.op_id.is_some()
-        || o.text.is_some()
-    {
+    let only = Options {
+        json: true,
+        all: o.all,
+        ..Options::default()
+    };
+    if o != only {
         return Err(bad("用法：agent-office tasks --json [--all]".into()));
     }
     let list = || -> std::io::Result<Vec<Task>> {
@@ -634,7 +632,11 @@ fn tasks(store: &Store, args: &[&str]) -> Result<Value, Value> {
             .map(|row| {
                 let filed = Task::from_files(store, row, &rows, &ops);
                 match seen.iter().find(|t| t.session_id == row.session_id) {
-                    Some(live) => with_queue(live.clone(), filed.queued),
+                    Some(live) => Task {
+                        // The snapshot may be from before the last operation.
+                        archived: filed.archived && (live.archived || archived(row, &ops)),
+                        ..with_queue(live.clone(), filed.queued)
+                    },
                     None => filed,
                 }
             })
@@ -731,6 +733,7 @@ const MIGHT_RESUME: &str =
     "不能确认之前的子代理都已结束；再次续聊时，没结束的会恢复，可能重复执行命令";
 const RESUMING: &str =
     "旧子代理会先恢复，再由主会话尝试停掉，期间可能重复执行命令；这里不能确认它们是否已停下";
+const FULL: &str = "这个会话已经有一条排队的消息，先等它送达或取消它";
 const NO_RECORD: &str = "不能确认没有残留命令";
 
 /// One operation on one task.
@@ -743,6 +746,7 @@ struct Job<'a> {
     rows: &'a [LedgerRow],
     text: &'a str,
     allow_resume: bool,
+    expect_turn: Option<u64>,
     /// A queued message getting its turn, which its receipt then says.
     delivering: bool,
     /// [`Receipt::sent`] as it is at this step. It moves only with what is
@@ -860,7 +864,7 @@ fn plan(job: &Job, ops: &[OpRow]) -> Result<Plan, Refusal> {
             ));
         }
     }
-    match job.row.host.as_str() {
+    let plan = match job.row.host.as_str() {
         "claude" => plan_claude(job, ops).map(|p| Plan::Claude(Box::new(p))),
         "cursor" => plan_cursor(job, ops).map(|p| Plan::Cursor(Box::new(p))),
         "dsh" => plan_dsh(job, ops).map(Plan::Dsh),
@@ -868,7 +872,13 @@ fn plan(job: &Job, ops: &[OpRow]) -> Result<Plan, Refusal> {
             Code::WrongHost,
             format!("不认识的宿主：{host}"),
         )),
-    }
+    };
+    plan.map_err(|mut refusal| {
+        if let Some(now) = &mut refusal.now {
+            now.archived = archived(job.row, ops);
+        }
+        refusal
+    })
 }
 
 /// Do what `plan` allows and record how it ended. The caller holds the
@@ -885,6 +895,7 @@ fn carry_out(job: &Job, ops: &[OpRow], plan: Plan, mut begun: Begun) -> Receipt 
 
 fn end(job: &Job, begun: Begun, copies: Vec<String>, mut receipt: Receipt) -> Receipt {
     receipt.queued = job.delivering.then_some(false);
+    let receipt = receipt.settled();
     match begun.end(Some(&job.row.session_id), copies, &receipt) {
         Ok(()) => receipt,
         Err(e) => unrecorded(job, receipt, &e),
@@ -955,12 +966,18 @@ fn execute(req: &Request, started: Instant) -> Result<Receipt, Value> {
         rows: &rows,
         text: &req.text,
         allow_resume: req.allow_resume,
+        expect_turn: req.expect_turn,
         delivering: false,
         sent: &sent,
         started,
     };
     // A consent is part of what was asked, and so is a cancel's target.
-    let asked = serde_json::json!([req.text, req.allow_resume, req.target]).to_string();
+    let mut asked = serde_json::json!([req.text, req.allow_resume, req.target]);
+    // Only when given: what was asked before there was one stays the same.
+    if let (Some(turn), Some(asked)) = (req.expect_turn, asked.as_array_mut()) {
+        asked.push(turn.into());
+    }
+    let asked = asked.to_string();
     let fp = fingerprint(
         req.kind,
         &row.host,
@@ -1038,25 +1055,35 @@ fn not_begun(job: &Job, e: &std::io::Error) -> Receipt {
 
 fn operate(job: &Job, claimed: &Operation, queue: bool) -> Receipt {
     let sid = &job.row.session_id;
-    let full = "这个会话已经有一条排队的消息，先等它送达或取消它";
     let has_queued = |ops: &[OpRow]| session_ops(ops, sid).queued.is_some();
     // Before the lock too: a delivery under way has it, and says the same.
     match job.store.ops() {
         Ok(ops) if job.kind == OpKind::Say && has_queued(&ops) => {
-            return job.fail(Code::QueueFull, full);
+            return job.fail(Code::QueueFull, FULL);
         }
         Ok(_) => {}
         Err(e) => return job.fail(Code::Locked, format!("读操作日志失败，没有执行：{e}")),
     }
+    // A queued one has to be for the turn that a message on its way starts,
+    // so that one is waited for, as long as a stop still fits in after it.
+    let wait = match queue {
+        true => (BUDGET - STOP_NEEDS - LIST_RUN).saturating_sub(job.started.elapsed()),
+        false => Duration::ZERO,
+    };
     let refuse = |job: &Job, refusal: Refusal| match refusal.blocked_by() {
         Some(blocked_by) if queue => enqueue(job, claimed, blocked_by, refusal),
         _ => job.refused(refusal),
     };
-    let _lock = match claimed.lock_session(sid, SESSION_WAIT) {
+    let _lock = match claimed.lock_session(sid, wait.max(SESSION_WAIT)) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             let error = "另一个操作正在处理这个会话，没有执行";
-            return refuse(job, Refusal::new(Code::Locked, error));
+            // What turn this would be queued for is about to change.
+            let refusal = Refusal::new(Code::Locked, error);
+            return match job.store.ops() {
+                Ok(ops) if !is_sending(&ops, sid) => refuse(job, refusal),
+                _ => job.refused(refusal),
+            };
         }
         Err(e) => return job.fail(Code::Locked, format!("拿不到会话锁，没有执行：{e}")),
     };
@@ -1074,7 +1101,10 @@ fn operate(job: &Job, claimed: &Operation, queue: bool) -> Receipt {
         ..*job
     };
     if job.kind == OpKind::Say && has_queued(&ops) {
-        return job.fail(Code::QueueFull, full);
+        return job.fail(Code::QueueFull, FULL);
+    }
+    if let Some(refusal) = another_turn(job) {
+        return job.refused(refusal);
     }
     if job.kind == OpKind::Unarchive {
         return match claimed.begin(Some(sid), None) {
@@ -1097,12 +1127,36 @@ fn operate(job: &Job, claimed: &Operation, queue: bool) -> Receipt {
     }
 }
 
+/// Whether a message to this session has begun and not ended.
+fn is_sending(ops: &[OpRow], sid: &str) -> bool {
+    let unfinished = session_ops(ops, sid).unfinished;
+    ops.iter()
+        .any(|r| r.phase != OpPhase::Queued && speaks(r.kind) && unfinished.contains(&r.op_id))
+}
+
+/// The turn the message answers is over, or may be. A look up to some seconds
+/// old cannot see the very last one, which the checks after this one do; this
+/// is for an answer to something asked long before.
+fn another_turn(job: &Job) -> Option<Refusal> {
+    let expected = job.expect_turn?;
+    let seen = snapshot_tasks(job.store);
+    let task = seen.iter().find(|t| t.session_id == job.row.session_id);
+    (task.map(|t| t.turn) != Some(expected)).then(|| {
+        let error = "它已经到了新的一轮（或者不能确认），没有送到。看过再决定要不要发";
+        Refusal::new(Code::Stale, error)
+    })
+}
+
 fn enqueue(job: &Job, claimed: &Operation, blocked_by: BlockedBy, refusal: Refusal) -> Receipt {
+    // Also without the session's lock.
+    if let Some(refusal) = another_turn(job) {
+        return job.refused(refusal);
+    }
     let ops = match job.store.ops() {
         Ok(ops) => ops,
         Err(e) => return job.fail(Code::Locked, format!("读操作日志失败，没有排队：{e}")),
     };
-    let (turn_key, question_key) = asked_now(job, &ops);
+    let (turn_key, question_key) = asked_now(job.row, &ops);
     if turn_key.is_none() {
         // Nothing to compare with later, so it could never be sent.
         return job.refused(Refusal {
@@ -1120,10 +1174,7 @@ fn enqueue(job: &Job, claimed: &Operation, blocked_by: BlockedBy, refusal: Refus
         &receipt,
     ) {
         Ok(true) => receipt,
-        Ok(false) => job.fail(
-            Code::QueueFull,
-            "这个会话已经有一条排队的消息，先等它送达或取消它",
-        ),
+        Ok(false) => job.fail(Code::QueueFull, FULL),
         Err(e) => {
             // If it is queued after all, the window may be sending it by now.
             job.sent.set(None);
@@ -1136,14 +1187,10 @@ fn enqueue(job: &Job, claimed: &Operation, blocked_by: BlockedBy, refusal: Refus
 }
 
 /// The turn a message sent now would answer, and its question.
-fn asked_now(job: &Job, ops: &[OpRow]) -> (Option<String>, Option<String>) {
-    let sid = &job.row.session_id;
-    let turn = match job.row.host.as_str() {
-        "claude" => claude_state::inspect(sid, None),
-        "dsh" => match crate::dsh::transcripts_dir() {
-            Some(dir) => claude_state::inspect_log(&crate::tasks::task_log(&dir, sid)),
-            None => return (None, None),
-        },
+fn asked_now(row: &LedgerRow, ops: &[OpRow]) -> (Option<String>, Option<String>) {
+    let sid = &row.session_id;
+    let turn = match row.host.as_str() {
+        "claude" | "dsh" => turn_now(row),
         _ => {
             // Each run is a turn of its own.
             let run = ops
@@ -1151,7 +1198,7 @@ fn asked_now(job: &Job, ops: &[OpRow]) -> (Option<String>, Option<String>) {
                 .rev()
                 .find(|r| r.run.is_some() && r.session_id.as_deref() == Some(sid));
             let question = run
-                .and_then(|r| cursor_result(sid, r.run.as_ref()?.log_from))
+                .and_then(|r| cursor_result(sid, r.run.as_ref()?))
                 .and_then(|reply| Some(Text::new(claude_state::question_in(&reply)?).key));
             return (run.map(|r| r.op_id.clone()), question);
         }
@@ -1159,11 +1206,38 @@ fn asked_now(job: &Job, ops: &[OpRow]) -> (Option<String>, Option<String>) {
     (turn.turn_key, turn.question.map(|q| q.key))
 }
 
+/// What its transcript or log says now. Cursor's tells less.
+fn turn_now(row: &LedgerRow) -> claude_state::Turn {
+    let sid = &row.session_id;
+    match row.host.as_str() {
+        "claude" => claude_state::inspect(sid, None),
+        "dsh" => crate::dsh::transcripts_dir()
+            .map(|dir| claude_state::inspect_log(&crate::tasks::task_log(&dir, sid)))
+            .unwrap_or_default(),
+        _ => claude_state::Turn::default(),
+    }
+}
+
+/// Set by the window for a delivery: the key of the last reply it has told
+/// the owner of, empty for none. Not for what this starts.
+pub(crate) const TOLD: &str = "AGENT_OFFICE_TOLD";
+
+/// Whether that is still the last one. A reply written since has to be told
+/// first, and one that cannot be read may be such a reply. Each Cursor run is
+/// a turn of its own, so there it is never asked.
+fn is_told(row: &LedgerRow, told: Option<&str>) -> bool {
+    let Some(told) = told.filter(|_| row.host != "cursor") else {
+        return true;
+    };
+    let turn = turn_now(row);
+    turn.transcript_at.is_some() && turn.reply.map_or(String::new(), |r| r.key) == told
+}
+
 /// What the files alone say, with no look at the session itself.
 fn unlooked(job: &Job, ops: &[OpRow]) -> Final {
     Final {
         run: RunState::Unknown,
-        archived: archived(job, ops),
+        archived: archived(job.row, ops),
         pid: None,
         cli_state: None,
         verified_by: VerifiedBy::Ledger,
@@ -1174,11 +1248,11 @@ fn unlooked(job: &Job, ops: &[OpRow]) -> Final {
 }
 
 /// A person's message after the finish brought it back.
-fn archived(job: &Job, ops: &[OpRow]) -> bool {
-    let Some(at) = session_ops(ops, &job.row.session_id).archived_at else {
+fn archived(row: &LedgerRow, ops: &[OpRow]) -> bool {
+    let Some(at) = session_ops(ops, &row.session_id).archived_at else {
         return false;
     };
-    let (turn_key, _) = asked_now(job, ops);
+    let (turn_key, _) = asked_now(row, ops);
     let spoke = turn_key.and_then(|ms| ms.parse::<u64>().ok());
     spoke.is_none_or(|ms| ms / 1000 <= at)
 }
@@ -1210,6 +1284,7 @@ fn queue_stuck(job: &Job, e: &std::io::Error) -> Receipt {
 /// Send one queued message if its session can take it now. The window runs
 /// it. Whatever cannot be told leaves it queued.
 fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
+    let told = std::env::var_os(TOLD).map(|key| key.to_string_lossy().into_owned());
     let op_id = only_op_id(args).map_err(|error| {
         let mut line = query_failed("deliver", args, Code::BadRequest, error);
         let named = named_op_id(args);
@@ -1289,6 +1364,7 @@ fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
         rows: &rows,
         text: &text,
         allow_resume: false,
+        expect_turn: None,
         delivering: true,
         sent: &sent,
         started,
@@ -1296,21 +1372,25 @@ fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
     let answer = |mut receipt: Receipt| {
         receipt.queued = Some(false);
         let ok = receipt.ok;
-        let line = serde_json::to_value(receipt).unwrap_or_default();
+        let line = serde_json::to_value(receipt.settled()).unwrap_or_default();
         if ok { Ok(line) } else { Err(line) }
     };
 
-    let refusal = match fresh(&job, &ops, &delivery.message) {
-        Freshness::Unsure => return still(BlockedBy::Locked, None),
+    let first = fresh(&job, &ops, &delivery.message);
+    let unsure = matches!(first, Freshness::Unsure);
+    let refusal = match first {
         Freshness::Stale => Refusal::new(
             Code::Stale,
             "没有送到：排队之后有了新消息或新问题。看过再决定要不要重发",
         ),
-        Freshness::Fresh => match plan(&job, &ops) {
+        // A conversation that is gone is always unsure, and only this tells.
+        Freshness::Fresh | Freshness::Unsure => match plan(&job, &ops) {
             Ok(plan) => {
                 // Checked against what the checks above went on, which were
                 // only then read: a question can have come up in between.
-                if !matches!(fresh(&job, &ops, &delivery.message), Freshness::Fresh) {
+                if !matches!(fresh(&job, &ops, &delivery.message), Freshness::Fresh)
+                    || !is_told(row, told.as_deref())
+                {
                     return still(BlockedBy::Locked, None);
                 }
                 return match delivery.begin(plan.before()) {
@@ -1322,7 +1402,19 @@ fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
             Err(refusal) => refusal,
         },
     };
-    if !matches!(refusal.code, Code::Stale | Code::ResumesAgents) {
+    let over = match refusal.code {
+        Code::Stale | Code::ResumesAgents => !unsure,
+        code if never_passes(code) => {
+            // A folder can be moved aside for a moment.
+            std::thread::sleep(AGAIN);
+            plan(&job, &ops).is_err_and(|again| again.code == code)
+        }
+        _ => false,
+    };
+    if !over {
+        if unsure {
+            return still(BlockedBy::Locked, None);
+        }
         let blocked_by = refusal.blocked_by().unwrap_or(BlockedBy::Locked);
         if refusal.blocked_by().is_none() {
             eprintln!("agent-office: {op_id} 继续排队：{}", refusal.error);
@@ -1334,6 +1426,7 @@ fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
     if receipt.code == Some(Code::ResumesAgents) {
         receipt.error = Some("没有送到：再次续聊会恢复之前的子代理，需要你确认".into());
     }
+    let receipt = receipt.settled();
     match delivery.end_unsent(&receipt) {
         Ok(true) => answer(receipt),
         Ok(false) => gone(&store),
@@ -1341,6 +1434,45 @@ fn deliver(args: &[&str], started: Instant) -> Result<Value, Value> {
             report(e);
             still(BlockedBy::Locked, None)
         }
+    }
+}
+
+/// How long before a queued message is given up for what never passes.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// What keeps a queued message from ever being sent. Anything else may pass:
+/// a sign-in, a host that is not running, a look that failed or took too
+/// long. There a message waits, as giving up cannot be taken back.
+fn never_passes(code: Code) -> bool {
+    match code {
+        Code::BadRequest | Code::NoSuchTask | Code::WrongHost | Code::Unsupported => true,
+        Code::NotDispatched
+        | Code::Interactive
+        | Code::Busy
+        | Code::Waiting
+        | Code::Background
+        | Code::SiblingBusy
+        | Code::Locked
+        | Code::OfficeDown
+        | Code::HostDown
+        | Code::HostArchived
+        | Code::QueuePending
+        | Code::QueueFull
+        | Code::ResumesAgents
+        | Code::Stale
+        | Code::AlreadySent
+        | Code::Cancelled
+        | Code::Identity
+        | Code::StopTimeout
+        | Code::Raced
+        | Code::Leftover
+        | Code::CopyStopped
+        | Code::CopyRunning
+        | Code::WakeFailed
+        | Code::StillRunning
+        | Code::OpRunning
+        | Code::OpConflict
+        | Code::Unknown => false,
     }
 }
 
@@ -1352,7 +1484,7 @@ enum Freshness {
 }
 
 fn fresh(job: &Job, ops: &[OpRow], message: &QueuedMessage) -> Freshness {
-    let (turn_key, question_key) = asked_now(job, ops);
+    let (turn_key, question_key) = asked_now(job.row, ops);
     let (Some(turn_key), Some(asked_in)) = (&turn_key, &message.turn_key) else {
         return Freshness::Unsure;
     };
@@ -1700,20 +1832,31 @@ fn list(bin: &Path) -> Result<Vec<Session>, Refusal> {
         .map_err(|e| Refusal::new(Code::Locked, format!("{e}，什么都没做")))
 }
 
+/// How long one look at where sessions came from may take. It leaves most of
+/// the budget, and what is not read by then is in doubt.
+const FAMILY_LOOK: Duration = Duration::from_secs(10);
+
 /// Another session with the same conversation behind it, at work right now:
-/// both would change the same files. What cannot be read counts as at work.
+/// both would change the same files. What cannot be read counts as at work,
+/// and one that may be such a session is waited for, with no name to give.
 fn busy_sibling(job: &Job, list: &[Session]) -> Result<(), Refusal> {
+    let until = Instant::now() + FAMILY_LOOK;
     let family_of = |sid: &str| {
-        let mut family: Vec<String> = claude_cli::lineage(sid).unwrap_or_default();
+        let Lineage {
+            ids: mut family,
+            sure,
+            ..
+        } = claude_cli::lineage(sid, until);
         if let Some(row) = job.rows.iter().find(|r| r.session_id == sid) {
             family.extend(row.lineage.iter().cloned());
             family.extend(row.copy_of.iter().cloned());
         }
         family.push(sid.to_owned());
         family.retain(|id| id != UNKNOWN_SOURCE);
-        family
+        (family, sure)
     };
-    let mine = family_of(&job.row.session_id);
+    let mut mine = None;
+    let mut doubt = false;
     for s in list.iter().filter(|s| s.session_id != job.row.session_id) {
         let working = match (&s.status, &s.state, &s.pid) {
             (Field::Unreadable, ..) | (_, Field::Unreadable, _) | (.., Field::Unreadable) => true,
@@ -1721,7 +1864,14 @@ fn busy_sibling(job: &Job, list: &[Session]) -> Result<(), Refusal> {
             (Field::Missing, Field::Is(state), _) => state == "working",
             (Field::Missing, Field::Missing, pid) => *pid != Field::Missing,
         };
-        if !working || !family_of(&s.session_id).iter().any(|id| mine.contains(id)) {
+        if !working {
+            continue;
+        }
+        let (mine, sure) = mine.get_or_insert_with(|| family_of(&job.row.session_id));
+        let (theirs, theirs_sure) = family_of(&s.session_id);
+        if !theirs.iter().any(|id| mine.contains(id)) {
+            // A later one may be proven to be a relative.
+            doubt |= !*sure || !theirs_sure;
             continue;
         }
         let row = job.rows.iter().find(|r| r.session_id == s.session_id);
@@ -1737,6 +1887,10 @@ fn busy_sibling(job: &Job, list: &[Session]) -> Result<(), Refusal> {
                 format!("同一来源的另一个会话正在干活（{title}），两边同时改文件会冲突，没有执行"),
             )
         });
+    }
+    if doubt {
+        let error = "不能确认另一个正在干活的会话是不是同一件事，没有执行。稍后再试";
+        return Err(Refusal::new(Code::Locked, error));
     }
     Ok(())
 }
@@ -1813,11 +1967,18 @@ fn plan_claude(job: &Job, ops: &[OpRow]) -> Result<ClaudePlan, Refusal> {
         ..Refusal::new(code, error)
     };
     if job.speaks() {
-        if at == At::Absent && claude_cli::transcript(sid).is_none() {
-            return Err(Refusal::new(
-                Code::NoSuchTask,
-                "这个会话已经不在了：列表里没有，对话记录也没有，没有发送",
-            ));
+        match claude_cli::find_transcript(sid) {
+            Ok(None) if at == At::Absent => {
+                return Err(Refusal::new(
+                    Code::NoSuchTask,
+                    "这个会话已经不在了：列表里没有，对话记录也没有，没有发送",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let error = format!("不能确定哪一份是它的对话记录：{e}。什么都没做");
+                return Err(refuse(&plan, Code::Locked, error));
+            }
         }
         busy_sibling(job, &first)?;
         if job.kind == OpKind::Say {
@@ -1858,6 +2019,16 @@ fn can_take(plan: &ClaudePlan, turn: &Turn) -> Result<(), (Code, &'static str)> 
             Code::Waiting,
             "它在 Mac 上等你选择或授权，没有发送。到 Mac 上处理，或者停下改方向",
         )),
+        Takes::Background
+            if turn.agents_running != Known::Yes
+                && turn.shells != Known::Yes
+                && claude_state::just_began(turn) =>
+        {
+            Err((
+                Code::Background,
+                "它刚启动或刚收到消息，还不能确认后台有没有任务，没有发送。过几秒再试",
+            ))
+        }
         Takes::Background => Err((
             Code::Background,
             "它的后台任务或子代理还没结束（或者不能确认已经结束），没有发送",
@@ -1935,7 +2106,7 @@ fn stop_first(agents: &[String]) -> String {
         format!("（已知的子代理：{}）", safe.join("、"))
     };
     format!(
-        "只处理本会话自己启动的子代理和后台任务，不要查看、联系或停止其他会话。{known}先用 TaskStop 逐个停掉本会话恢复的子代理和后台任务；TaskList 返回空不代表已经停下。无法确认时就说明情况，不要继续。都停下后，再按下面的要求做：\n"
+        "只处理本会话自己启动的子代理和后台任务，不要查看、联系或停止其他会话。{known}先用 TaskStop 逐个停掉本会话恢复的子代理和后台任务；如果 TaskStop 说找不到，它可能还没恢复，再试两次；仍找不到就继续做下面的要求，之后一收到它恢复的通知就马上停掉它。TaskList 返回空不代表已经停下。按下面的要求做：\n"
     )
 }
 
@@ -1995,6 +2166,7 @@ fn snapshot(job: &Job, plan: &ClaudePlan) -> Result<StopSnapshot, Refusal> {
             Known::No => Some(false),
             Known::Unsure => None,
         },
+        settling: turn.settling.then_some(true),
     })
 }
 
@@ -2201,7 +2373,7 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
     let mut left_known = plan.left_known;
     let mut interrupted = false;
     let mut down = plan.was.clone();
-    let archived = archived(job, ops);
+    let archived = archived(job.row, ops);
     let with = |mut receipt: Receipt, interrupted: bool, dropped: bool, now: Final| {
         receipt.interrupted = interrupted.then_some(true).or(receipt.interrupted);
         receipt.queue_cancelled = dropped.then_some(true);
@@ -2266,17 +2438,21 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
             );
         }
     };
-    // A session at work can have started one after the record was made.
-    let came_since = || {
+    // A session at work can have started one after the record was made, and
+    // what that could not tell may be clear now.
+    let resumes_now = || {
         let short = plan.was.as_ref().and_then(|s| s.id.as_deref());
         let turn = claude_state::inspect(sid, short);
-        claude_state::resumes_agents(&SessionOps::default(), down.as_ref(), &turn)
+        let recorded = SessionOps {
+            before_stop: plan.before.clone(),
+            ..SessionOps::default()
+        };
+        claude_state::resumes_agents(&recorded, down.as_ref(), &turn)
     };
     let Some((args, text)) = &plan.send else {
         let resumes = match plan.before.as_ref().map(|b| b.unfinished_agents) {
-            Some(Some(false)) => came_since().then_some(MIGHT_RESUME),
             Some(Some(true)) => Some(MAY_RESUME),
-            Some(None) => Some(MIGHT_RESUME),
+            Some(_) => resumes_now().then_some(MIGHT_RESUME),
             None => {
                 let seen = session_ops(ops, sid);
                 claude_state::resumes_agents(&seen, plan.was.as_ref(), &plan.turn)
@@ -2331,7 +2507,7 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
     }
     if let Err(refusal) = busy_sibling(job, &known) {
         let mut receipt = halted(refusal.code, refusal.error);
-        receipt.other = Some(refusal.other);
+        receipt.other = (refusal.code == Code::SiblingBusy).then_some(refusal.other);
         return receipt;
     }
     let since = plan
@@ -2349,7 +2525,7 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
         let error = format!("{why}，没有发送。先看它现在的状态");
         return halted(Code::Raced, error);
     }
-    if !job.allow_resume && came_since() {
+    if !job.allow_resume && resumes_now() {
         let error = "停止之前它又派出了子代理（或者不能确认没有），再次续聊会恢复它们，可能重复执行命令，需要你确认。会话已停下，没有发送";
         return halted(Code::ResumesAgents, error.into());
     }
@@ -2393,7 +2569,9 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
     }
 }
 
-/// Whether the stop cut a turn off. A blocked session that was idle turns
+/// Whether the stop cut the main session's turn off, and not only what runs
+/// beside it. A reply is held back by any activity, which is looked at again
+/// before the wake. A blocked session that was idle turns
 /// `stopped` too; one that was done does so only if a new turn had begun.
 fn cut_off(plan: &ClaudePlan, before: &StopSnapshot, after: &Session, sid: &str) -> bool {
     if word(&after.state) != Some("stopped") {
@@ -2401,7 +2579,7 @@ fn cut_off(plan: &ClaudePlan, before: &StopSnapshot, after: &Session, sid: &str)
     }
     let moved = || {
         let at = before.transcript_at?;
-        Some(claude_state::activity_since(sid, at)?.any)
+        Some(claude_state::activity_since(sid, at)?.main)
     };
     match plan.turn.ended {
         Known::Yes => before.state.as_deref() == Some("done") || moved() == Some(true),
@@ -2464,22 +2642,18 @@ fn after_wake(
     let printed = claude_cli::bg_short_id(&said);
     let notice = copy_notice(&said);
     let expected = plan.was.as_ref().and_then(|s| s.id.clone());
+    let start = Instant::now();
+    let came_from = |s: &Session| claude_cli::lineage(&s.session_id, start + CONFIRM_WAIT);
     let ours = |s: &Session| {
         let named = |id: &Option<String>| id.is_some() && *id == s.id;
         s.kind == "background"
             && s.id.is_some()
             && (named(&printed)
                 || notice.as_ref().is_some_and(named)
-                || claude_cli::lineage(&s.session_id)
-                    .is_some_and(|from| from.last().is_some_and(|id| id == sid))
+                || came_from(s).source.as_deref() == Some(sid)
                     && claude_state::last_message(&s.session_id)
                         .is_some_and(|last| last.trim() == text.trim()))
     };
-    let related = |s: &Session| {
-        claude_cli::lineage(&s.session_id).is_some_and(|from| from.iter().any(|id| id == sid))
-    };
-
-    let start = Instant::now();
     let mut woke = Woke {
         session: None,
         copies: Vec::new(),
@@ -2487,8 +2661,12 @@ fn after_wake(
         failed: None,
     };
     let mut confirmed = false;
+    // A new session that may be a copy. Nothing proves it is, so it is left
+    // alone, and nothing proves that the message went only where it should.
+    let mut doubt = false;
     loop {
         if let Ok(list) = claude_cli::list(&plan.bin, LIST_RUN) {
+            doubt = false;
             let (copies, rest): (Vec<Session>, Vec<Session>) = list
                 .iter()
                 .filter(|s| s.session_id != sid)
@@ -2497,7 +2675,12 @@ fn after_wake(
                 .partition(&ours);
             woke.suspects = rest
                 .into_iter()
-                .filter(&related)
+                .filter(|s| {
+                    let from = came_from(s);
+                    let related = from.ids.iter().any(|id| id == sid);
+                    doubt |= !related && !from.sure;
+                    related || !from.sure
+                })
                 .map(|s| s.id.unwrap_or(s.session_id))
                 .collect();
             woke.session = list.iter().find(|s| s.session_id == sid).cloned();
@@ -2514,7 +2697,7 @@ fn after_wake(
                     .as_ref()
                     .is_none_or(|id| Some(id) == printed.as_ref())
                 && matches!(up, Ok((At::Live(_), _)));
-            if confirmed {
+            if confirmed && !doubt {
                 break;
             }
         }
@@ -2567,6 +2750,9 @@ fn after_wake(
                 (Code::Unknown, error)
             }
         });
+    } else if doubt {
+        let error = format!("claude 说已经续上，但不能确认新出现的会话是不是副本：{check}");
+        woke.failed = Some((Code::Unknown, error));
     }
     woke
 }
@@ -2642,23 +2828,72 @@ fn cursor_identity(sys: &dyn System, run: &OpRun, sid: &str) -> Result<(), &'sta
     if started() { Ok(()) } else { Err(reused) }
 }
 
-fn cursor_log(sid: &str, from: u64) -> std::io::Result<String> {
+/// Whether the recorded process is proven to be gone: its number is free, or
+/// another process's, which started at another time. Its group is gone then
+/// too, as its number is not given away while anything is in it.
+fn is_over(sys: &dyn System, run: &OpRun) -> bool {
+    !sys.exists(run.pid) || sys.start(run.pid).is_some_and(|start| start != run.start)
+}
+
+/// How one run of cursor-agent ended, from its own output. The window and the
+/// commands both go by this.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CursorEnd {
+    /// Its last `result` line: whether it failed, and what it said.
+    pub(crate) result: Option<(bool, String)>,
+    /// The last line that is no event, which is where an error is.
+    pub(crate) stray: String,
+}
+
+impl CursorEnd {
+    /// Take in the whole lines `bytes` starts with, and how many bytes they
+    /// are. The rest counts as a line only once the process has `exited`:
+    /// before that, more of it may come.
+    pub(crate) fn read(&mut self, bytes: &[u8], exited: bool) -> usize {
+        let end = match bytes.iter().rposition(|b| *b == b'\n') {
+            _ if exited => bytes.len(),
+            Some(end) => end + 1,
+            None => 0,
+        };
+        for line in bytes[..end].split(|b| *b == b'\n') {
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match serde_json::from_slice::<Value>(line) {
+                Ok(v) if v["type"] == "result" => {
+                    let said = v["result"].as_str().unwrap_or_default().to_owned();
+                    // Anything but a plain "no error" is not a success.
+                    self.result = Some((v["is_error"] != false, said));
+                }
+                Ok(v) if v.is_object() => {}
+                _ => {
+                    let line = crate::text::one_line(&String::from_utf8_lossy(line));
+                    self.stray = line.chars().take(300).collect();
+                }
+            }
+        }
+        end
+    }
+}
+
+fn cursor_log(sid: &str, from: u64) -> std::io::Result<Vec<u8>> {
     let mut log = std::fs::File::open(crate::store::cursor_log_path(sid))?;
     std::io::Seek::seek(&mut log, std::io::SeekFrom::Start(from))?;
     let mut text = Vec::new();
     std::io::Read::read_to_end(&mut log, &mut text)?;
-    Ok(String::from_utf8_lossy(&text).into_owned())
+    Ok(text)
 }
 
-/// What the run that starts at `from` in the log answered, once it has.
-fn cursor_result(sid: &str, from: u64) -> Option<String> {
-    let log = cursor_log(sid, from).ok()?;
-    let rows = log
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    let result = { rows }.find(|v| v["type"] == "result")?;
-    result["result"].as_str().map(str::to_owned)
+/// What `run` answered, once it has.
+fn cursor_result(sid: &str, run: &OpRun) -> Option<String> {
+    // Looked at first: its last line can come right before it exits.
+    let exited = !alive(&ProcessId {
+        pid: run.pid,
+        start: run.start,
+    });
+    let mut end = CursorEnd::default();
+    end.read(&cursor_log(sid, run.log_from).ok()?, exited);
+    end.result.map(|(_, said)| said)
 }
 
 fn cursor_final(
@@ -2744,7 +2979,7 @@ fn plan_cursor(job: &Job, ops: &[OpRow]) -> Result<CursorPlan, Refusal> {
         plan.before = Some(StopSnapshot {
             pid: Some(run.pid),
             start: Some(run.start),
-            turn_key: asked_now(job, ops).0,
+            turn_key: asked_now(job.row, ops).0,
             descendants: below(&Real, run.pid),
             // A resumed run has only what is in its conversation.
             unfinished_agents: Some(false),
@@ -2756,8 +2991,8 @@ fn plan_cursor(job: &Job, ops: &[OpRow]) -> Result<CursorPlan, Refusal> {
         return Err(Refusal::new(Code::Unsupported, error));
     } else if !running.is_empty() {
         return Err(identity("在跑的不是记录里的那个进程"));
-    } else if last.is_some_and(|run| Real.exists(run.pid)) {
-        return Err(identity("记录里的进程号现在是别的程序"));
+    } else if last.is_some_and(|run| !is_over(&Real, run)) {
+        return Err(identity("不能确认记录里的进程已经结束"));
     }
     if job.speaks() && !plan.left.is_empty() {
         let (code, left) = (
@@ -2881,7 +3116,7 @@ fn stop_cursor(
 
 fn run_cursor(job: &Job, ops: &[OpRow], plan: &CursorPlan, begun: &mut Begun) -> Receipt {
     let sid = job.row.session_id.as_str();
-    let archived = archived(job, ops);
+    let archived = archived(job.row, ops);
     let mut left = plan.left.clone();
     let mut unsure = None;
     let mut interrupted = false;
@@ -2889,7 +3124,7 @@ fn run_cursor(job: &Job, ops: &[OpRow], plan: &CursorPlan, begun: &mut Begun) ->
         let recorded = plan.before.as_ref().and_then(|b| b.descendants.clone());
         let recorded_all = recorded.is_some();
         let mut under = recorded.unwrap_or_default();
-        let done = cursor_result(sid, run.log_from).is_some();
+        let done = cursor_result(sid, run).is_some();
         let stopped = stop_cursor(&Real, sid, run, &mut under);
         left = left_running(&under, LEFTOVER_WAIT);
         let all = recorded_all && matches!(stopped, Ok(true));
@@ -3004,6 +3239,7 @@ fn send_cursor(
     let out = log.try_clone().map_err(|e| unsent("打开日志", e))?;
     job.sent.set(None);
     let mut child = std::process::Command::new(bin)
+        .env_remove(TOLD)
         .args(cursor_args(sid, job.text))
         .current_dir(&job.row.dir)
         .stdin(std::process::Stdio::null())
@@ -3030,7 +3266,7 @@ fn send_cursor(
         Ok(Some(status)) => {
             // Only this run's lines: the last one before it is an old result.
             let said = cursor_log(sid, log_from).unwrap_or_default();
-            let why = match crate::roles::last_line(&said) {
+            let why = match crate::roles::last_line(&String::from_utf8_lossy(&said)) {
                 line if line.is_empty() => status.to_string(),
                 line => line,
             };
@@ -3221,7 +3457,7 @@ fn plan_dsh(job: &Job, ops: &[OpRow]) -> Result<DshPlan, Refusal> {
     let stops = job.kind != OpKind::Say && !idle;
     Ok(DshPlan {
         before: stops.then(|| StopSnapshot {
-            turn_key: asked_now(job, ops).0,
+            turn_key: asked_now(job.row, ops).0,
             // The Host starts nothing again when it takes a message.
             unfinished_agents: Some(false),
             descendants: None,
@@ -3265,7 +3501,7 @@ fn use_for_dsh(job: &Job) -> std::io::Result<()> {
 const DSH_USED: &str = "这个操作 id 以前已经发给过 DSH，记录已过期，结果未知，没有再次执行。先看会话现在的状态，别重发";
 
 fn run_dsh(job: &Job, ops: &[OpRow]) -> Receipt {
-    let archived = archived(job, ops);
+    let archived = archived(job.row, ops);
     if let Err(e) = use_for_dsh(job) {
         return if e.kind() == std::io::ErrorKind::AlreadyExists {
             job.sent.set(None);
@@ -3589,6 +3825,7 @@ mod tests {
             rows: std::slice::from_ref(&row),
             text: "x",
             allow_resume: false,
+            expect_turn: None,
             delivering: false,
             sent: &sent,
             started: Instant::now(),
@@ -3628,6 +3865,130 @@ mod tests {
             (receipt.queued, receipt.sent),
             (Some(true), Some(Some(false)))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const ALL: [Code; 31] = [
+        Code::BadRequest,
+        Code::NoSuchTask,
+        Code::NotDispatched,
+        Code::WrongHost,
+        Code::Interactive,
+        Code::Unsupported,
+        Code::Busy,
+        Code::Waiting,
+        Code::Background,
+        Code::SiblingBusy,
+        Code::Locked,
+        Code::OfficeDown,
+        Code::HostDown,
+        Code::HostArchived,
+        Code::QueuePending,
+        Code::QueueFull,
+        Code::ResumesAgents,
+        Code::Stale,
+        Code::AlreadySent,
+        Code::Cancelled,
+        Code::Identity,
+        Code::StopTimeout,
+        Code::Raced,
+        Code::Leftover,
+        Code::CopyStopped,
+        Code::CopyRunning,
+        Code::WakeFailed,
+        Code::StillRunning,
+        Code::OpRunning,
+        Code::OpConflict,
+        Code::Unknown,
+    ];
+
+    /// A table that lacks a code says nothing of it.
+    #[test]
+    fn the_list_of_codes_has_every_one() {
+        assert_eq!(ALL.len(), Code::Unknown as usize + 1, "a code is missing");
+        assert!(ALL.iter().enumerate().all(|(i, code)| *code as usize == i));
+    }
+
+    /// Given up, a message is gone for good; kept, its owner never hears that
+    /// it cannot be sent. So each code is on one side on purpose.
+    #[test]
+    fn every_code_either_ends_a_waiting_message_or_lets_it_wait() {
+        let ends: Vec<Code> = ALL.into_iter().filter(|c| never_passes(*c)).collect();
+        // `stale` and `resumes_agents` end it too, without a second look.
+        assert_eq!(
+            ends,
+            [
+                Code::BadRequest,
+                Code::NoSuchTask,
+                Code::WrongHost,
+                Code::Unsupported
+            ]
+        );
+    }
+
+    /// The page offers to send again on `new_op`, so that word and "it arrived"
+    /// or "it may have" must never be in one receipt, whichever code it ends
+    /// with. A retry hears what was recorded, so that has to say the same.
+    #[test]
+    fn what_arrived_or_may_have_is_never_offered_for_sending_again() {
+        let retries = [Retry::NewOp, Retry::SameOp, Retry::Check, Retry::Never];
+        for code in ALL {
+            // Some steps set it apart from the code's own.
+            for retry in retries.into_iter().chain([code.retry()]) {
+                let settled = |sent| {
+                    let receipt = Receipt {
+                        sent,
+                        retry: Some(retry),
+                        ..Receipt::failure("say", None, None, code, "x")
+                    };
+                    receipt.settled().retry.unwrap()
+                };
+                let want = match retry {
+                    Retry::Never => Retry::Never,
+                    _ => Retry::Check,
+                };
+                assert_eq!(settled(Some(Some(true))), want, "{code:?} {retry:?}");
+                let want = match retry {
+                    Retry::NewOp => Retry::Check,
+                    other => other,
+                };
+                assert_eq!(settled(Some(None)), want, "{code:?} {retry:?}");
+                // Not sent, and commands that send nothing.
+                assert_eq!(settled(Some(Some(false))), retry, "{code:?}");
+                assert_eq!(settled(None), retry, "{code:?}");
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ao-ctl-settled-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::at(&dir);
+        let row = LedgerRow::new("sid", "claude", "qa", "/r", "t");
+        let sent = Cell::new(None);
+        let job = Job {
+            store: &store,
+            op: "say",
+            op_id: RUN,
+            kind: OpKind::Say,
+            row: &row,
+            rows: std::slice::from_ref(&row),
+            text: "x",
+            allow_resume: false,
+            expect_turn: None,
+            delivering: false,
+            sent: &sent,
+            started: Instant::now(),
+        };
+        let OpStart::New(claimed) = store.start_op(RUN, OpKind::Say, "fp").unwrap() else {
+            panic!("it is new");
+        };
+        let begun = claimed.begin(Some("sid"), None).unwrap();
+        let receipt = job.fail(Code::Busy, "x");
+        assert_eq!(receipt.retry, Some(Retry::NewOp));
+        let said = end(&job, begun, Vec::new(), receipt);
+        assert_eq!(said.retry, Some(Retry::Check));
+        let rows = store.ops().unwrap();
+        let recorded = rows.last().unwrap().receipt.clone().unwrap();
+        assert_eq!(recorded, serde_json::to_value(&said).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3869,6 +4230,7 @@ mod tests {
             rows: std::slice::from_ref(&row),
             text: "",
             allow_resume: false,
+            expect_turn: None,
             delivering: false,
             sent: &Cell::new(None),
             started: Instant::now(),
@@ -3899,6 +4261,61 @@ mod tests {
         assert_eq!(note(None).as_deref(), Some("不能确认没有残留命令"));
         assert_eq!(note(Some(Vec::new())), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The window says a run failed or asked something, and the commands go by
+    /// the same lines. A last line without a break is half of one while the
+    /// process runs, and the whole of it after that.
+    #[test]
+    fn a_cursor_run_ends_as_its_last_whole_line_says() {
+        let read = |text: &str, exited| {
+            let mut end = CursorEnd::default();
+            let used = end.read(text.as_bytes(), exited);
+            (end.result, end.stray, used)
+        };
+        let ok = r#"{"type":"result","is_error":false,"result":"好"}"#;
+        let said = |failed, text: &str| Some((failed, text.to_owned()));
+        let lines = format!("{{\"type\":\"x\"}}\n\noops\n{ok}\n");
+        for exited in [false, true] {
+            let (result, stray, used) = read(&lines, exited);
+            assert_eq!((result, &*stray), (said(false, "好"), "oops"));
+            assert_eq!(used, lines.len());
+        }
+        assert_eq!(read(ok, false), (None, String::new(), 0));
+        assert_eq!(read(ok, true).0, said(false, "好"));
+        let cut = format!("{ok}\n{{\"type\":\"resu");
+        assert_eq!(
+            read(&cut, false),
+            (said(false, "好"), String::new(), ok.len() + 1)
+        );
+        assert_eq!(read(&cut, true).1, "{\"type\":\"resu");
+        for failed in [r#"{"type":"result"}"#, r#"{"type":"result","is_error":1}"#] {
+            assert_eq!(read(failed, true).0, said(true, ""), "{failed}");
+        }
+        // The last one, and not one of a run before it.
+        let two = format!("{ok}\n{}\n", ok.replace('好', "问：哪个？"));
+        assert_eq!(read(&two, false).0, said(false, "问：哪个？"));
+        assert_eq!(read("[1]\n\"x\"\n", false).1, "\"x\"");
+    }
+
+    /// A reused number must not keep its task from being finished for good.
+    /// But only another start proves that it is reused: with none to read, it
+    /// may be the run itself.
+    #[test]
+    fn only_a_free_or_reused_number_proves_that_a_run_is_over() {
+        let (fake, run) = cursor_run(|_| true);
+        assert!(!is_over(&fake, &run));
+        fake.now.borrow_mut()[1].3 += 1;
+        assert!(is_over(&fake, &run));
+        // Nothing is sent to what has its number now.
+        let stopped = stop_cursor(&fake, RUN, &run, &mut Vec::new());
+        assert_eq!((stopped.is_ok(), fake.sent.borrow().len()), (true, 0));
+        // There, with no start to read.
+        fake.now.borrow_mut()[1].4 = ZOMBIE.to_owned();
+        assert!(!is_over(&fake, &run));
+        let gone = run.pid;
+        fake.now.borrow_mut().retain(|p| p.0 != gone);
+        assert!(is_over(&fake, &run));
     }
 
     /// Any one of the four not holding means it may be a stranger.

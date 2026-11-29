@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::claude_cli::Lineage;
 use crate::control::{BlockedBy, Other, Receipt};
 
 /// How much of a task the ledger keeps. The file is for a person reading one
@@ -207,6 +208,11 @@ pub struct StopSnapshot {
     /// Whether it had subagents still at work, which start again when it is
     /// woken. A host whose subagents never do says `false`.
     pub unfinished_agents: Option<bool>,
+    /// Set when that is `None` only because it had just begun, which a look
+    /// at the whole transcript can still settle. A record without it is in
+    /// doubt for reasons unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settling: Option<bool>,
 }
 
 /// One process, and not a later one that was given its pid.
@@ -995,7 +1001,7 @@ impl Store {
         Ok(())
     }
 
-    fn read_body(&self, row: &OpRow) -> io::Result<QueuedMessage> {
+    pub(crate) fn read_body(&self, row: &OpRow) -> io::Result<QueuedMessage> {
         let path = self.body_path(&row.op_id);
         let message: QueuedMessage = serde_json::from_slice(&std::fs::read(&path)?)?;
         if message.op_id != row.op_id || Some(&message.session_id) != row.session_id.as_ref() {
@@ -1244,10 +1250,11 @@ impl Store {
     /// Import what an older office left, and whatever an older CLI still
     /// running has added since.
     pub fn migrate(&self) -> io::Result<()> {
-        self.migrate_with(crate::claude_cli::lineage)
+        let until = Instant::now() + Duration::from_secs(10);
+        self.migrate_with(|sid| crate::claude_cli::lineage(sid, until))
     }
 
-    fn migrate_with(&self, lineage: impl Fn(&str) -> Option<Vec<String>>) -> io::Result<()> {
+    fn migrate_with(&self, lineage: impl Fn(&str) -> Lineage) -> io::Result<()> {
         let Some(legacy) = &self.legacy else {
             return Ok(());
         };
@@ -1277,17 +1284,15 @@ impl Store {
         rows.extend(serde_json::from_slice::<LedgerRow>(&bytes[end..]).ok());
         for row in &mut rows {
             if row.host == "claude" && row.copy_of.is_none() {
-                match lineage(&row.session_id) {
-                    Some(ids) => {
-                        row.copy_of = ids.last().cloned();
-                        row.lineage = ids;
-                    }
-                    // Only a reply that started a copy was recorded with no role.
-                    None if row.role.is_empty() => {
-                        row.copy_of = Some(UNKNOWN_SOURCE.to_owned());
-                    }
-                    None => {}
-                }
+                let found = lineage(&row.session_id);
+                // Only a reply that started a copy was recorded with no role.
+                // Any other is known to be a dispatch, unless a record says
+                // otherwise, even if not every record could be read.
+                let copy = row.role.is_empty() || !found.ids.is_empty();
+                row.copy_of = found
+                    .source
+                    .or_else(|| copy.then(|| UNKNOWN_SOURCE.to_owned()));
+                row.lineage = found.ids;
             }
             if row.at == 0 && done.is_some() {
                 row.at = now();
@@ -1727,7 +1732,7 @@ fn last_written(row: &LedgerRow) -> io::Result<Option<SystemTime>> {
             // Unreadable projects must not look like a deleted transcript.
             let projects = crate::tasks::projects_root().ok_or(io::ErrorKind::NotFound)?;
             std::fs::read_dir(projects)?;
-            crate::claude_cli::transcript(&row.session_id)
+            crate::claude_cli::find_transcript(&row.session_id)?
         }
         "cursor" => log_in(crate::cursor::transcripts_dir()),
         "dsh" => log_in(crate::dsh::transcripts_dir()),
@@ -1803,6 +1808,62 @@ mod tests {
 
     fn row(sid: &str) -> LedgerRow {
         LedgerRow::new(sid, "claude", "backend", "/abs", "写接口")
+    }
+
+    /// Two conversations under one id are not a deleted one. Taken for that,
+    /// a task somebody works in again is dropped, and the phone never finds
+    /// it. Run apart: where the transcripts are is the whole process's.
+    #[test]
+    fn a_task_whose_transcript_is_in_doubt_is_kept() {
+        const APART: &str = "AO_STORE_TEST_APART";
+        if let Some(dir) = std::env::var_os(APART) {
+            let dir = Path::new(&dir);
+            // Nothing here may be anybody's real one.
+            let projects = crate::tasks::projects_root().unwrap();
+            for place in [projects, Store::from_env().dir, state_dir()] {
+                assert!(place.starts_with(dir), "{}", place.display());
+            }
+            assert!(Store::from_env().legacy.is_none());
+            let store = Store::at(dir);
+            store.compact(now() + 400 * DAY).unwrap();
+            let left = numbered(&store);
+            assert_eq!(left, pairs(&[("doubt", 1), ("last", 4)]));
+            return;
+        }
+        let dir = scratch("doubt");
+        let store = Store::at(&dir);
+        for sid in ["doubt", "closing", "gone", "last"] {
+            store.append_ledger(row(sid)).unwrap();
+            let end = op_row(sid, sid, OpKind::Finish, OpPhase::End, now());
+            append_jsonl(&store.ops_path(), &[end], false).unwrap();
+        }
+        let claude = dir.join("claude");
+        let talk = "{\"type\":\"user\"}\n";
+        for (project, sid, text) in [
+            ("a", "doubt", talk),
+            ("b", "doubt", talk),
+            ("a", "closing", "{\"type\":\"cost-state\"}\n"),
+        ] {
+            let project = claude.join("projects").join(project);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(format!("{sid}.jsonl")), text).unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::a_task_whose_transcript_is_in_doubt_is_kept",
+            ])
+            .env_clear()
+            .env(APART, &dir)
+            .env("HOME", dir.join("home"))
+            .env("TMPDIR", &dir)
+            .env("AGENT_OFFICE_SOCKET", dir.join("office/s.sock"))
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// One line as the released CLI writes it: five fields, no number.
@@ -1992,7 +2053,7 @@ mod tests {
         append(&old.join("remote-state.json"), "{}");
         age(&old.join("remote-state.json"), 500);
         let cutover = now() - 500;
-        let run = || store.migrate_with(|_| None).unwrap();
+        let run = || store.migrate_with(|_| Lineage::default()).unwrap();
         let want = pairs(&[("a", 1), ("b", 2), ("c", 3)]);
         let mark = store.dir.join("migration.json");
         let log = store.dir.join("cursor-b.log");
@@ -2039,7 +2100,7 @@ mod tests {
         let store = upgrading(&root);
         let ledger = root.join("old/dispatched.jsonl");
         append(&ledger, &old_line("first", "claude", "qa"));
-        let run = || store.migrate_with(|_| None).unwrap();
+        let run = || store.migrate_with(|_| Lineage::default()).unwrap();
         run();
         let cutover = store.cutover_at().unwrap();
         store.append_ledger(row("new-cli")).unwrap();
@@ -2098,11 +2159,22 @@ mod tests {
         append(&ledger, &old_line("lost", "claude", ""));
         append(&ledger, &old_line("orphan", "claude", ""));
         append(&ledger, &old_line("other", "cursor", ""));
+        append(&ledger, &old_line("unsure", "claude", "qa"));
+        append(&ledger, &old_line("unread", "claude", ""));
+        append(&ledger, &old_line("dispatched", "claude", "qa"));
+        let from = |ids: &[&str], sure: bool| Lineage {
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            source: ids.last().filter(|_| sure).map(|id| (*id).to_owned()),
+            sure,
+        };
         store
             .migrate_with(|sid| match sid {
-                "copy" => Some(vec!["root".into(), "source".into()]),
-                "orphan" => Some(vec!["not-dispatched".into()]),
-                _ => None,
+                "copy" => from(&["root", "source"], true),
+                "orphan" => from(&["not-dispatched"], true),
+                // It may have more, so which one it came from is not known.
+                "unsure" => from(&["root", "source"], false),
+                "unread" | "dispatched" => from(&[], false),
+                _ => from(&[], true),
             })
             .unwrap();
         let rows = store.ledger().unwrap();
@@ -2114,15 +2186,32 @@ mod tests {
                 Some("source"),
                 Some(UNKNOWN_SOURCE),
                 Some("not-dispatched"),
-                None
+                None,
+                Some(UNKNOWN_SOURCE),
+                Some(UNKNOWN_SOURCE),
+                // Its role says so, whatever could not be read.
+                None,
             ]
         );
         assert_eq!(rows[1].lineage, ["root", "source"]);
+        assert_eq!(rows[5].lineage, ["root", "source"]);
         let shown: Vec<_> = rows
             .iter()
             .map(|r| Task::from_files(&store, r, &rows, &[]).copy_of)
             .collect();
-        assert_eq!(shown, [None, Some(1), Some(0), Some(0), None]);
+        assert_eq!(
+            shown,
+            [
+                None,
+                Some(1),
+                Some(0),
+                Some(0),
+                None,
+                Some(0),
+                Some(0),
+                None
+            ]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2138,7 +2227,7 @@ mod tests {
             &old_line("planted", "claude", "pm"),
         );
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let err = store.migrate_with(|_| None).unwrap_err();
+        let err = store.migrate_with(|_| Lineage::default()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(store.ledger().unwrap().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
@@ -2990,6 +3079,7 @@ mod tests {
             transcript_at: Some(4096),
             descendants: Some(vec![ProcessId { pid: 9, start: 10 }]),
             unfinished_agents: Some(true),
+            settling: Some(true),
         };
         let op = new_op(&store, OP, OpKind::Stop);
         op.begin(Some("sid"), Some(before.clone())).unwrap();

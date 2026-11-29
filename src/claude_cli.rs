@@ -2,11 +2,12 @@
 //! sessions. Every command here has a deadline: a hung one would hold the
 //! operation's locks, or leave the window without its answer.
 
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -122,6 +123,7 @@ pub fn run(
 ) -> Result<Output, RunError> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        .env_remove(crate::control::TOLD)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -203,60 +205,453 @@ pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
     serde_json::from_str(json).map_err(|e| format!("claude agents 的结果读不了：{e}"))
 }
 
-/// The sessions `session_id` was copied from, its direct source last. `None`
-/// when it is no copy, or its transcript cannot be found or read.
-pub fn lineage(session_id: &str) -> Option<Vec<String>> {
-    let found = transcript(session_id)?;
-    let file = std::fs::File::open(&found)
-        .inspect_err(|e| eprintln!("agent-office: 读 {} 失败：{e}", found.display()))
-        .ok()?;
-    let mut head = Vec::new();
-    file.take(LINEAGE_HEAD)
-        .read_to_end(&mut head)
-        .inspect_err(|e| eprintln!("agent-office: 读 {} 失败：{e}", found.display()))
-        .ok()?;
-    derived_from(&head, session_id)
+/// Where a session came from, as all the files named after it say.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lineage {
+    /// Every session any record names. One found is certain even if `!sure`.
+    pub ids: Vec<String>,
+    /// The direct source: only when nothing was missed and every record
+    /// agrees. A session's history can grow, so two need not.
+    pub source: Option<String>,
+    /// Whether no record can have been missed. Only with this do no `ids`
+    /// mean that it is nobody's copy.
+    pub sure: bool,
 }
 
-/// The record comes before the copied conversation, about a kilobyte in.
-const LINEAGE_HEAD: u64 = 1024 * 1024;
+/// What every such record has in it, as it is written.
+const MARK: &[u8] = b"derived-from";
+/// The bytes before the place reading stopped, to notice a rewritten file.
+const GUARD: usize = 64;
+/// How long a line that is just being written may take to be whole.
+const HALF_WAIT: Duration = Duration::from_secs(1);
 
-#[derive(Deserialize)]
-struct DerivedFrom {
-    r#type: String,
-    #[serde(rename = "sessionId")]
-    session_id: String,
-    sessions: Vec<Ancestor>,
+/// Read in full, as a record can come megabytes into a file, after the
+/// conversation, or in one that has none. Past `until`, what is left unread
+/// may have one. Only for who is about to act: files can be hundreds of
+/// megabytes.
+pub fn lineage(session_id: &str, until: Instant) -> Lineage {
+    crate::tasks::projects_root().map_or_else(Lineage::default, |projects| {
+        lineage_in(&projects, session_id, until)
+    })
 }
 
-#[derive(Deserialize)]
-struct Ancestor {
-    id: String,
-}
-
-fn derived_from(head: &[u8], session_id: &str) -> Option<Vec<String>> {
-    head.split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<DerivedFrom>(line).ok())
-        // A copy of a copy can carry its source's own record along.
-        .find(|r| r.r#type == "derived-from" && r.session_id == session_id)
-        .map(|r| r.sessions.into_iter().map(|a| a.id).collect::<Vec<_>>())
-        .filter(|ids| !ids.is_empty())
-}
-
-/// Claude Code's transcript of `session_id`, whichever project it is under.
-pub fn transcript(session_id: &str) -> Option<PathBuf> {
-    transcript_in(&crate::tasks::projects_root()?, session_id)
-}
-
-fn transcript_in(projects: &Path, session_id: &str) -> Option<PathBuf> {
+fn lineage_in(projects: &Path, session_id: &str, until: Instant) -> Lineage {
     if !crate::store::valid_id(session_id) {
-        return None;
+        return Lineage::default();
     }
-    std::fs::read_dir(projects)
-        .ok()?
-        .flatten()
-        .map(|project| project.path().join(format!("{session_id}.jsonl")))
-        .find(|p| p.is_file())
+    let name = format!("{session_id}.jsonl");
+    let read = || -> io::Result<(Vec<Vec<String>>, bool)> {
+        let (mut records, mut sure) = (Vec::new(), true);
+        for path in files_named(projects, &name)? {
+            match Sources::of(&path, session_id, until) {
+                Ok((found, all)) => {
+                    records.extend(found);
+                    sure &= all;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+                // The others can still show a relative.
+                Err(_) => sure = false,
+            }
+        }
+        Ok((records, sure))
+    };
+    // One that was listed can be gone again: look once more.
+    let read = read().or_else(|e| match e.kind() {
+        io::ErrorKind::NotFound => read(),
+        _ => Err(e),
+    });
+    let Ok((records, sure)) = read else {
+        return Lineage::default();
+    };
+    let source = records
+        .first()
+        .filter(|first| sure && records.iter().all(|r| r == *first))
+        .and_then(|first| first.last().cloned());
+    let mut ids: Vec<String> = Vec::new();
+    for id in records.into_iter().flatten() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Lineage { ids, source, sure }
+}
+
+/// One file's records so far. A file is only added to, so the next look goes
+/// on from there.
+#[derive(Debug, Default, Clone)]
+struct Sources {
+    file: (u64, u64),
+    size: u64,
+    modified: Option<SystemTime>,
+    /// The end of the last whole line.
+    at: u64,
+    guard: Vec<u8>,
+    records: Vec<Vec<String>>,
+    /// Some whole line may have been one, and could not be read.
+    missed: bool,
+}
+
+static SOURCES: Mutex<Option<HashMap<PathBuf, Sources>>> = Mutex::new(None);
+
+/// What a line says of where a session came from.
+enum Said {
+    Nothing,
+    From(Vec<String>),
+    Unclear,
+}
+
+fn said(line: &[u8], session_id: &str) -> Said {
+    #[derive(Deserialize)]
+    struct Record {
+        #[serde(default)]
+        r#type: serde_json::Value,
+        #[serde(default, rename = "sessionId")]
+        session_id: serde_json::Value,
+        #[serde(default)]
+        sessions: serde_json::Value,
+    }
+    let Ok(record) = serde_json::from_slice::<Record>(line) else {
+        return Said::Unclear;
+    };
+    // Conversations can mention it, and a copy's copy can carry the record
+    // its source had.
+    if record.r#type != "derived-from"
+        || (record.session_id.is_string() && record.session_id != session_id)
+    {
+        return Said::Nothing;
+    }
+    let ids = record.sessions.as_array().and_then(|all| {
+        let ids = all.iter().map(|s| s["id"].as_str().map(str::to_owned));
+        ids.collect::<Option<Vec<_>>>()
+    });
+    match ids {
+        Some(ids) if record.session_id.is_string() && !ids.is_empty() => Said::From(ids),
+        _ => Said::Unclear,
+    }
+}
+
+/// Whether the start of a line can be a record's: they all begin with their
+/// type, so another type there rules it out.
+fn may_become_one(half: &[u8]) -> bool {
+    let record = br#"{"type":"derived-from""#;
+    let typed = br#"{"type":""#;
+    let another =
+        half.starts_with(typed) && !record.starts_with(&half[..half.len().min(record.len())]);
+    !another
+}
+
+fn has_mark(bytes: &[u8]) -> bool {
+    bytes.windows(MARK.len()).any(|w| w == MARK)
+}
+
+impl Sources {
+    /// The records in `path`, and whether those are all.
+    fn of(path: &Path, session_id: &str, until: Instant) -> io::Result<(Vec<Vec<String>>, bool)> {
+        let lock = || SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = lock().get_or_insert_default().remove(path);
+        let mut seen = kept.unwrap_or_default();
+        let half_until = until.min(Instant::now() + HALF_WAIT);
+        let all = loop {
+            match seen.read_on(path, session_id, until)? {
+                Got::All => break true,
+                Got::HalfLine if Instant::now() < half_until => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Got::HalfLine | Got::OutOfTime => break false,
+            }
+        };
+        let found = (seen.records.clone(), all && !seen.missed);
+        lock()
+            .get_or_insert_default()
+            .insert(path.to_path_buf(), seen);
+        Ok(found)
+    }
+
+    fn still_fits(&self, file: &mut std::fs::File, meta: &std::fs::Metadata) -> io::Result<bool> {
+        let rewritten = meta.len() == self.size && meta.modified().ok() != self.modified;
+        if crate::claude_state::file_id(meta) != self.file || meta.len() < self.size || rewritten {
+            return Ok(false);
+        }
+        let mut guard = vec![0; self.guard.len()];
+        file.seek(SeekFrom::Start(self.at - guard.len() as u64))?;
+        file.read_exact(&mut guard)?;
+        Ok(guard == self.guard)
+    }
+
+    fn read_on(&mut self, path: &Path, session_id: &str, until: Instant) -> io::Result<Got> {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !self.still_fits(&mut file, &meta)? {
+            *self = Self::default();
+        }
+        self.file = crate::claude_state::file_id(&meta);
+        (self.size, self.modified) = (meta.len(), meta.modified().ok());
+        if self.at == self.size {
+            return Ok(Got::All);
+        }
+        file.seek(SeekFrom::Start(self.at))?;
+        let mut file = io::BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let (mut length, mut marked, mut long) = (0, false, false);
+            // A long line is looked through in parts that overlap.
+            while line.last() != Some(&b'\n') {
+                if Instant::now() >= until {
+                    return Ok(Got::OutOfTime);
+                }
+                if line.len() as u64 >= LONGEST {
+                    long = true;
+                    line.drain(..line.len() - GUARD);
+                }
+                let room = LONGEST - line.len() as u64;
+                let read = file.by_ref().take(room).read_until(b'\n', &mut line)?;
+                if read == 0 {
+                    break;
+                }
+                length += read as u64;
+                marked |= has_mark(&line);
+            }
+            if length == 0 {
+                return Ok(Got::All);
+            }
+            if line.last() != Some(&b'\n') {
+                let whole = !long && serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_ok();
+                let none = match (marked, long) {
+                    (true, true) => false,
+                    (true, false) => matches!(said(&line, session_id), Said::Nothing),
+                    // Cut where it may still come: nothing rules it out.
+                    (false, _) => whole || (!long && !may_become_one(&line)),
+                };
+                return Ok(if none { Got::All } else { Got::HalfLine });
+            }
+            if marked {
+                match said(&line, session_id) {
+                    _ if long => self.missed = true,
+                    Said::From(ids) => self.records.push(ids),
+                    Said::Unclear => self.missed = true,
+                    Said::Nothing => {}
+                }
+            }
+            self.at += length;
+            self.guard
+                .extend_from_slice(&line[line.len().saturating_sub(GUARD)..]);
+            self.guard.drain(..self.guard.len().saturating_sub(GUARD));
+        }
+    }
+}
+
+enum Got {
+    /// All there is, but for a last line that cannot be a record.
+    All,
+    /// All but a last line that may become one.
+    HalfLine,
+    OutOfTime,
+}
+
+/// Claude Code's transcript of `session_id`, whichever project it is under,
+/// for whoever need not tell "there is none" from "cannot be told".
+pub fn transcript(session_id: &str) -> Option<PathBuf> {
+    find_transcript(session_id).ok().flatten()
+}
+
+/// The same. `None` is a session with no conversation on disk, and an error
+/// is one whose conversation cannot be told: never take that for none.
+pub fn find_transcript(session_id: &str) -> io::Result<Option<PathBuf>> {
+    let projects = crate::tasks::projects_root()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Claude 的目录"))?;
+    find_transcript_in(&projects, session_id)
+}
+
+fn find_transcript_in(projects: &Path, session_id: &str) -> io::Result<Option<PathBuf>> {
+    if !crate::store::valid_id(session_id) {
+        return Ok(None);
+    }
+    let name = format!("{session_id}.jsonl");
+    // One that was listed can be gone again: look once more.
+    match look_for(projects, &name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => look_for(projects, &name),
+        found => found,
+    }
+}
+
+fn look_for(projects: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    pick_transcript(&files_named(projects, name)?)
+}
+
+fn files_named(projects: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for project in std::fs::read_dir(projects)? {
+        let path = project?.path().join(name);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => found.push(path),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Listed in any order, they would be told apart differently each time.
+    found.sort();
+    Ok(found)
+}
+
+/// Every session's files, listed once for a round that asks about many: a
+/// look for each would go through all the projects every time. Hold it for
+/// that one round. A later file is seen by the next.
+pub struct Transcripts(Result<HashMap<String, Vec<PathBuf>>, String>);
+
+impl Transcripts {
+    pub fn list() -> Self {
+        let projects = crate::tasks::projects_root();
+        Self(
+            projects
+                .ok_or_else(|| "找不到 Claude 的目录".to_owned())
+                .and_then(|projects| Self::list_in(&projects).map_err(|e| e.to_string())),
+        )
+    }
+
+    fn list_in(projects: &Path) -> io::Result<HashMap<String, Vec<PathBuf>>> {
+        let mut all: HashMap<_, Vec<_>> = HashMap::new();
+        for project in std::fs::read_dir(projects)? {
+            let files = match std::fs::read_dir(project?.path()) {
+                Ok(files) => files,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for file in files {
+                let file = file?;
+                let name = file.file_name();
+                let id = name.to_str().and_then(|name| name.strip_suffix(".jsonl"));
+                if let Some(id) = id
+                    && !file.file_type()?.is_dir()
+                {
+                    all.entry(id.to_owned()).or_default().push(file.path());
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// What [`find_transcript`] answers, from this list.
+    pub fn find(&self, session_id: &str) -> io::Result<Option<PathBuf>> {
+        let all = self.0.as_ref().map_err(|e| io::Error::other(e.clone()))?;
+        let Some(files) = all.get(session_id) else {
+            return Ok(None);
+        };
+        match pick_transcript(files) {
+            // One of them is gone since.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => find_transcript(session_id),
+            found => found,
+        }
+    }
+}
+
+/// Which of the files named after one session is its transcript. Moving
+/// between worktrees can leave one with only closing records, and neither size
+/// nor age says which of two conversations is the one. `None` and an error
+/// mean what they do for [`find_transcript`].
+pub(crate) fn pick_transcript(candidates: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    let mut talks = Vec::new();
+    for path in candidates {
+        match known_conversation(path)? {
+            Some(false) => {}
+            Some(true) => talks.push(path),
+            // With no other to mistake it for, its reader allows for the gap.
+            None if candidates.len() == 1 => talks.push(path),
+            None => {
+                let error = format!("看不出 {} 里有没有对话", path.display());
+                return Err(io::Error::other(error));
+            }
+        }
+    }
+    match talks[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        [one, ..] => {
+            let error = format!("{} 等 {} 份都有对话", one.display(), talks.len());
+            Err(io::Error::other(error))
+        }
+    }
+}
+
+/// What a file was when it was read, and whether it has a conversation.
+type Seen = ((u64, u64), u64, SystemTime, Option<bool>);
+
+static CONVERSATIONS: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
+
+/// [`has_conversation`], read again only once the file has changed.
+fn known_conversation(path: &Path) -> io::Result<Option<bool>> {
+    let meta = std::fs::metadata(path)?;
+    let (id, size, at) = (
+        crate::claude_state::file_id(&meta),
+        meta.len(),
+        meta.modified()?,
+    );
+    let cache = || CONVERSATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((was, before, then, known)) = cache().get_or_insert_default().get(path)
+        && (*was, *before, *then) == (id, size, at)
+    {
+        return Ok(*known);
+    }
+    let known = has_conversation(path)?;
+    let mut cache = cache();
+    let cache = cache.get_or_insert_default();
+    if cache.len() >= CACHED {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (id, size, at, known));
+    Ok(known)
+}
+
+/// Files kept in memory. Past it the cache starts over.
+const CACHED: usize = 4096;
+
+/// Longer, and a line is not read to tell. The bridge has the same limit.
+const LONGEST: u64 = 16 << 20;
+
+/// Whether anybody speaks in it, read only as far as it takes. `None` when a
+/// line before that cannot be read.
+fn has_conversation(path: &Path) -> io::Result<Option<bool>> {
+    #[derive(Deserialize)]
+    struct Kind {
+        r#type: String,
+    }
+    let mut file = io::BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = file
+            .by_ref()
+            .take(LONGEST + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(Some(false));
+        }
+        if read as u64 > LONGEST {
+            return Ok(None);
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<Kind>(&line) {
+            Ok(kind) if kind.r#type == "user" || kind.r#type == "assistant" => {
+                return Ok(Some(true));
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -337,23 +732,441 @@ mod tests {
         }
     }
 
-    /// The wrong ancestor files a copy under somebody else's task, and a copy
-    /// of a copy may carry its source's own record in front of its own.
+    /// Files for `copy` in a folder of its own, and what they say together.
+    struct Copied(PathBuf);
+
+    impl Copied {
+        fn new(name: &str) -> Self {
+            let id = std::process::id();
+            let root = std::env::temp_dir().join(format!("ao-cli-from-{name}-{id}"));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn file(&self, project: &str) -> PathBuf {
+            std::fs::create_dir_all(self.0.join(project)).unwrap();
+            self.0.join(project).join("copy.jsonl")
+        }
+
+        fn write(&self, project: &str, text: impl AsRef<[u8]>) {
+            std::fs::write(self.file(project), text).unwrap();
+        }
+
+        fn add(&self, project: &str, text: impl AsRef<[u8]>) {
+            let mut options = std::fs::File::options();
+            let mut file = options.append(true).open(self.file(project)).unwrap();
+            io::Write::write_all(&mut file, text.as_ref()).unwrap();
+        }
+
+        fn lineage(&self) -> Lineage {
+            lineage_in(&self.0, "copy", Instant::now() + Duration::from_secs(20))
+        }
+
+        /// Its ancestors, its direct source, and whether that is all.
+        fn says(&self) -> (String, Option<String>, bool) {
+            let got = self.lineage();
+            (got.ids.join(" "), got.source, got.sure)
+        }
+    }
+
+    impl Drop for Copied {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn came_from(sid: &str, ids: &[&str]) -> String {
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"type":"x","id":id,"via":"fork"}))
+            .collect();
+        let ids = serde_json::Value::from(ids);
+        format!(r#"{{"type":"derived-from","v":1,"sessionId":"{sid}","sessions":{ids}}}"#) + "\n"
+    }
+
+    const TALK: &str = "{\"type\":\"user\"}\n";
+
+    fn said(ids: &str, source: Option<&str>, sure: bool) -> (String, Option<String>, bool) {
+        (ids.to_owned(), source.map(str::to_owned), sure)
+    }
+
+    /// The wrong ancestor files a copy under somebody else's task, a missed
+    /// one lets two sessions change the same files, and one that only may
+    /// have been missed must not pass for none.
     #[test]
-    fn a_copy_names_its_own_ancestors_with_the_direct_source_last() {
-        let head = concat!(
-            "{\"type\":\"user\"}\n",
-            "not json\n",
-            r#"{"type":"derived-from","v":1,"sessionId":"source","sessions":[{"id":"wrong"}]}"#,
-            "\n",
-            r#"{"type":"derived-from","v":1,"sessionId":"copy","sessions":[{"type":"x","id":"root","via":"fork"},{"type":"x","id":"source","via":"fork"}]}"#,
-            "\n{\"cut",
+    fn every_record_counts_and_only_a_full_look_proves_there_is_none() {
+        let long = format!(
+            "{{\"type\":\"user\",\"text\":\"{}\"}}\n",
+            "x".repeat(3 << 20)
         );
+        let mention = r#"{"type":"user","text":"a derived-from record"}"#.to_owned() + "\n";
+        let ours = came_from("copy", &["root", "source"]);
+        let another = came_from("source", &["wrong"]);
+        let got = |files: &[&str]| {
+            let copy = Copied::new("records");
+            for (n, text) in files.iter().enumerate() {
+                copy.write(&format!("p{n}"), text);
+            }
+            copy.says()
+        };
+        let found = said("root source", Some("source"), true);
+        let none = said("", None, true);
+        assert_eq!(got(&[]), none, "new, and nobody's copy");
+        for text in ["", TALK, &mention, &another, &long] {
+            assert_eq!(got(&[text]), none, "{:.60}", text);
+        }
+        for before in ["", TALK, "not json\n", &mention, &another, &long] {
+            assert_eq!(got(&[&format!("{before}{ours}")]), found, "{before:.60}");
+            assert_eq!(got(&[&format!("{before}{ours}{TALK}")]), found);
+            // In a file with a conversation, or in one without.
+            assert_eq!(got(&[before, &ours]), found);
+        }
+        // They need not agree, and then no direct source is certain.
+        let grown = format!("{}{ours}", came_from("copy", &["root"]));
+        assert_eq!(got(&[&grown]), said("root source", None, true));
+        let other = came_from("copy", &["else"]);
+        assert_eq!(got(&[&ours, &other]), said("root source else", None, true));
+        assert_eq!(got(&[&ours, &ours]), found);
+
+        // Broken, a line is in doubt only if it may have been one.
+        for harmless in ["not json\n", "{\"type\":\"deri\n", "\n", "[]\n"] {
+            assert_eq!(got(&[harmless]), none, "{harmless:?}");
+        }
+        for broken in [
+            "{\"type\":\"derived-from\",\"sessio\n",
+            "{\"type\":\"user\",\"text\":\"derived-from\n",
+            "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"x\"}]}\n",
+            "{\"type\":\"derived-from\",\"sessionId\":\"copy\"}\n",
+            "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[]}\n",
+            "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[{\"id\":1}]}\n",
+        ] {
+            assert_eq!(got(&[broken]), said("", None, false), "{broken:?}");
+            // What was found is certain, but there may be more.
+            let both = format!("{broken}{ours}");
+            assert_eq!(got(&[&both]), said("root source", None, false));
+            assert_eq!(got(&[broken, &ours]), said("root source", None, false));
+        }
+        let bad = lineage_in(Path::new("/"), "../copy", Instant::now());
+        assert!(!bad.sure);
+    }
+
+    /// Too long to take in, a line can still be looked through for the words
+    /// every record has, also where two parts meet.
+    #[test]
+    fn a_line_past_the_limit_is_in_doubt_only_with_the_mark() {
+        let limit = usize::try_from(LONGEST).unwrap();
+        let around = |mark: &str, at: usize| {
+            let mut line = vec![b'x'; limit + 1000];
+            line[at..at + mark.len()].copy_from_slice(mark.as_bytes());
+            line.push(b'\n');
+            line.extend(came_from("copy", &["source"]).into_bytes());
+            let copy = Copied::new("long");
+            copy.write("p", line);
+            copy.says()
+        };
+        assert_eq!(around("", 0), said("source", Some("source"), true));
+        for at in [0, limit - 6, limit + 900] {
+            assert_eq!(
+                around("derived-from", at),
+                said("source", None, false),
+                "{at}"
+            );
+        }
+    }
+
+    /// A session at work is written to all the time. Half a line is waited
+    /// for, and only one that may still become a record is in doubt.
+    #[test]
+    fn half_a_line_is_in_doubt_only_if_it_may_become_a_record() {
+        let copy = Copied::new("half");
+        let half = |text: &str| {
+            copy.write("p", format!("{TALK}{text}"));
+            copy.says()
+        };
+        let ours = came_from("copy", &["source"]);
+        for doubt in [
+            "{",
+            "{\"ty",
+            "{\"type\":\"derived-fr",
+            "{\"parentUuid\":\"x\",\"ty",
+            "{\"type\":\"user\",\"text\":\"derived-from",
+            ours.trim_end(),
+        ] {
+            let start = Instant::now();
+            assert_eq!(half(doubt), said("", None, false), "{doubt:?}");
+            let took = start.elapsed();
+            assert!(took >= HALF_WAIT && took < HALF_WAIT * 3, "{took:?}");
+        }
+        for harmless in [
+            "{\"type\":\"user\",\"te",
+            "{\"type\":\"dx",
+            "{\"uuid\":\"x\"}",
+        ] {
+            let start = Instant::now();
+            assert_eq!(half(harmless), said("", None, true), "{harmless:?}");
+            assert!(start.elapsed() < HALF_WAIT, "there is nothing to wait for");
+        }
+        // It is whole a moment later.
+        let (head, rest) = ours.split_at(30);
+        copy.write("p", format!("{TALK}{head}"));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                copy.add("p", rest);
+            });
+            assert_eq!(copy.says(), said("source", Some("source"), true));
+        });
+    }
+
+    /// The largest real one is this big. A first look has to leave a stop the
+    /// time it needs, and the looks right before the wake come seconds later.
+    /// Run in release builds; the times are in what it prints.
+    #[test]
+    fn a_huge_file_is_read_in_a_fraction_of_the_budget() {
+        let copy = Copied::new("huge");
+        let line = format!(
+            "{{\"type\":\"user\",\"text\":\"{}\"}}\n",
+            "x-d".repeat(20_000)
+        );
+        let mut out = io::BufWriter::new(std::fs::File::create(copy.file("p")).unwrap());
+        for _ in 0..250_000_000 / line.len() {
+            io::Write::write_all(&mut out, line.as_bytes()).unwrap();
+        }
+        drop(out);
+        copy.add("p", came_from("copy", &["one"]));
+        let size = std::fs::metadata(copy.file("p")).unwrap().len();
+        let timed = || {
+            let start = Instant::now();
+            assert_eq!(copy.says(), said("one", Some("one"), true));
+            start.elapsed()
+        };
+        let (first, again) = (timed(), timed());
+        copy.add("p", &line);
+        let added = timed();
+        println!("{size} bytes: first {first:?}, unchanged {again:?}, added to {added:?}");
+        if cfg!(not(debug_assertions)) {
+            // Half of the 45 seconds one operation has.
+            assert!(first < Duration::from_millis(22_500), "{first:?}");
+        }
+        assert!(
+            again * 10 < first && added * 10 < first,
+            "{again:?} {added:?}"
+        );
+    }
+
+    /// The next look goes on from the last one. What is added must not be
+    /// missed, nor may a file that was changed be taken for the one read.
+    #[test]
+    fn a_later_look_sees_what_was_added_and_what_was_replaced() {
+        let copy = Copied::new("later");
+        let none = said("", None, true);
+        let (first, second) = (came_from("copy", &["one"]), came_from("copy", &["two"]));
+        copy.write("p", TALK.repeat(50));
+        assert_eq!(copy.says(), none);
+        copy.add("p", &first);
+        assert_eq!(copy.says(), said("one", Some("one"), true));
+        copy.add("p", TALK);
         assert_eq!(
-            derived_from(head.as_bytes(), "copy"),
-            Some(vec!["root".to_owned(), "source".to_owned()])
+            copy.says(),
+            said("one", Some("one"), true),
+            "once, not twice"
         );
-        assert_eq!(derived_from(head.as_bytes(), "another"), None);
+        copy.write("q", &second);
+        assert_eq!(copy.says(), said("one two", None, true), "another file");
+        std::fs::remove_file(copy.file("q")).unwrap();
+        assert_eq!(copy.says(), said("one", Some("one"), true));
+
+        // Rewritten in place: longer, as long as it was, and shorter.
+        let long = format!("{}{second}{}", TALK.repeat(60), "{}\n".repeat(40));
+        copy.write("p", &long);
+        assert_eq!(copy.says(), said("two", Some("two"), true));
+        copy.write("p", long.replace("two", "six"));
+        assert_eq!(copy.says(), said("six", Some("six"), true));
+        copy.write("p", TALK);
+        assert_eq!(copy.says(), none);
+        // Put in its place, with the same end.
+        let other = copy.0.join("other");
+        std::fs::write(&other, format!("{first}{TALK}")).unwrap();
+        std::fs::rename(other, copy.file("p")).unwrap();
+        assert_eq!(copy.says(), said("one", Some("one"), true));
+
+        // Longer, and the same around where reading stopped: only which file
+        // it is tells that its start is another.
+        let replace = |id: &str, more: usize| {
+            let other = copy.0.join("other");
+            let text = format!("{}{}", came_from("copy", &[id]), TALK.repeat(60 + more));
+            std::fs::write(&other, text).unwrap();
+            std::fs::rename(other, copy.file("p")).unwrap();
+            copy.says()
+        };
+        assert_eq!(replace("two", 0), said("two", Some("two"), true));
+        assert_eq!(replace("six", 1), said("six", Some("six"), true));
+
+        // Cut off by the time, it is in doubt and goes on from there.
+        copy.write("p", format!("{}{second}", TALK.repeat(10)));
+        let late = lineage_in(&copy.0, "copy", Instant::now());
+        assert_eq!((late.ids.len(), late.source, late.sure), (0, None, false));
+        assert_eq!(copy.says(), said("two", Some("two"), true));
+        // A folder that cannot be read may have one, and so may a file.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        copy.write("q", TALK);
+        mode(&copy.file("q"), 0o000);
+        assert_eq!(
+            copy.says(),
+            said("two", None, false),
+            "the other still counts"
+        );
+        mode(&copy.0.join("q"), 0o000);
+        assert!(!copy.says().2);
+        mode(&copy.0.join("q"), 0o700);
+    }
+
+    /// Read in place of the conversation, a file of closing records says that
+    /// nothing was ever started. But a lone file cannot be the wrong one, and
+    /// refusing it for one bad line would stop a session that works.
+    #[test]
+    fn only_a_choice_between_files_is_ever_in_doubt() {
+        let root = std::env::temp_dir().join(format!("ao-cli-two-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let find = |files: &[&[u8]]| {
+            let projects = root.join("projects");
+            for (n, text) in files.iter().enumerate() {
+                let dir = projects.join(format!("p{n}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("sid.jsonl"), text).unwrap();
+            }
+            std::fs::create_dir_all(projects.join("other")).unwrap();
+            std::fs::write(projects.join("a file"), "").unwrap();
+            let got = find_transcript_in(&projects, "sid");
+            std::fs::remove_dir_all(&projects).unwrap();
+            let project = |p: PathBuf| p.parent().unwrap().file_name().unwrap().to_owned();
+            got.map(|p| p.map(|p| project(p).into_string().unwrap()))
+                .map_err(|e| e.to_string())
+        };
+        let end = b"{\"type\":\"last-prompt\"}\n\n{\"type\":\"cost-state\"}\n";
+        let talk = b"\n{\"type\":\"mode\"}\n{\"type\":\"user\"}\nnot json\n";
+        let reply = b"{\"type\":\"assistant\"}";
+        let mut long = vec![b' '; 16 << 20];
+        long.extend(b"\n");
+        let fits = [&long[1..], talk].concat();
+        let long = [&long[..], talk].concat();
+        assert_eq!(find(&[]), Ok(None));
+        assert_eq!(find(&[end]), Ok(None));
+        assert_eq!(find(&[b""]), Ok(None));
+        assert_eq!(find(&[end, b"", end]), Ok(None));
+        for text in [&talk[..], reply, &fits] {
+            assert_eq!(find(&[text]), Ok(Some("p0".into())));
+            assert_eq!(find(&[end, text, b""]), Ok(Some("p1".into())));
+            assert!(find(&[text, end, text]).is_err(), "two conversations");
+        }
+        let bad: [&[u8]; 4] = [
+            &long,
+            b"{\"type\":\"mode\"}\nnot json\n{\"type\":\"user\"}\n",
+            b"{\"type\":\"mode\"}\n{\"type\":\"us",
+            b"{\"type\":1}\n",
+        ];
+        for text in bad {
+            let shown = String::from_utf8_lossy(&text[text.len().saturating_sub(40)..]);
+            assert_eq!(find(&[text]), Ok(Some("p0".into())), "alone: {shown}");
+            assert!(find(&[text, end]).is_err(), "beside a stub: {shown}");
+            assert!(find(&[talk, text]).is_err(), "beside a talk: {shown}");
+        }
+        // A folder that cannot be read may have held one.
+        assert!(find_transcript_in(&root.join("gone"), "sid").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = root.join("locked/p");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("sid.jsonl");
+            std::fs::write(&file, talk).unwrap();
+            let mode = |path: &Path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(&file, 0o000);
+            assert!(find_transcript_in(&root.join("locked"), "sid").is_err());
+            mode(&file, 0o600);
+            mode(&dir, 0o000);
+            assert!(find_transcript_in(&root.join("locked"), "sid").is_err());
+            mode(&dir, 0o700);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The window asks about every task each round. Looked for one by one, or
+    /// read again, hundreds of them keep the disk busy all day. But a second
+    /// conversation must show in the very next round. The second round below
+    /// can read no file and list no folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_round_over_many_sessions_lists_once_and_reads_only_what_changed() {
+        use crate::claude_state::inspect_in;
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ao-cli-many-{}", std::process::id()));
+        let project = |n: usize| root.join(format!("p{n}"));
+        for n in 0..4 {
+            std::fs::create_dir_all(project(n)).unwrap();
+        }
+        let ids: Vec<String> = (0..300).map(|n| format!("many-{n}")).collect();
+        let file = |n: usize, id: &str| project(n % 3).join(format!("{id}.jsonl"));
+        let said = |text: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        for (n, id) in ids.iter().enumerate() {
+            std::fs::write(file(n, id), said(id)).unwrap();
+        }
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let list = || Transcripts(Transcripts::list_in(&root).map_err(|e| e.to_string()));
+        let reply = |all: &Transcripts, id: &str| inspect_in(all, id, None).reply.map(|r| r.text);
+
+        let first = list();
+        for id in &ids {
+            assert_eq!(reply(&first, id).as_deref(), Some(&**id));
+        }
+        let second = list();
+        for (n, id) in ids.iter().enumerate() {
+            mode(&file(n, id), 0o000);
+        }
+        for n in 0..4 {
+            // What is in it can be looked at by name, and not listed.
+            mode(&project(n), 0o100);
+        }
+        mode(&root, 0o100);
+        let again: Vec<_> = ids.iter().map(|id| reply(&second, id)).collect();
+        mode(&root, 0o700);
+        for n in 0..4 {
+            mode(&project(n), 0o700);
+        }
+        for (n, id) in ids.iter().enumerate() {
+            mode(&file(n, id), 0o600);
+        }
+        for (id, again) in ids.iter().zip(again) {
+            assert_eq!(again.as_deref(), Some(&**id), "it was read again");
+        }
+
+        // Added to, and one with a second conversation beside it.
+        let mut text = std::fs::read_to_string(file(0, &ids[0])).unwrap();
+        text += &said("新的回复");
+        std::fs::write(file(0, &ids[0]), text).unwrap();
+        let beside = project(3).join(format!("{}.jsonl", ids[1]));
+        std::fs::write(&beside, said("另一份")).unwrap();
+        let third = list();
+        assert_eq!(reply(&third, &ids[0]).as_deref(), Some("新的回复"));
+        assert!(third.find(&ids[1]).is_err());
+        assert_eq!(inspect_in(&third, &ids[1], None).transcript_at, None);
+        assert_eq!(third.find("no-such").unwrap(), None);
+        mode(&project(3), 0o000);
+        let unread = list().find(&ids[2]);
+        mode(&project(3), 0o700);
+        assert!(unread.is_err(), "it may have had one");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A ledger line is data: an id with a path in it must not pick the file
@@ -363,11 +1176,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ao-cli-transcript-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("projects/repo")).unwrap();
-        std::fs::write(root.join("projects/repo/sid.jsonl"), "").unwrap();
-        std::fs::write(root.join("outside.jsonl"), "").unwrap();
-        let projects = root.join("projects");
-        assert!(transcript_in(&projects, "sid").is_some());
-        assert!(transcript_in(&projects, "../../outside").is_none());
+        let talk = r#"{"type":"user"}"#;
+        std::fs::write(root.join("projects/repo/sid.jsonl"), talk).unwrap();
+        std::fs::write(root.join("outside.jsonl"), talk).unwrap();
+        let find = |id| find_transcript_in(&root.join("projects"), id).unwrap();
+        assert!(find("sid").is_some());
+        assert!(find("../../outside").is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1791,9 +1791,19 @@ fn dispatch_submit(
             Err((code, error)) => refuse(code, error),
         };
     };
+    let unclaimed = |error| {
+        print(unclaimed(
+            host,
+            role_id,
+            &dir_text,
+            Code::Locked,
+            error,
+            Some(op_id),
+        ))
+    };
     let store = match Store::open() {
         Ok(store) => store,
-        Err(e) => return refuse(Code::Locked, format!("准备派活台账失败：{e}")),
+        Err(e) => return unclaimed(format!("准备派活台账失败：{e}")),
     };
     let fp = crate::store::fingerprint(OpKind::Dispatch, host, role_id, &dir_text, "", task);
     // Asked first: a retry hears what became of it even while the office is
@@ -1810,7 +1820,7 @@ fn dispatch_submit(
             };
             return print(receipt(Err((error, None))));
         }
-        Err(e) => return refuse(Code::Locked, format!("拿不到操作锁，没有派：{e}")),
+        Err(e) => return unclaimed(format!("拿不到操作锁，这次没有派：{e}")),
     };
     let bin = match ready() {
         Ok(bin) => bin,
@@ -1862,6 +1872,30 @@ fn submit_failure(
             retry => retry,
         };
         line["retry"] = serde_json::json!(retry);
+    }
+    line
+}
+
+/// The same, before the id was claimed. This try started nothing, but it may
+/// be the retry of one that did, and only a look that finds nothing under the
+/// id rules that out.
+fn unclaimed(
+    host: &str,
+    role: &str,
+    dir: &str,
+    code: Code,
+    error: String,
+    op_id: Option<&str>,
+) -> serde_json::Value {
+    let e = StartError {
+        code,
+        error,
+        unsent: true,
+    };
+    let mut line = submit_failure(host, role, dir, e, op_id);
+    let store = crate::store::Store::from_env();
+    if crate::control::sent_before(&store, op_id) != Some(false) {
+        line["retry"] = serde_json::json!(crate::control::Retry::Check);
     }
     line
 }
@@ -2039,7 +2073,25 @@ fn exit_submit(line: String) -> ! {
 }
 
 pub fn dispatch_cli(args: &[&str]) -> Result<()> {
-    let d = parse_dispatch(args)?;
+    let d = match parse_dispatch(args) {
+        Ok(d) => d,
+        Err(error) => {
+            // Whoever gave an id waits for an answer on stdout, and takes
+            // none to mean that it may have started.
+            let options = || args.iter().take_while(|a| **a != "--");
+            if options().any(|a| *a == "--op-id") {
+                let e = StartError {
+                    code: Code::BadRequest,
+                    error: error.to_string(),
+                    unsent: false,
+                };
+                let mut line = submit_failure("", "", "", e, Some(""));
+                line["op_id"] = serde_json::json!(crate::control::named_op_id(args));
+                println!("{line}");
+            }
+            return Err(error);
+        }
+    };
     if d.submit {
         let label = d
             .dir
@@ -2049,13 +2101,9 @@ pub fn dispatch_cli(args: &[&str]) -> Result<()> {
         let dir = match resolve_dir(d.dir.as_deref()) {
             Ok(dir) => dir,
             Err(error) => {
-                let e = StartError {
-                    code: Code::BadRequest,
-                    error,
-                    unsent: true,
-                };
                 let (host, role) = (host_wire(d.backend), d.role.post().id);
-                let line = submit_failure(host, role, &label, e, d.op_id.as_deref());
+                let op_id = d.op_id.as_deref();
+                let line = unclaimed(host, role, &label, Code::BadRequest, error, op_id);
                 exit_submit(line.to_string())
             }
         };

@@ -20,14 +20,14 @@ use pixtuoid_core::{ActivityState, AgentId, AgentSlot, SceneState};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::claude_cli::{self, Field, Session};
+use crate::claude_cli::{self, Field, Session, Transcripts};
 use crate::claude_state::{self, Known, Takes, Text, Turn, Wait};
-use crate::control::{BlockedBy, Code, Other};
+use crate::control::{self, BlockedBy, Code, CursorEnd, Other};
 use crate::events::{Failure, Log, Look, Observation, Phase, Process, Tracked};
 use crate::panel::{self, Group};
 use crate::store::{
-    Action, Ask, LedgerRow, OpKind, OpPhase, OpRow, OpRun, OpState, Outcome, QueuedMessage,
-    RunState, SessionOps, StoppedBy, Store, Task, TaskGroup, WaitKind,
+    Action, Ask, LedgerRow, OpKind, OpPhase, OpRow, OpRun, OpState, Outcome, RunState, SessionOps,
+    StoppedBy, Store, Task, TaskGroup, WaitKind,
 };
 use crate::tasks::extract::{KEEP_REPLY, Tail, TodoState, Transcript};
 use crate::tasks::{Stuck, TaskView, TaskViews, stuck_at_work};
@@ -76,7 +76,7 @@ pub struct Agent {
     pub source: String,
     pub label: String,
     pub cwd: String,
-    pub group: &'static str,
+    pub group: TaskGroup,
     /// The panel's chip, its clock cut off: the page counts from `since`.
     pub status: String,
     /// When the current state began, in unix seconds.
@@ -155,16 +155,6 @@ fn unix_ms(t: SystemTime) -> u64 {
     u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
-fn group_id(g: Group) -> &'static str {
-    match g {
-        Group::Waiting => "waiting",
-        Group::Stuck => "stuck",
-        Group::Done => "done",
-        Group::Working => "working",
-        Group::Idle => "idle",
-    }
-}
-
 fn task_group(g: Group) -> TaskGroup {
     match g {
         Group::Waiting => TaskGroup::Waiting,
@@ -215,7 +205,7 @@ pub fn seen(
     let agents = agents(scene, views, read, now);
     Seen {
         at: Instant::now(),
-        waiting: agents.iter().any(|a| a.group == "waiting"),
+        waiting: agents.iter().any(|a| a.group == TaskGroup::Waiting),
         agents,
         facts,
     }
@@ -264,7 +254,7 @@ fn agents(
                 source: slot.source.to_string(),
                 label: slot.label.text().to_string(),
                 cwd: slot.cwd.display().to_string(),
-                group: group_id(group),
+                group: task_group(group),
                 status: strip_clock(&status),
                 since: unix(slot.state_started_at),
                 role: view.and_then(|v| v.role).map(|r| r.post().id),
@@ -431,6 +421,12 @@ struct Live {
     /// Whether a stop could go on to a redirect. With no process to ask, a
     /// command may still be at work that the stop would leave behind.
     redirectable: bool,
+    /// It is in no state that will ever be told, so there is nothing to wait
+    /// for before it is sent a message.
+    silent: bool,
+    /// The fingerprint of its last reply, all of it, or empty when there is
+    /// none. `None` where its delivery could not check one.
+    reply: Option<String>,
     /// Whether ending it can be offered: never for one open on the Mac.
     closable: bool,
     /// At work, which holds up the sessions related to it.
@@ -447,6 +443,8 @@ impl Live {
             stoppable: false,
             asleep: false,
             redirectable: false,
+            silent: false,
+            reply: None,
             closable: false,
             busy: false,
         }
@@ -527,6 +525,11 @@ fn is(field: &Field<String>, value: &str) -> bool {
     matches!(field, Field::Is(v) if v == value)
 }
 
+/// All of its last reply, as the delivery compares it.
+fn reply_key(turn: &Turn) -> String {
+    turn.reply.as_ref().map_or(String::new(), |r| r.key.clone())
+}
+
 fn attention(text: &claude_state::Text) -> Phase {
     let needs = crate::i18n::t("需要你处理", "Needs you");
     Phase::attention(&text.key, &format!("{needs}\n{}", text.text))
@@ -548,11 +551,12 @@ fn working(fact: Option<&Fact>) -> Phase {
 
 /// A turn that ended on `reply`, unless its summary calls that a question.
 fn finished(key: &str, reply: &str, fact: Option<&Fact>) -> Phase {
-    let line = crate::text::one_line(reply);
     // The window's copy may be of the reply before this one, which this one
     // can end like. It has the whole of any but a long one.
-    let same =
-        |said: &str| line == said || (said.chars().count() == KEEP_REPLY && line.ends_with(said));
+    let same = |said: &str| {
+        let line = crate::text::one_line(reply);
+        line == said || (said.chars().count() == KEEP_REPLY && line.ends_with(said))
+    };
     if fact.and_then(|f| f.asks.as_deref()).is_some_and(same) {
         Phase::question(key, reply)
     } else {
@@ -659,6 +663,9 @@ fn claude_live(look: &ClaudeLook) -> Live {
                 Field::Unreadable => false,
             },
         asleep,
+        // As after a reply that stopped it and failed: the message may go.
+        silent: phase == Phase::Unknown && free == Free::Yes,
+        reply: Some(reply_key(turn)),
         redirectable: background_kind
             && match session.pid {
                 Field::Is(_) => true,
@@ -679,6 +686,43 @@ fn claude_live(look: &ClaudeLook) -> Live {
     }
 }
 
+/// With a message waiting, what the last turn came to is told first, even
+/// where nothing would be told of it by itself: the next turn takes its place.
+/// One known to have been cut off came to nothing.
+fn owe(
+    live: &mut Live,
+    turn: &Turn,
+    ops: &SessionOps,
+    fact: Option<&Fact>,
+    tracked: Option<&Tracked>,
+) {
+    let (Some(reply), true) = (&turn.reply, live.silent && ops.queued.is_some()) else {
+        return;
+    };
+    let key = turn.turn_key.as_deref();
+    let question = turn.question.as_ref();
+    let ids = [Some(reply), question].into_iter().flatten();
+    if tracked.is_some_and(|t| t.cut_off(key) || ids.clone().any(|id| t.heard(key, &id.key))) {
+        return;
+    }
+    live.obs.phase = match (turn.ended, question) {
+        (Known::No, _) => return,
+        (_, Some(q)) => Phase::question(&q.key, &q.text),
+        (Known::Unsure, None) => Phase::unsure(
+            &reply.key,
+            &crate::tr!(
+                "需要你处理\n不确定这一轮有没有结束，它最后说的是：\n{}",
+                "Needs you\nIts turn may not be over. The last it said:\n{}",
+                reply.text
+            ),
+        ),
+        (Known::Yes, None) => finished(&reply.key, &reply.text, fact),
+    };
+    live.obs.since = turn.last_write.map(|ms| ms / 1000);
+    live.obs.summarizing = fact.is_some_and(|f| f.summarizing);
+    live.silent = false;
+}
+
 /// A session `claude` no longer lists. Its conversation, if it is still
 /// there, can be taken up again. Not listed says nothing about how it
 /// ended.
@@ -688,6 +732,8 @@ fn unlisted(turn: &Turn, ops: &SessionOps) -> (Live, Option<bool>) {
             Some(_) => Free::Yes,
             None => Free::No,
         },
+        silent: true,
+        reply: Some(reply_key(turn)),
         closable: true,
         obs: Observation {
             turn_key: turn.turn_key.clone(),
@@ -743,15 +789,6 @@ fn replied(reply: &str, fact: Option<&Fact>) -> Phase {
     }
 }
 
-/// How one run of cursor-agent ended, from its own output.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct CursorEnd {
-    /// Its `result` line: whether it failed, and what it said.
-    result: Option<(bool, String)>,
-    /// The last line that is no event, which is where an error is.
-    stray: String,
-}
-
 /// Reads what a growing log gained, from where one run's output begins.
 #[derive(Debug)]
 struct CursorLog {
@@ -771,7 +808,9 @@ impl CursorLog {
         }
     }
 
-    fn poll(&mut self, path: &Path) -> io::Result<()> {
+    /// What its output says so far. A last line without its break counts if
+    /// it has `exited`, and is kept all the same: more may still be added.
+    fn poll(&mut self, path: &Path, exited: bool) -> io::Result<CursorEnd> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         if len < self.offset {
@@ -782,29 +821,13 @@ impl CursorLog {
         file.take(len - self.offset).read_to_end(&mut more)?;
         self.offset += more.len() as u64;
         self.partial.extend_from_slice(&more);
-        let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else {
-            return Ok(());
-        };
-        let rest = self.partial.split_off(end + 1);
-        let lines = std::mem::replace(&mut self.partial, rest);
-        for line in lines.split(|b| *b == b'\n') {
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            match serde_json::from_slice::<Value>(line) {
-                Ok(v) if v["type"] == "result" => {
-                    let said = v["result"].as_str().unwrap_or_default().to_owned();
-                    // Anything but a plain "no error" is not a success.
-                    self.end.result = Some((v["is_error"] != false, said));
-                }
-                Ok(v) if v.is_object() => {}
-                _ => {
-                    let line = crate::text::one_line(&String::from_utf8_lossy(line));
-                    self.end.stray = line.chars().take(300).collect();
-                }
-            }
+        let used = self.end.read(&self.partial, false);
+        self.partial.drain(..used);
+        let mut end = self.end.clone();
+        if exited {
+            end.read(&self.partial, true);
         }
-        Ok(())
+        Ok(end)
     }
 }
 
@@ -855,11 +878,11 @@ fn cursor_live(
             ) => RunState::Stopped,
             (_, false) => RunState::Exited,
         },
-        background: false,
         free: if alive { Free::Later } else { Free::Yes },
         stoppable: alive,
-        asleep: false,
         redirectable: alive,
+        // Each run is a process of its own, which is checked instead.
+        reply: None,
         closable: true,
         busy: alive,
         obs: Observation {
@@ -867,10 +890,10 @@ fn cursor_live(
             phase,
             since,
             summarizing: fact.is_some_and(|f| f.summarizing),
-            asleep: false,
-            process: None,
             last_op: last_op(rows),
+            ..Observation::default()
         },
+        ..Live::unknown()
     }
 }
 
@@ -945,15 +968,19 @@ fn dsh_live(t: &Transcript, rows: &[&OpRow], ops: &SessionOps, fact: Option<&Fac
             } => RunState::Stopped,
             _ => RunState::Idle,
         },
-        background: false,
         free: match &phase {
             Phase::Unknown => Free::No,
             _ if busy || asking => Free::Later,
             _ => Free::Yes,
         },
         stoppable: busy || asking,
-        asleep: false,
         redirectable: busy || asking,
+        // No end on record and no figure at work: none is coming.
+        silent: phase == Phase::Unknown && !again,
+        reply: Some(match said {
+            "" => String::new(),
+            said => Text::new(said).key,
+        }),
         closable: true,
         busy,
         obs: Observation {
@@ -961,10 +988,10 @@ fn dsh_live(t: &Transcript, rows: &[&OpRow], ops: &SessionOps, fact: Option<&Fac
             phase,
             since,
             summarizing: fact.is_some_and(|f| f.summarizing),
-            asleep: false,
-            process: None,
             last_op: last_op(rows),
+            ..Observation::default()
         },
+        ..Live::unknown()
     }
 }
 
@@ -1152,7 +1179,11 @@ fn unlinked_file() -> io::Result<File> {
 /// return the line it answered with. It is never killed, and in its own
 /// process group so that nothing that ends the window ends it: it may be
 /// between stopping a session and waking it.
-fn deliver(store: &Store, exe: &Path, op_id: &str) -> Result<Value, NoAnswer> {
+///
+/// `told` is [`Live::reply`] as of the state that was settled. Another by the
+/// time the delivery holds the session has not been told, and it stays queued.
+/// It goes by the environment: an older program takes no notice of that.
+fn deliver(store: &Store, exe: &Path, op_id: &str, told: Option<&str>) -> Result<Value, NoAnswer> {
     // The journal was read a while ago, and a try before this one may have
     // sent it without being able to say so.
     match store.op_status(op_id) {
@@ -1165,6 +1196,11 @@ fn deliver(store: &Store, exe: &Path, op_id: &str) -> Result<Value, NoAnswer> {
     let file = || unlinked_file().map_err(|e| format!("准备输出文件失败：{e}"));
     let (out, err) = (file()?, file()?);
     let mut cmd = Command::new(exe);
+    // Not one this window happened to be started with.
+    cmd.env_remove(control::TOLD);
+    if let Some(told) = told {
+        cmd.env(control::TOLD, told);
+    }
     cmd.args(["say", "--deliver", "--op-id", op_id])
         .stdin(Stdio::null())
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
@@ -1279,7 +1315,14 @@ impl Deliveries {
         }
     }
 
-    fn start(&mut self, session_id: &str, op_id: &str, looked: String, ready: bool) {
+    fn start(
+        &mut self,
+        session_id: &str,
+        op_id: &str,
+        looked: String,
+        ready: bool,
+        told: Option<String>,
+    ) {
         let due = match self.tried.get(op_id) {
             None => true,
             Some(tried) if tried.at.elapsed() < Duration::from_secs(2) => false,
@@ -1296,7 +1339,7 @@ impl Deliveries {
         let (store, exe, tx) = (self.store.clone(), self.exe.clone(), self.tx.clone());
         let (session_id, op_id) = (session_id.to_owned(), op_id.to_owned());
         std::thread::spawn(move || {
-            let answer = deliver(&store, &exe, &op_id);
+            let answer = deliver(&store, &exe, &op_id, told.as_deref());
             let _ = tx.send(Delivered {
                 session_id,
                 op_id,
@@ -1334,12 +1377,12 @@ struct Shared {
 /// The programs and folders outside the state directory, each a stand-in in a
 /// test.
 struct Outside {
-    claude: Box<dyn Fn() -> Option<PathBuf> + Send>,
     exe: PathBuf,
     dsh_logs: Option<PathBuf>,
-    inspect: Box<dyn Fn(&str, Option<&str>) -> Turn + Send>,
-    /// When a Claude conversation was last written to.
-    written: Box<dyn Fn(&str) -> Option<SystemTime> + Send>,
+    inspect: Inspect,
+    /// When a Claude conversation was last written to. `None` is one that is
+    /// gone, and an error one that cannot be told.
+    written: Written,
 }
 
 /// The window's end of it. Dropping it ends the threads.
@@ -1356,30 +1399,23 @@ impl Office {
     /// `exe` is what sends queued messages.
     fn start_as(exe: PathBuf) -> Self {
         let outside = Outside {
-            claude: Box::new(crate::roles::claude_bin),
             exe,
             dsh_logs: crate::dsh::transcripts_dir(),
-            inspect: Box::new(claude_state::inspect),
-            written: Box::new(|session_id| {
-                let log = claude_cli::transcript(session_id)?;
-                std::fs::metadata(log).ok()?.modified().ok()
-            }),
+            inspect: inspect_with(Transcripts::list),
+            written: written_with(Transcripts::list),
         };
-        Self::start_with(Store::from_env(), outside)
+        Self::start_with(Store::from_env(), crate::roles::claude_bin, outside)
     }
 
-    fn start_with(store: Store, outside: Outside) -> Self {
+    fn start_with(
+        store: Store,
+        claude: impl Fn() -> Option<PathBuf> + Send + 'static,
+        outside: Outside,
+    ) -> Self {
         let shared = Arc::new(Shared::default());
-        let Outside {
-            claude,
-            exe,
-            dsh_logs,
-            inspect,
-            written,
-        } = outside;
         let polls = Arc::clone(&shared);
-        std::thread::spawn(move || poll_claude(&polls, &*claude));
-        let mut desk = Desk::new(Arc::clone(&shared), store, exe, dsh_logs, inspect, written);
+        std::thread::spawn(move || poll_claude(&polls, &claude));
+        let mut desk = Desk::new(Arc::clone(&shared), store, outside);
         std::thread::spawn(move || {
             while !desk.shared.quit.load(Ordering::Relaxed) {
                 desk.tick(SystemTime::now());
@@ -1395,19 +1431,19 @@ impl Office {
     pub(crate) fn stuck(dir: &Path) -> Self {
         let forever = || std::thread::sleep(Duration::from_secs(60 * 60));
         let outside = Outside {
-            claude: Box::new(move || {
-                forever();
-                None
-            }),
             exe: "/nonexistent/agent-office".into(),
             dsh_logs: None,
-            inspect: Box::new(move |_, _| {
+            inspect: Box::new(move |_, _, _| {
                 forever();
                 Turn::default()
             }),
-            written: Box::new(|_| None),
+            written: Box::new(|_, _| Ok(None)),
         };
-        Self::start_with(Store::at(dir), outside)
+        let claude = move || {
+            forever();
+            None
+        };
+        Self::start_with(Store::at(dir), claude, outside)
     }
 
     pub fn show(&self, seen: Seen) {
@@ -1495,16 +1531,38 @@ impl<T> Cached<T> {
     }
 }
 
-type Inspect = Box<dyn Fn(&str, Option<&str>) -> Turn + Send>;
-type Written = Box<dyn Fn(&str) -> Option<SystemTime> + Send>;
+type Inspect = Box<dyn Fn(&Listed, &str, Option<&str>) -> Turn + Send>;
+type Written = Box<dyn Fn(&Listed, &str) -> io::Result<Option<SystemTime>> + Send>;
+
+/// Every Claude transcript, listed by the first look of a tick that needs it
+/// and for that tick only: listed for each look, it would cost as many rounds
+/// of all the projects as there are tasks, every second. Kept longer, a second
+/// file of a session would not be seen.
+type Listed = std::cell::OnceCell<Transcripts>;
+
+fn inspect_with(list: fn() -> Transcripts) -> Inspect {
+    Box::new(move |all, session_id, short_id| {
+        claude_state::inspect_in(all.get_or_init(list), session_id, short_id)
+    })
+}
+
+fn written_with(list: fn() -> Transcripts) -> Written {
+    Box::new(move |all, session_id| {
+        let log = all.get_or_init(list).find(session_id)?;
+        log.map(|log| std::fs::metadata(log)?.modified())
+            .transpose()
+    })
+}
+
+/// What [`Desk::went_on`] fails at.
+const LOOKUP: &str = "找对话记录";
 
 /// Everything the worker thread keeps between ticks.
 struct Desk {
     shared: Arc<Shared>,
     store: Store,
-    dsh_logs: Option<PathBuf>,
-    inspect: Inspect,
-    written: Written,
+    outside: Outside,
+    listed: Listed,
     ledger: Cached<LedgerRow>,
     ops: Cached<OpRow>,
     log: Option<Log>,
@@ -1526,26 +1584,21 @@ struct Desk {
     cut: usize,
     last: Option<String>,
     written_at: Option<Instant>,
-    /// What is failing: this runs every second.
-    reported: HashMap<&'static str, String>,
+    /// What is failing: this runs every second. By what failed and of which
+    /// session, so that two that fail in different ways are each said once.
+    reported: HashMap<(&'static str, String), String>,
+    #[cfg(test)]
+    said: usize,
 }
 
 impl Desk {
-    fn new(
-        shared: Arc<Shared>,
-        store: Store,
-        exe: PathBuf,
-        dsh_logs: Option<PathBuf>,
-        inspect: Inspect,
-        written: Written,
-    ) -> Self {
+    fn new(shared: Arc<Shared>, store: Store, outside: Outside) -> Self {
         Self {
-            deliveries: Deliveries::new(store.clone(), exe),
+            deliveries: Deliveries::new(store.clone(), outside.exe.clone()),
             shared,
             store,
-            dsh_logs,
-            inspect,
-            written,
+            outside,
+            listed: Listed::new(),
             ledger: Cached::default(),
             ops: Cached::default(),
             log: None,
@@ -1561,21 +1614,34 @@ impl Desk {
             last: None,
             written_at: None,
             reported: HashMap::new(),
+            #[cfg(test)]
+            said: 0,
         }
     }
 
     /// Say that `what` failed, once until the reason changes.
     fn report<T>(&mut self, what: &'static str, result: io::Result<T>) -> Option<T> {
+        self.report_of(what, "", result)
+    }
+
+    /// The same of one session, or one operation.
+    fn report_of<T>(&mut self, what: &'static str, id: &str, result: io::Result<T>) -> Option<T> {
+        let key = (what, id.to_owned());
         match result {
             Ok(value) => {
-                self.reported.remove(what);
+                self.reported.remove(&key);
                 Some(value)
             }
             Err(e) => {
                 let e = e.to_string();
-                if self.reported.get(what) != Some(&e) {
-                    eprintln!("agent-office: {what}失败：{e}");
-                    self.reported.insert(what, e);
+                if self.reported.get(&key) != Some(&e) {
+                    let of = if id.is_empty() { "" } else { " " };
+                    eprintln!("agent-office: {what}{of}{id} 失败：{e}");
+                    #[cfg(test)]
+                    {
+                        self.said += 1;
+                    }
+                    self.reported.insert(key, e);
                 }
                 None
             }
@@ -1596,6 +1662,7 @@ impl Desk {
         if let (Some(ledger), Some(ops)) = (ledger, ops) {
             self.look_at_tasks(&ledger, &ops, poll.as_deref(), seen.as_deref(), now);
         }
+        self.listed.take();
         self.publish_calibration(poll.as_deref(), seen.as_deref(), now);
         if let Some(seen) = seen.filter(|s| s.at.elapsed() < WINDOW_GONE) {
             self.write_snapshot(&seen);
@@ -1636,7 +1703,7 @@ impl Desk {
             return turn.clone();
         }
         let short_id = session.and_then(|s| s.id.as_deref());
-        let turn = (self.inspect)(session_id, short_id);
+        let turn = (self.outside.inspect)(&self.listed, session_id, short_id);
         self.turns.insert(session_id.to_owned(), turn.clone());
         turn
     }
@@ -1656,7 +1723,7 @@ impl Desk {
             return Some(over.clone());
         }
         let status = self.store.op_status(op_id);
-        let over = match self.report("查操作状态", status)? {
+        let over = match self.report_of("查操作状态", op_id, status)? {
             (OpState::Done, receipt) => receipt,
             (OpState::Unknown, _) => None,
             (OpState::None | OpState::Queued | OpState::Running, _) => return None,
@@ -1673,14 +1740,31 @@ impl Desk {
             return *went_on;
         }
         let written = match row.host.as_str() {
-            "claude" => (self.written)(&row.session_id),
-            "dsh" => self
-                .dsh_log(row)
-                .and_then(|p| p.metadata().ok()?.modified().ok()),
+            "claude" => (self.outside.written)(&self.listed, &row.session_id),
+            "dsh" => match self.dsh_log(row).map(|p| p.metadata()?.modified()) {
+                Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                at => Ok(at.and_then(Result::ok)),
+            },
             // Only a run of ours goes on with it, and the journal has those.
-            _ => None,
+            _ => Ok(None),
         };
-        let went_on = written.is_some_and(|at| unix(at) > archived_at);
+        // One failed list fails them all alike, and there can be hundreds.
+        let alike = |e: &io::Error| {
+            let same = |(of, had): (&(&str, String), &String)| {
+                of.0 == LOOKUP && of.1 != row.session_id && *had == e.to_string()
+            };
+            self.reported.iter().any(same)
+        };
+        let written = match written {
+            Err(e) if alike(&e) => {
+                let key = (LOOKUP, row.session_id.clone());
+                self.reported.insert(key, e.to_string());
+                None
+            }
+            written => self.report_of(LOOKUP, &row.session_id, written),
+        };
+        // What cannot be told may be a new message, so it is still followed.
+        let went_on = written.is_none_or(|at| at.is_some_and(|at| unix(at) > archived_at));
         let checked = (Instant::now(), went_on);
         self.archived.insert(row.session_id.clone(), checked);
         went_on
@@ -1694,16 +1778,18 @@ impl Desk {
     /// The whole text of a message still queued. `None` once it is gone, and
     /// when it cannot be read: what was remembered of it is kept then.
     fn queued_text(&self, op: &OpRow) -> Option<String> {
-        let body = self.file("queue").join(format!("{}.json", op.op_id));
-        let message: QueuedMessage = serde_json::from_slice(&std::fs::read(body).ok()?).ok()?;
-        Some(message.text)
+        Some(self.store.read_body(op).ok()?.text)
     }
 
     fn dsh_log(&self, row: &LedgerRow) -> Option<PathBuf> {
         Some(crate::tasks::task_log(
-            self.dsh_logs.as_ref()?,
+            self.outside.dsh_logs.as_ref()?,
             &row.session_id,
         ))
+    }
+
+    fn tracked(&self, row: &LedgerRow) -> Option<&Tracked> {
+        self.log.as_ref()?.tracked(&row.session_id)
     }
 
     fn live(
@@ -1715,6 +1801,11 @@ impl Desk {
         fact: Option<&Fact>,
     ) -> (Live, Option<bool>) {
         let unknown = (Live::unknown(), None);
+        let silent = Live {
+            silent: true,
+            ..Live::unknown()
+        };
+        let silent = (silent, None);
         match row.host.as_str() {
             "claude" => {
                 let Some(poll) = poll else { return unknown };
@@ -1726,12 +1817,14 @@ impl Desk {
                 }
                 let Some(session) = poll.sessions.get(&row.session_id) else {
                     let turn = self.turn_of(&row.session_id, None);
-                    return unlisted(&turn, ops);
+                    let (mut live, resumes) = unlisted(&turn, ops);
+                    owe(&mut live, &turn, ops, fact, self.tracked(row));
+                    return (live, resumes);
                 };
                 let turn = self.turn_of(&row.session_id, Some(session));
                 let phase = self.phase_of(session, &turn, poll);
                 let resumes = claude_state::resumes_agents(ops, Some(session), &turn);
-                let live = claude_live(&ClaudeLook {
+                let mut live = claude_live(&ClaudeLook {
                     session,
                     turn: &turn,
                     phase,
@@ -1740,12 +1833,13 @@ impl Desk {
                     ops,
                     rows,
                 });
+                owe(&mut live, &turn, ops, fact, self.tracked(row));
                 (live, Some(resumes))
             }
             "cursor" => {
                 let run = rows.iter().rev().find_map(|r| Some((*r, r.run.as_ref()?)));
                 let Some((begin, run)) = run else {
-                    return unknown;
+                    return silent;
                 };
                 let alive = is_alive(run);
                 let path = self.file(&format!("cursor-{}.log", row.session_id));
@@ -1756,11 +1850,12 @@ impl Desk {
                 if log.op_id != begin.op_id {
                     *log = CursorLog::new(&begin.op_id, run.log_from);
                 }
-                let read = log.poll(&path);
-                let end = log.end.clone();
-                if self.report("读 Cursor 输出", read).is_none() {
-                    return unknown;
-                }
+                let read = log.poll(&path, !alive);
+                let gone = matches!(&read, Err(e) if e.kind() == io::ErrorKind::NotFound);
+                let id = &row.session_id;
+                let Some(end) = self.report_of("读 Cursor 输出", id, read) else {
+                    return if gone { silent } else { unknown };
+                };
                 (cursor_live(&begin.op_id, &end, alive, rows, fact), None)
             }
             "dsh" => {
@@ -1771,13 +1866,14 @@ impl Desk {
                     .dsh
                     .entry(row.session_id.clone())
                     .or_insert_with(|| (Tail::new(path), Transcript::default()));
-                match tail.poll(transcript) {
-                    Ok(_) => (dsh_live(transcript, rows, ops, fact), None),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => unknown,
-                    Err(e) => {
-                        self.report::<()>("读 DSH 记录", Err(e));
-                        unknown
-                    }
+                let read = tail.poll(transcript);
+                let live = dsh_live(transcript, rows, ops, fact);
+                if matches!(&read, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    return silent;
+                }
+                match self.report_of("读 DSH 记录", &row.session_id, read) {
+                    Some(_) => (live, None),
+                    None => unknown,
                 }
             }
             _ => unknown,
@@ -1817,6 +1913,7 @@ impl Desk {
                 .is_some_and(|s| s.pid != Field::Missing);
             let closed = ops
                 .archived_at
+                .filter(|_| ops.queued.is_none())
                 .filter(|at| fact.is_none() && !running && at + ARCHIVED_AFTER < unix(now))
                 .is_some_and(|at| !self.went_on(row, at));
             // One cut off part way is not: it would keep its session unknown
@@ -1829,25 +1926,13 @@ impl Desk {
             let (mut live, resumes) = if closed {
                 // Nothing has happened to it, so nothing is read for it: there
                 // can be hundreds.
-                let free = Free::No;
-                (
-                    Live {
-                        free,
-                        ..Live::unknown()
-                    },
-                    None,
-                )
+                (Live::unknown(), None)
             } else {
                 self.live(row, rows, &ops, poll, fact)
             };
             if under_way {
-                let turn_key = None;
                 live = Live {
                     free: Free::Later,
-                    obs: Observation {
-                        turn_key,
-                        ..Observation::default()
-                    },
                     ..Live::unknown()
                 };
             }
@@ -1920,21 +2005,25 @@ impl Desk {
                 continue;
             };
             let ready = live.free == Free::Yes && !sibling;
-            let looked = format!("{:?}", (live.free, sibling, &live.obs.turn_key, live.run));
+            let turn = (&live.obs.turn_key, &live.reply);
+            let looked = format!("{:?}", (live.free, sibling, turn, live.run));
+            // Not even a try before then: the delivery looks for itself, and
+            // could find the turn over a moment before this thread does.
+            let settled = live.silent || tracked.is_some_and(|t| t.settled);
             let has_text = |l: &Log| l.has_text(&queued.op_id);
-            if self.log.as_ref().is_some_and(has_text) {
+            if settled && self.log.as_ref().is_some_and(has_text) {
+                let (id, told) = (&task.session_id, live.reply.clone());
                 self.deliveries
-                    .start(&task.session_id, &queued.op_id, looked, ready);
+                    .start(id, &queued.op_id, looked, ready, told);
             }
             if let Some((by, other)) = self.deliveries.blocked.get(&queued.op_id) {
                 (queued.blocked_by, queued.other) = (*by, other.clone());
             }
         }
-        let (archived, mut tasks): (Vec<Task>, Vec<Task>) = lives
+        let (mut archived, mut tasks): (Vec<Task>, Vec<Task>) = lives
             .into_iter()
             .map(|(task, _)| task)
             .partition(|t| t.archived && t.queued.is_none());
-        let mut archived = archived;
         archived.sort_by_key(|t| std::cmp::Reverse(t.since));
         self.cut = archived.len().saturating_sub(ARCHIVED_MAX);
         archived.truncate(ARCHIVED_MAX);
@@ -2022,7 +2111,7 @@ mod tests {
     use super::*;
     use crate::atomic::tests::scratch;
     use crate::events::{Kind, OfficeEvent};
-    use crate::store::{StopSnapshot, TaskKey, append_jsonl, find_task, read_jsonl};
+    use crate::store::{QueuedMessage, StopSnapshot, TaskKey, append_jsonl, find_task, read_jsonl};
     use pixtuoid_core::Reducer;
     use pixtuoid_core::source::{AgentEvent, Transport};
     use serde_json::json;
@@ -2053,13 +2142,17 @@ mod tests {
         Desk::new(
             Arc::default(),
             Store::at(dir),
-            exe,
-            Some(dsh),
-            Box::new(move |id, _| lock(&turns).get(id).cloned().unwrap_or_default()),
-            Box::new(move |id| {
-                let wrote = lock(&written).get(id)?.last_write?;
-                Some(UNIX_EPOCH + Duration::from_millis(wrote))
-            }),
+            Outside {
+                exe,
+                dsh_logs: Some(dsh),
+                inspect: Box::new(move |_, id, _| {
+                    lock(&turns).get(id).cloned().unwrap_or_default()
+                }),
+                written: Box::new(move |_, id| {
+                    let wrote = lock(&written).get(id).and_then(|t| t.last_write);
+                    Ok(wrote.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)))
+                }),
+            },
         )
     }
 
@@ -2540,7 +2633,7 @@ mod tests {
         let quiet_at = room.now + Duration::from_secs(30);
         let clock = Arc::new(Mutex::new(room.now));
         let now = Arc::clone(&clock);
-        room.desk.inspect = Box::new(move |_, _| Turn {
+        room.desk.outside.inspect = Box::new(move |_, _, _| Turn {
             agents: Known::Yes,
             agents_running: if *lock(&now) < quiet_at {
                 Known::Unsure
@@ -3538,7 +3631,7 @@ mod tests {
             source: "claude-code".into(),
             label: "cc·repo".into(),
             cwd: "/r".into(),
-            group: "working",
+            group: TaskGroup::Working,
             status: "写代码".into(),
             since: 0,
             role: None,
@@ -3763,6 +3856,58 @@ mod tests {
             (Kind::Waiting, "问：红还是蓝")
         );
         assert_eq!(event.turn, 2);
+    }
+
+    /// A last line may come without its break. While the process runs more of
+    /// it can follow; once it has exited that line is its result, for the
+    /// commands as well, and not telling it would say the run had crashed.
+    #[test]
+    fn a_cursor_result_without_a_line_break_counts_once_its_process_has_exited() {
+        let me = std::process::id() as i32;
+        let start = pixtuoid_core::source::pid_start_marker(me).unwrap();
+        let line = "{\"type\":\"result\",\"is_error\":false,\"result\":\"好了\"}";
+        let running = || {
+            let mut room = Room::new("cursor-last-line");
+            room.dispatched("cursor", "sid", &[]);
+            std::fs::write(room.dir.join("cursor-sid.log"), line).unwrap();
+            cursor_run(&room, OP, 0, (me, start));
+            room.run(20);
+            assert!(room.ids().is_empty(), "more of it may come");
+            room
+        };
+        // Its number is another process's now, so it has exited.
+        let mut room = running();
+        cursor_run(&room, OP, 0, (me, start + 1));
+        room.run(10);
+        let events = room.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0].outcome, &*events[0].text),
+            (Some(Outcome::Done), "好了")
+        );
+        room.run(20);
+        room.restart();
+        room.run(20);
+        assert_eq!(room.ids().len(), 1, "and only once: {:?}", room.ids());
+
+        // Half a line is kept: what is added once it has exited still makes
+        // it whole, as it does for whoever reads all of the log again.
+        let room = Room::new("cursor-half-line");
+        let log = room.dir.join("log");
+        let (a, b) = line.as_bytes().split_at(30);
+        std::fs::write(&log, a).unwrap();
+        let mut read = CursorLog::new(OP, 0);
+        let first = read.poll(&log, true).unwrap();
+        assert!(first.result.is_none() && !first.stray.is_empty());
+        std::fs::write(&log, [a, b].concat()).unwrap();
+        let whole = read.poll(&log, true).unwrap();
+        assert_eq!(whole.result, Some((false, "好了".into())));
+        assert_eq!(whole.stray, "");
+        let mut all = CursorEnd::default();
+        all.read(line.as_bytes(), true);
+        assert_eq!(whole, all, "as the commands read it");
+        assert_eq!(read.poll(&log, true).unwrap(), whole, "and stays so");
+        assert_eq!(read.poll(&log, false).unwrap().result, None);
     }
 
     /// cursor-agent leaves no result when it dies, nor when it is stopped.
@@ -4041,6 +4186,9 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         room.desk.deliveries.exe = program(&room.dir, deliver);
         room.cli("sid", cli(IDLE));
         room.turn("sid", turn(100, "好"));
+        // Its result told: before that nothing is sent, whatever is queued.
+        room.run(8);
+        assert_eq!(room.ids(), ["t1:result:1"]);
         room
     }
 
@@ -4245,13 +4393,13 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         room.queue(OP, "sid", "选蓝色");
         let exe = room.desk.deliveries.exe.clone();
         let build = build_of(&exe).unwrap();
-        let old = deliver(&store, &exe, OP).unwrap_err();
+        let old = deliver(&store, &exe, OP, None).unwrap_err();
         assert_eq!(old, NoAnswer::TooOld(build));
         room.desk.deliveries.exe = program(
             &room.dir,
             &format!("{usage}; echo >> agent-office-stub; exit 1"),
         );
-        let replaced = deliver(&store, &exe, OP).unwrap_err();
+        let replaced = deliver(&store, &exe, OP, None).unwrap_err();
         assert!(matches!(replaced, NoAnswer::Failed(_)), "{replaced:?}");
     }
 
@@ -4358,20 +4506,23 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         let exe = room.desk.deliveries.exe.clone();
         let store = Store::at(&room.dir);
         room.queue(OP, "sid", "选蓝色");
-        deliver(&store, &exe, OP).unwrap();
+        deliver(&store, &exe, OP, None).unwrap();
         assert_eq!(calls(&room, ""), 1);
         let begin = room.row();
         room.op(OpKind::Say, OpPhase::Begin, OP, begin);
-        let cut_off = deliver(&store, &exe, OP).unwrap();
+        let cut_off = deliver(&store, &exe, OP, None).unwrap();
         ended(&room, &json!({"ok":true,"queued":false}));
-        let over = deliver(&store, &exe, OP).unwrap();
+        let over = deliver(&store, &exe, OP, None).unwrap();
         assert_eq!(
             (&cut_off["queued"], &over["queued"]),
             (&false.into(), &false.into())
         );
         std::fs::remove_file(room.dir.join("ops.jsonl")).unwrap();
         std::fs::create_dir(room.dir.join("ops.jsonl")).unwrap();
-        assert!(deliver(&store, &exe, OP).is_err(), "it cannot be told");
+        assert!(
+            deliver(&store, &exe, OP, None).is_err(),
+            "it cannot be told"
+        );
         assert_eq!(calls(&room, ""), 1);
     }
 
@@ -4395,7 +4546,17 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         let body = room.dir.join(format!("queue/{OP}.json"));
         let kept = std::fs::read(&body).unwrap();
         std::fs::write(&body, "{").unwrap();
-        room.run(5);
+        // Long enough to be settled again, so only its text is missing.
+        room.run(20);
+        assert!(
+            room.desk
+                .log
+                .as_ref()
+                .unwrap()
+                .tracked("sid")
+                .unwrap()
+                .settled
+        );
         assert!(room.desk.deliveries.tried.is_empty());
         std::fs::write(&body, kept).unwrap();
         room.run(1);
@@ -4679,17 +4840,24 @@ trap 'rm -f "ROOT/running.$$"' EXIT
              echo sent >> sent; cat end.json >> ops.jsonl",
         );
         let hung = room.dir.join("claude-stub");
-        write_script(&hung, "#!/bin/sh\nexec sleep 30\n");
+        // Answers each window once, or there would be nothing to deliver.
+        let answer = json!([{"id":"abc","sessionId":"sid","kind":"background",
+            "status":"idle","state":"done","pid":10}]);
+        let script = format!(
+            "#!/bin/sh\ncd '{}' || exit 9\nif mkdir answered 2>/dev/null; then echo '{answer}'; exit 0; fi\nexec sleep 30\n",
+            room.dir.display()
+        );
+        write_script(&hung, &script);
         let open = || {
             let hung = hung.clone();
             let outside = Outside {
-                claude: Box::new(move || Some(hung.clone())),
                 exe: exe.clone(),
                 dsh_logs: None,
-                inspect: Box::new(|_, _| Turn::default()),
-                written: Box::new(|_| None),
+                inspect: Box::new(|_, _, _| turn(100, "好")),
+                written: Box::new(|_, _| Ok(None)),
             };
-            Office::start_with(Store::at(&room.dir), outside)
+            let _ = std::fs::remove_dir(room.dir.join("answered"));
+            Office::start_with(Store::at(&room.dir), move || Some(hung.clone()), outside)
         };
         let look = |office: &Office| {
             let start = Instant::now();
@@ -4735,7 +4903,7 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         );
         assert_eq!(calls(&room, "say --deliver"), 2);
         assert!(room.task("sid").queued.is_none());
-        assert!(room.events().is_empty());
+        assert_eq!(room.ids(), ["t1:result:1"], "told once, and before it");
     }
 
     /// Not a test: the program the windows below run. The real one is not
@@ -4749,6 +4917,9 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         };
         if let Some(root) = asked.strip_prefix("window ") {
             return as_a_window(Path::new(root));
+        }
+        if let Some(root) = asked.strip_prefix("listing ") {
+            return as_a_listing_desk(Path::new(root));
         }
         if let Some(root) = asked.strip_prefix("killed ") {
             return as_a_killed_test(Path::new(root));
@@ -4783,10 +4954,135 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         let _ = std::fs::remove_file(&running);
     }
 
+    /// Listing once a look went through every project for every task, every
+    /// second; keeping the list would miss the second file of a session, and
+    /// tell of the wrong conversation. When it fails, nothing can be told of
+    /// any of them, which is not that they are gone.
+    #[cfg(unix)]
+    #[test]
+    fn one_tick_lists_the_transcripts_once_and_the_next_lists_them_again() {
+        let root = scratch("desk-listing");
+        // In a process of its own: where they are is in the environment.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["remote::tests::as_a_program", "--exact", "--nocapture"])
+            .env_clear()
+            .env("AGENT_OFFICE_LANG", "zh")
+            .env("AGENT_OFFICE_SOCKET", root.join("s.sock"))
+            .env("HOME", root.join("home"))
+            .env("TMPDIR", &root)
+            .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .env("AO_AS_PROGRAM", format!("listing {}", root.display()))
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        // Not taken on trust: a filter that matches nothing passes as well.
+        assert!(status.success() && root.join("checked").exists());
+        close(&root);
+    }
+
+    #[cfg(unix)]
+    fn as_a_listing_desk(root: &Path) {
+        static LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let list = || {
+            LISTS.fetch_add(1, Ordering::SeqCst);
+            Transcripts::list()
+        };
+        let lists = || LISTS.swap(0, Ordering::SeqCst);
+        let projects = root.join("claude/projects");
+        let say = |project: &str, sid: &str, text: &str| {
+            let dir = projects.join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            let human = json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T00:00:01.000Z",
+                "origin":{"kind":"human"},"message":{"content":"写接口"}});
+            let says = json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":text}]}});
+            let over = json!({"type":"system","subtype":"turn_duration"});
+            let lines = format!("{human}\n{says}\n{over}\n");
+            std::fs::write(dir.join(format!("{sid}.jsonl")), lines).unwrap();
+        };
+        let mut room = Room::new("listing-inner");
+        room.desk.outside.inspect = inspect_with(list);
+        room.desk.outside.written = written_with(list);
+        room.run(3);
+        assert_eq!(lists(), 0, "nobody to look for");
+
+        let ids = |range: std::ops::Range<u32>| {
+            range.map(|i| format!("00000000-0000-4000-8000-00000000000{i}"))
+        };
+        for sid in ids(0..5) {
+            room.dispatched("claude", &sid, &[]);
+            say("a", &sid, "好");
+            let mut row = json!({"id":"abc","sessionId":&sid,"kind":"background"});
+            for (key, value) in cli(IDLE).as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            let parsed = claude_cli::parse_sessions(&json!([row]).to_string()).unwrap();
+            room.sessions
+                .insert(sid, parsed.into_iter().next().unwrap());
+        }
+        // These two are archived, so only `written` asks about them.
+        for (i, sid) in ids(5..7).enumerate() {
+            room.dispatched("claude", &sid, &[]);
+            say("a", &sid, "好");
+            let more = OpRow {
+                at: unix(SystemTime::now()) + 10,
+                session_id: Some(sid),
+                receipt: Some(json!({"ok":true})),
+                ..room.row()
+            };
+            let op_id = format!("00000000-0000-4000-8000-10000000000{i}");
+            room.op(OpKind::Finish, OpPhase::End, &op_id, more);
+        }
+        room.now += Duration::from_secs(1000);
+        room.since_poll = 0;
+        for _ in 0..8 {
+            room.run(1);
+            assert_eq!(lists(), 1, "once for all seven");
+        }
+        assert_eq!(room.ids().len(), 5, "{:?}", room.ids());
+        assert_eq!(room.desk.archived.len(), 2);
+
+        // A second conversation of the first: from the next tick on, neither.
+        let first = ids(0..1).next().unwrap();
+        say("b", &first, "另一份");
+        room.run(1);
+        assert_eq!(lists(), 1);
+        let read = |room: &Room, sid: &str| room.desk.turns[sid].transcript_at.is_some();
+        assert!(!read(&room, &first));
+        assert!(ids(1..5).all(|sid| read(&room, &sid)));
+        room.run(20);
+        assert_eq!(
+            room.ids().len(),
+            5,
+            "and it is not told of: {:?}",
+            room.ids()
+        );
+
+        // No list at all. The archived ones are followed, not taken for gone.
+        lists();
+        std::fs::rename(&projects, root.join("away")).unwrap();
+        for _ in 0..3 {
+            room.desk.archived.clear();
+            room.run(2);
+            assert_eq!(lists(), 2);
+            assert!(room.desk.archived.values().all(|(_, went_on)| *went_on));
+            assert!(ids(0..7).all(|sid| !read(&room, &sid)));
+        }
+        assert_eq!(room.desk.archived.len(), 2);
+        assert_eq!(room.desk.said, 1, "one list failed, not seven sessions");
+        std::fs::rename(root.join("away"), &projects).unwrap();
+        room.desk.archived.clear();
+        room.run(2);
+        assert!(ids(1..5).all(|sid| read(&room, &sid)));
+        assert!(room.desk.archived.values().all(|(_, went_on)| !went_on));
+        assert_eq!(room.ids().len(), 5, "nor told again: {:?}", room.ids());
+        std::fs::write(root.join("checked"), "").unwrap();
+    }
+
     /// Not a test either: a test that has a delivery out, to be killed.
     #[cfg(unix)]
     fn as_a_killed_test(root: &Path) {
-        let _ = deliver(&Store::at(root), &root.join("agent-office-stub"), OP);
+        let _ = deliver(&Store::at(root), &root.join("agent-office-stub"), OP, None);
     }
 
     /// A `claude` with one session, `SID`. `hold-wake` stops it where it wakes
@@ -4794,12 +5090,15 @@ trap 'rm -f "ROOT/running.$$"' EXIT
     /// started. A session's process ends when its `alive` file goes.
     #[cfg(unix)]
     const CLAUDE: &str = r#"
+# What had been told when a delivery first touched the session.
+told() { [ -e told-before ] || cat state/events.jsonl > told-before 2> /dev/null; }
 row() { printf '[{"id":"SHORT","sessionId":"SID","kind":"background"%s}]' "$1" > row.tmp && mv row.tmp row; }
 case "$1" in
 auth) echo '{"loggedIn":true}' ;;
 agents) cat row ;;
 stop)
     echo stop >> did
+    told
     if [ -e stop-does-nothing ]; then echo 'stopped SHORT'; exit 0; fi
     case "$(cat row)" in
     *blocked*) row ',"state":"stopped"' ;;
@@ -4809,6 +5108,7 @@ stop)
     (sleep 0.2; rm -f "alive.$old") < /dev/null > /dev/null 2>&1 & ;;
 --bg)
     echo "$@" >> did
+    told
     while [ -e hold-wake ]; do
         touch at-wake
         pause
@@ -4890,6 +5190,7 @@ echo $!
                  AGENT_OFFICE_SOCKET='{socket}' HOME='{home}' PATH='{bin}' \
                  CLAUDE_CONFIG_DIR='{config}' CURSOR_CONFIG_DIR='{home}/cursor' \
                  CODEX_HOME='{home}/codex' DSH_HOME='{home}/dsh' AO_AS_PROGRAM=\"$*\" \
+                 ${{AGENT_OFFICE_TOLD+\"AGENT_OFFICE_TOLD=$AGENT_OFFICE_TOLD\"}} \
                  '{me}' remote::tests::as_a_program --exact --nocapture > '{said}'.$$ 2> '{said}'.err.$$\n\
                  code=$?\n\
                  {{ echo \"$1 exited with $code\"; tail -n 1 '{said}'.$$; cat '{said}'.err.$$; }} >> '{said}'\n\
@@ -4990,19 +5291,18 @@ echo $!
             let claude = self.root.join("bin/claude");
             let log = self.root.join(format!("claude/projects/p/{SID}.jsonl"));
             let outside = Outside {
-                claude: Box::new(move || Some(claude.clone())),
                 exe: self.root.join("program"),
                 dsh_logs: None,
                 // Its own environment is not the stand-in's. This only says
                 // when to try: the delivery looks for itself.
-                inspect: Box::new(move |_, _| Turn {
+                inspect: Box::new(move |_, _, _| Turn {
                     agents: Known::No,
                     agents_running: Known::No,
                     ..claude_state::inspect_log(&log)
                 }),
-                written: Box::new(|_| None),
+                written: Box::new(|_, _| Ok(None)),
             };
-            Office::start_with(self.store(), outside)
+            Office::start_with(self.store(), move || Some(claude.clone()), outside)
         }
 
         /// What was seen of a session that asked and was left for eight hours:
@@ -5118,19 +5418,37 @@ echo $!
             }
         }
 
-        fn arrived_once(&self, stops: usize) {
+        fn events(&self) -> Vec<OfficeEvent> {
+            read_jsonl(&self.root.join("state/events.jsonl")).unwrap()
+        }
+
+        /// It arrived, after `stops` stops, in the order its owner has to hear
+        /// of things: what the turn before came to, as `first`, then this,
+        /// then what it was woken to do. Each once, whatever windows follow.
+        fn arrived_once(&self, stops: usize, first: (Kind, &str)) {
+            self.arrived_after(stops, &[first]);
+        }
+
+        /// The same, after each of `first`.
+        fn arrived_after(&self, stops: usize, first: &[(Kind, &str)]) {
             let receipt = self.ended().expect("it ended");
             assert_eq!(receipt["ok"], true, "{receipt}");
             assert_eq!(receipt["session_id"], SID);
-            for _ in 0..2 {
-                self.look_again();
-            }
+            self.watch_again();
             let did = self.read("did");
             let wakes: Vec<&str> = did.lines().filter(|l| l.starts_with("--bg")).collect();
             assert_eq!(wakes, [format!("--bg --resume {SID} -- {}", self.text)]);
             assert_eq!(did.lines().count(), 1 + stops, "{did}");
             assert_eq!(did.matches("stop\n").count(), stops, "{did}");
-            assert!(!self.read("state/events.jsonl").contains("queue:"));
+            let before: Vec<OfficeEvent> = read_jsonl(&self.root.join("told-before")).unwrap();
+            let said = |e: &OfficeEvent| (e.kind, e.turn, e.text.clone());
+            let turn = |(kind, text): &(Kind, &str)| (*kind, 1, (*text).to_owned());
+            let mut want: Vec<_> = first.iter().map(turn).collect();
+            let before: Vec<_> = before.iter().map(said).collect();
+            assert_eq!(before, want, "told before it was touched");
+            want.push((Kind::Result, 2, "收到".into()));
+            let all: Vec<_> = self.events().iter().map(said).collect();
+            assert_eq!(all, want);
             assert!(
                 !self.saved().contains("选蓝色"),
                 "its text is kept no longer"
@@ -5155,8 +5473,9 @@ echo $!
     fn a_message_queued_before_a_restart_arrives_once() {
         let b = Building::new("before");
         let window = b.open();
-        b.wait("a delivery that finds it busy", || b.delivers() > 0);
-        assert!(b.saved().contains("选蓝色"), "before the first delivery");
+        b.wait("its text to be put aside", || b.saved().contains("选蓝色"));
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(b.delivers(), 0, "its turn is not over");
         drop(window);
         assert!(b.ended().is_none() && b.read("did").is_empty());
         // A process of its own that has ended, as after a Mac was restarted.
@@ -5164,7 +5483,7 @@ echo $!
         let window = b.open();
         b.wait("the delivery", || b.ended().is_some());
         drop(window);
-        b.arrived_once(0);
+        b.arrived_once(0, (Kind::Result, "做完了"));
     }
 
     /// The same, with the window gone while the delivery has stopped the
@@ -5183,7 +5502,7 @@ echo $!
         assert!(b.ended().is_none(), "it is still held");
         b.remove("hold-wake");
         b.wait("the end", || b.ended().is_some());
-        b.arrived_once(1);
+        b.arrived_once(1, (Kind::Result, "做完了"));
     }
 
     /// The same, with the window gone once the delivery has written its end,
@@ -5199,7 +5518,7 @@ echo $!
         drop(window);
         b.look_again();
         b.remove("linger");
-        b.arrived_once(1);
+        b.arrived_once(1, (Kind::Result, "做完了"));
     }
 
     /// Nothing is sent over somebody's newer message. The window that began
@@ -5245,6 +5564,664 @@ echo $!
         assert_eq!(b.read("did"), "", "neither stopped nor woken");
     }
 
+    /// What a real session does, and no stand-in did: a command it left
+    /// running ends, word of that wakes it, it says what it came to, and only
+    /// then is it idle. A message queued meanwhile was sent in that instant,
+    /// and as the next turn began its owner was never told of this one.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_turn_came_to_is_told_before_a_queued_message_is_sent() {
+        let b = Building::replied("came-to", "在跑，跑完告诉你");
+        let log = b.root.join(format!("claude/projects/p/{SID}.jsonl"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (human, rest) = text.split_once('\n').unwrap();
+        let call = json!({"type":"assistant","message":{"id":"m0","content":[
+            {"type":"tool_use","id":"call-1","name":"Bash",
+                "input":{"command":"make","run_in_background":true}}]}});
+        let started = json!({"type":"user","toolUseResult":{"backgroundTaskId":"bg-1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"call-1",
+                "content":"started"}]}});
+        let job = |tasks: u32, kinds: Value| {
+            let flight = json!({"tasks":tasks,"queued":0,"kinds":kinds,"drainableMonitors":0});
+            let job = json!({"sessionId":SID,"state":"working","inFlight":flight});
+            b.write(&format!("claude/jobs/{SHORT}/state.json"), &job.to_string());
+        };
+        job(1, json!(["local_bash"]));
+        std::fs::write(&log, format!("{human}\n{call}\n{started}\n{rest}")).unwrap();
+
+        // Past every wait there is: while it works, nothing is even tried.
+        let window = b.open_process();
+        b.wait("the command to show", || {
+            b.shown().is_some_and(|t| t.background)
+        });
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(b.delivers(), 0);
+        assert!(b.events().is_empty());
+
+        let add = |line: Value| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+        };
+        job(0, json!([]));
+        add(
+            json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+            "<task-notification><task-id>bg-1</task-id><tool-use-id>call-1</tool-use-id><status>completed</status></task-notification>"}}),
+        );
+        std::thread::sleep(Duration::from_secs(2));
+        add(json!({"type":"assistant","message":{"id":"m9","content":[
+            {"type":"text","text":"结论：跑通了"}]}}));
+        add(json!({"type":"system","subtype":"turn_duration"}));
+        std::thread::sleep(Duration::from_millis(300));
+        b.settle();
+        b.wait("the delivery", || b.ended().is_some());
+        b.close_process(window);
+        b.arrived_once(1, (Kind::Result, "结论：跑通了"));
+    }
+
+    /// The window told of the result and started the delivery. Before that
+    /// holds the session, a command ends and the agent says something else in
+    /// the same turn. Nothing but the reply itself shows that, and sent then,
+    /// the message would take its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_that_comes_as_a_delivery_starts_is_told_before_it_sends() {
+        let b = Building::new("between");
+        b.write("hold-deliver", "");
+        b.settle();
+        let window = b.open_process();
+        b.wait("the delivery", || b.has("at-deliver"));
+        assert_eq!(b.events().len(), 1, "only now is it started");
+        let log = b.root.join(format!("claude/projects/p/{SID}.jsonl"));
+        let lines = [
+            json!({"type":"user","origin":{"kind":"task-notification"},
+                "message":{"content":"<task-notification></task-notification>"}}),
+            json!({"type":"assistant","message":{"id":"m9","content":[
+                {"type":"text","text":"又做完一个"}]}}),
+            json!({"type":"system","subtype":"turn_duration"}),
+        ];
+        let lines: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut file, lines.as_bytes()).unwrap();
+        b.remove("hold-deliver");
+        b.wait("the message", || b.ended().is_some());
+        b.close_process(window);
+        assert_eq!(b.delivers(), 2, "the first one left it queued");
+        assert!(b.read("said").contains(r#""blocked_by":"locked""#));
+        let first = [(Kind::Result, "做完了"), (Kind::Result, "又做完一个")];
+        b.arrived_after(1, &first);
+    }
+
+    /// Each line is a moment the window may go, or a write may fail. At none
+    /// of them may the message go first, nor the result be told twice.
+    #[cfg(unix)]
+    #[test]
+    fn no_restart_or_failed_write_lets_a_message_overtake_the_result() {
+        // Keeps what had been told when it ran, and leaves it queued.
+        let keep = r#"[ -e told ] || { cat events.jsonl > copy; mv copy told; }; echo '{"ok":true,"op":"deliver","queued":true,"blocked_by":"locked","other":null}'"#;
+        let at_work = |name: &str| {
+            let mut room = Room::claude(&format!("overtake-{name}"));
+            room.desk.deliveries.exe = program(&room.dir, keep);
+            room.cli("sid", cli(BUSY));
+            room.turn("sid", mid_turn(100));
+            room.queue(OP, "sid", "选蓝色");
+            // However often it looks, and whatever changes meanwhile.
+            for i in 0..4 {
+                due(&mut room);
+                room.cli("sid", cli(if i % 2 == 0 { BUSY } else { IDLE }));
+                room.run(20);
+            }
+            assert!(room.desk.deliveries.tried.is_empty(), "{name}: at work");
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", turn(100, "结论"));
+            room
+        };
+        let sent_after = |room: &mut Room, name: &str| {
+            until(room, name, |r| r.dir.join("told").exists());
+            let told: Vec<OfficeEvent> = read_jsonl(&room.dir.join("told")).unwrap();
+            assert_eq!(told.len(), 1, "{name}: {told:?}");
+            assert_eq!((told[0].kind, &*told[0].text), (Kind::Result, "结论"));
+            room.run(20);
+            room.restart();
+            room.run(20);
+            assert_eq!(room.ids(), ["t1:result:1"], "{name}");
+        };
+
+        let mut room = at_work("no-restart");
+        room.run(5);
+        assert!(room.desk.deliveries.tried.is_empty() && room.ids().is_empty());
+        room.run(1);
+        sent_after(&mut room, "no-restart");
+
+        // Gone while it holds: the next window starts over, and tells it.
+        let mut room = at_work("while-it-holds");
+        for _ in 0..3 {
+            room.run(5);
+            assert!(room.desk.deliveries.tried.is_empty() && room.ids().is_empty());
+            room.restart();
+        }
+        room.run(6);
+        sent_after(&mut room, "while-it-holds");
+
+        // Gone once it is told, before anything was started. Nothing new to
+        // tell, the next one must not wait for something to.
+        let mut room = at_work("told");
+        room.desk.deliveries.too_old = build_of(&room.desk.deliveries.exe).ok();
+        room.run(20);
+        assert_eq!(room.ids(), ["t1:result:1"]);
+        assert!(room.desk.deliveries.tried.is_empty());
+        room.restart();
+        room.run(5);
+        assert!(
+            room.desk.deliveries.tried.is_empty(),
+            "nor on the last word"
+        );
+        room.run(1);
+        sent_after(&mut room, "told");
+
+        // Either file that cannot be written holds it back, and once it can
+        // be the result is still told first.
+        let mut room = at_work("no-events");
+        let events = room.dir.join("events.jsonl");
+        assert!(!events.exists());
+        std::fs::create_dir(&events).unwrap();
+        room.run(30);
+        assert!(room.desk.deliveries.tried.is_empty());
+        std::fs::remove_dir(&events).unwrap();
+        room.run(10);
+        sent_after(&mut room, "no-events");
+        let mut room = at_work("no-state");
+        let tmp = room.dir.join("watch-state.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        room.run(30);
+        assert_eq!(room.ids(), ["t1:result:1"], "the event is the first write");
+        assert!(room.desk.deliveries.tried.is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
+        room.run(10);
+        sent_after(&mut room, "no-state");
+
+        // A summary may still make a question of it.
+        let mut room = at_work("summary");
+        let mut fact = hooked(Hook::Idle, UNIX_EPOCH);
+        fact.summarizing = true;
+        room.facts.insert("sid".into(), fact);
+        room.run(35);
+        assert!(room.desk.deliveries.tried.is_empty() && room.ids().is_empty());
+        room.run(1);
+        sent_after(&mut room, "summary");
+    }
+
+    /// The same turn can go on after its result: what it then says is another,
+    /// and a question it then asks is told before the answer to the old one is
+    /// even tried, which is where that is found out.
+    #[cfg(unix)]
+    #[test]
+    fn each_thing_a_turn_says_is_told_before_the_next_try() {
+        let keep = r#"cat events.jsonl > "told-$(ls | grep -c '^told-')"; echo '{"ok":true,"op":"deliver","queued":true,"blocked_by":"background","other":null}'"#;
+        let mut room = idle_with("each-thing", keep);
+        let tries = |room: &Room| calls(room, "say --deliver");
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        until(&mut room, "the first try", |r| {
+            tries(r) == 1 && r.desk.deliveries.out.is_empty()
+        });
+        for (n, reply) in ["子代理做完了", "问：红还是蓝", "问：大还是小"]
+            .into_iter()
+            .enumerate()
+        {
+            room.cli("sid", cli(BUSY));
+            room.turn("sid", mid_turn(100));
+            due(&mut room);
+            room.run(40);
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", turn(100, reply));
+            let holds = if reply.starts_with("问") { 3 } else { 5 };
+            due(&mut room);
+            room.run(holds);
+            assert_eq!(tries(&room), n + 1, "before {reply} is told");
+            room.run(1);
+            until(&mut room, reply, |r| {
+                tries(r) == n + 2 && r.desk.deliveries.out.is_empty()
+            });
+            let told: Vec<OfficeEvent> =
+                read_jsonl(&room.dir.join(format!("told-{}", n + 1))).unwrap();
+            assert_eq!(told.len(), n + 2);
+            assert_eq!(told[n + 1].text, reply);
+        }
+    }
+
+    /// A session can leave the list just as its turn ends. Nothing is told of
+    /// that by itself, but a message must not take the place of what the turn
+    /// came to: nobody would hear of it any more.
+    #[test]
+    fn a_result_not_told_yet_goes_first_even_when_its_session_left_the_list() {
+        for (reply, kind) in [("结论", Kind::Result), ("问：红还是蓝", Kind::Waiting)] {
+            let mut room = Room::claude(&format!("left-{kind:?}"));
+            room.cli("sid", cli(IDLE));
+            room.turn("sid", turn(100, reply));
+            room.queue(OP, "sid", "选蓝色");
+            // Two seconds by the last look: no state is told before three.
+            room.run(1);
+            room.sessions.clear();
+            room.since_poll = 0;
+            room.run(2);
+            assert!(room.desk.deliveries.tried.is_empty(), "{kind:?}: not told");
+            assert!(room.ids().is_empty());
+            room.run(10);
+            let told: Vec<Kind> = room.events().iter().map(|e| e.kind).collect();
+            assert_eq!(told, [kind]);
+            assert_eq!(room.desk.deliveries.tried.len(), 1);
+            room.restart();
+            room.run(20);
+            assert_eq!(room.ids().len(), 1, "once, whichever way it was seen");
+            assert_eq!(room.desk.deliveries.tried.len(), 1);
+        }
+        // With nothing queued, leaving the list still says nothing.
+        let mut room = Room::claude("left-nothing-queued");
+        room.turn("sid", turn(100, "结论"));
+        room.run(60);
+        assert!(room.ids().is_empty(), "{:?}", room.ids());
+        // Told as stopped, what it had said by then is not what it came to.
+        let mut room = Room::claude("left-stopped");
+        room.cli("sid", json!({"state":"stopped"}));
+        room.turn("sid", turn(100, "说到一半"));
+        room.run(10);
+        assert_eq!(room.events()[0].outcome, Some(Outcome::Stopped));
+        room.sessions.clear();
+        room.since_poll = 0;
+        room.queue(OP, "sid", "选蓝色");
+        room.run(20);
+        assert_eq!(room.ids(), ["t1:result:1"], "and not as done as well");
+        assert_eq!(room.desk.deliveries.tried.len(), 1);
+        // A turn after that one is another matter.
+        room.turn("sid", turn(200, "这次做完了"));
+        room.run(10);
+        assert_eq!(room.ids(), ["t1:result:1", "t2:result:1"]);
+        // Cut off with nothing to show for it: there is nothing to wait for.
+        let mut room = Room::claude("left-mid-turn");
+        room.turn("sid", mid_turn(100));
+        room.queue(OP, "sid", "选蓝色");
+        room.run(10);
+        assert_eq!(room.desk.deliveries.tried.len(), 1);
+        assert!(room.ids().is_empty());
+    }
+
+    /// A reply stops a session and then fails to wake it. If that session had
+    /// just finished, what it came to is still not told, and the message that
+    /// waits must not take its place.
+    #[test]
+    fn a_result_not_told_yet_goes_first_after_a_reply_that_failed() {
+        let mut room = Room::claude("say-failed-after-done");
+        let more = OpRow {
+            before: Some(stopped_at(100, "done")),
+            ..room.row()
+        };
+        room.op(OpKind::Say, OpPhase::Begin, OP2, more);
+        let receipt = Some(json!({"ok":false,"code":"wake_failed","retry":"check","sent":null}));
+        let more = OpRow {
+            receipt,
+            ..room.row()
+        };
+        room.op(OpKind::Say, OpPhase::End, OP2, more);
+        room.now += Duration::from_secs(2);
+        room.cli("sid", json!({"state":"stopped"}));
+        room.turn("sid", turn(100, "结论"));
+        room.queue(OP, "sid", "选蓝色");
+        room.run(3);
+        assert!(room.desk.deliveries.tried.is_empty(), "not told yet");
+        room.run(10);
+        let events = room.events();
+        let told: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == Kind::Result)
+            .map(|e| &*e.text)
+            .collect();
+        assert_eq!(told, ["结论"]);
+        assert_eq!(room.desk.deliveries.tried.len(), 1);
+    }
+
+    /// It cannot be told whether a turn was over when its session went: not
+    /// telling what it said would lose it, calling it done could be wrong, and
+    /// waiting to find out would be for ever. It is only told once, whichever
+    /// way it was seen before.
+    #[test]
+    fn a_reply_that_may_not_be_the_last_word_is_not_called_done() {
+        let unsure = |reply: &str| Turn {
+            ended: Known::Unsure,
+            ..turn(100, reply)
+        };
+        let mut room = Room::claude("unsure");
+        room.turn("sid", unsure("说到这里"));
+        room.queue(OP, "sid", "选蓝色");
+        room.run(2);
+        assert!(room.desk.deliveries.tried.is_empty(), "not told yet");
+        room.run(8);
+        let events = room.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].kind, events[0].outcome), (Kind::Waiting, None));
+        let text = &events[0].text;
+        assert!(
+            text.starts_with("需要你处理\n") && text.ends_with("说到这里"),
+            "{text}"
+        );
+        assert!(
+            !["排队", "送", "做完了", "已完成"]
+                .iter()
+                .any(|w| text.contains(w)),
+            "{text}"
+        );
+        assert_eq!(room.desk.deliveries.tried.len(), 1);
+
+        // It comes back, or its end can be told after all. Nothing was sent,
+        // and nothing more was said: that is no news, but no wait either. It
+        // left that state for long enough for other waits to be told again.
+        for restart in [false, true] {
+            room.cli("sid", cli(BUSY));
+            room.turn("sid", mid_turn(100));
+            room.run(60);
+            if restart {
+                room.restart();
+            }
+            room.sessions.clear();
+            room.since_poll = 0;
+            room.turn("sid", unsure("说到这里"));
+            room.run(20);
+            room.turn("sid", turn(100, "说到这里"));
+            room.run(20);
+            room.cli("sid", cli(IDLE));
+            room.run(20);
+            assert_eq!(room.ids().len(), 1, "{:?}", room.ids());
+            // Idle for being long ago, and no longer waiting.
+            assert_eq!(room.task("sid").group, TaskGroup::Idle);
+            assert_eq!(room.task("sid").outcome, Some(Outcome::Done));
+        }
+        // What it says after that is.
+        room.turn("sid", turn(100, "这次做完了"));
+        room.run(10);
+        let last = room.events().pop().unwrap();
+        assert_eq!((last.kind, &*last.text), (Kind::Result, "这次做完了"));
+        assert_eq!(room.ids().len(), 2);
+
+        // One that asks is told as what it asks, which is so either way.
+        let asks = "查完了。\n\n问：红还是蓝";
+        let mut room = Room::claude("unsure-question");
+        room.turn("sid", unsure(asks));
+        room.queue(OP, "sid", "选蓝色");
+        room.run(10);
+        assert_eq!(room.events()[0].text, "问：红还是蓝");
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", turn(100, asks));
+        room.run(60);
+        assert_eq!(room.ids().len(), 1, "{:?}", room.ids());
+
+        // What a prompt stopped is another matter: it has been answered, and
+        // the turn is over, with no more to say than before.
+        let mut room = Room::claude("attention-then-done");
+        room.cli("sid", json!({"status":"idle","state":"blocked","pid":10}));
+        room.turn("sid", turn(100, "等一下"));
+        room.run(10);
+        let kinds = |room: &Room| room.events().iter().map(|e| e.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&room), [Kind::Waiting]);
+        room.cli("sid", cli(IDLE));
+        room.run(10);
+        assert_eq!(kinds(&room), [Kind::Waiting, Kind::Result]);
+
+        // Told as a result while it was still listed, or as a question.
+        for reply in [
+            "做完了",
+            "查完了。
+
+问：红还是蓝",
+        ] {
+            for later in [turn(100, reply), unsure(reply)] {
+                let mut room = Room::claude("heard");
+                room.cli("sid", cli(IDLE));
+                room.turn("sid", turn(100, reply));
+                room.run(10);
+                assert_eq!(room.ids().len(), 1);
+                room.sessions.clear();
+                room.since_poll = 0;
+                room.turn("sid", later);
+                room.restart();
+                room.queue(OP, "sid", "选蓝色");
+                room.run(10);
+                assert_eq!(room.ids().len(), 1, "{:?}", room.ids());
+                assert_eq!(room.desk.deliveries.tried.len(), 1);
+            }
+        }
+    }
+
+    /// Two files have the conversation, and it cannot be told which is going
+    /// on. Taking that for "nothing new" would leave an archived task out of
+    /// the list with a new message in it, and for good.
+    #[test]
+    fn an_archived_task_whose_transcript_cannot_be_told_is_still_followed() {
+        let mut room = Room::claude("two-transcripts");
+        let more = OpRow {
+            at: unix(room.now) - 1000,
+            receipt: Some(json!({"ok":true})),
+            ..room.row()
+        };
+        room.op(OpKind::Finish, OpPhase::End, OP2, more);
+        let spoke = (unix(room.now) - 500) * 1000;
+        room.turn("sid", turn(spoke, "又做了一点"));
+        // Found and nothing new, so it is not even read.
+        room.desk.outside.written = Box::new(|_, _| Ok(None));
+        room.run(2);
+        assert!(room.task("sid").archived);
+        room.desk.archived.clear();
+        room.desk.outside.written = Box::new(|_, _| Err(io::Error::other("2 份都有对话")));
+        for _ in 0..3 {
+            room.desk.archived.clear();
+            room.run(2);
+            assert!(!room.task("sid").archived);
+        }
+        assert_eq!(room.desk.said, 1, "said once");
+        assert!(room.ids().is_empty());
+    }
+
+    /// The window looks, and a moment later the delivery does, with a lock in
+    /// between. Told which reply was settled, the delivery can find out that
+    /// there is another by then, which the window has to tell of first.
+    #[cfg(unix)]
+    #[test]
+    fn a_delivery_is_told_which_reply_was_settled() {
+        let print = r#"echo "[${AGENT_OFFICE_TOLD-none}]" >> told; echo '{"ok":true,"op":"deliver","queued":true,"blocked_by":"locked","other":null}'"#;
+        let mut room = idle_with("told", print);
+        room.queue(OP, "sid", "选蓝色");
+        let next = |room: &mut Room, n: usize, what: &str| -> String {
+            due(room);
+            room.run(8);
+            until(room, what, |r| {
+                r.desk.deliveries.out.is_empty() && calls(r, "say --deliver") >= n
+            });
+            let told = std::fs::read_to_string(room.dir.join("told")).unwrap();
+            told.lines().last().unwrap().to_owned()
+        };
+        let key = |reply: &str| format!("[{}]", Text::new(reply).key);
+        assert_eq!(next(&mut room, 1, "a result"), key("好"));
+        // All of the reply, where the event goes by its question alone.
+        let reply = "查完了。\n\n问：红还是蓝";
+        room.turn("sid", turn(100, reply));
+        assert_eq!(next(&mut room, 2, "a question"), key(reply));
+        let again = "又一个做完了。\n\n问：红还是蓝";
+        room.turn("sid", turn(100, again));
+        assert_eq!(next(&mut room, 3, "the question again"), key(again));
+        let told = room
+            .events()
+            .iter()
+            .filter(|e| e.kind == Kind::Waiting)
+            .count();
+        assert_eq!(told, 1, "told once, and settled both times");
+        // Nothing said is empty, which is not the same as not being told.
+        room.sessions.clear();
+        room.since_poll = 0;
+        room.turn("sid", mid_turn(100));
+        assert_eq!(next(&mut room, 4, "no reply"), "[]");
+    }
+
+    /// Some failures will never pass: the conversation is gone, or the folder.
+    /// The delivery ends those, and its owner hears of it once, with the text.
+    #[test]
+    fn a_message_that_can_never_be_sent_is_told_once() {
+        for code in ["no_such_task", "unsupported", "bad_request"] {
+            let mut room = Room::claude(&format!("never-{code}"));
+            room.queue(OP, "sid", "选蓝色");
+            room.run(1);
+            let retry = if code == "bad_request" {
+                "new_op"
+            } else {
+                "never"
+            };
+            ended(
+                &room,
+                &json!({"ok":false,"code":code,"retry":retry,"sent":false,"error":"原因"}),
+            );
+            for _ in 0..3 {
+                room.restart();
+                room.run(20);
+            }
+            let events = room.events();
+            assert_eq!(events.len(), 1, "{code}: {events:?}");
+            let text = &events[0].text;
+            assert!(text.starts_with("排队的消息没有送到\n原因\n"), "{text}");
+            assert!(text.ends_with("原文：选蓝色"), "{text}");
+            assert!(room.task("sid").queued.is_none(), "{code}");
+        }
+    }
+
+    /// Two tasks whose logs fail in different ways took turns as the last
+    /// error seen, and each was printed again every second, for good.
+    #[test]
+    fn each_session_reports_its_own_error_once() {
+        let mut room = Room::new("reports");
+        for sid in ["a", "b"] {
+            room.dispatched("cursor", sid, &[]);
+            let more = OpRow {
+                session_id: Some(sid.into()),
+                run: Some(OpRun {
+                    pid: 1,
+                    start: 1,
+                    log_from: if sid == "a" { 0 } else { 10 },
+                }),
+                ..room.row()
+            };
+            let op_id = if sid == "a" { OP } else { OP2 };
+            room.op(OpKind::Dispatch, OpPhase::Spawned, op_id, more);
+        }
+        // One is a folder, the other is shorter than where its run began.
+        std::fs::create_dir(room.dir.join("cursor-a.log")).unwrap();
+        std::fs::write(room.dir.join("cursor-b.log"), "short").unwrap();
+        room.run(5);
+        let first = room.desk.said;
+        assert_eq!(first, 2, "one each");
+        room.run(30);
+        assert_eq!(room.desk.said, first, "and not again");
+        // One that works again and then fails the same way is news.
+        std::fs::write(room.dir.join("cursor-b.log"), "long enough by now\n").unwrap();
+        room.run(2);
+        std::fs::write(room.dir.join("cursor-b.log"), "short").unwrap();
+        room.run(5);
+        assert_eq!(room.desk.said, first + 1);
+    }
+
+    /// Waiting for something to tell where nothing is to come would keep a
+    /// message for good, with its owner told that it will be sent.
+    #[test]
+    fn a_session_with_nothing_to_tell_does_not_hold_a_message_for_ever() {
+        let sent = |mut room: Room, name: &str, told: usize| {
+            room.queue(OP, "sid", "选蓝色");
+            room.run(10);
+            assert_eq!(room.desk.deliveries.tried.len(), 1, "{name}");
+            assert_eq!(room.ids().len(), told, "{name}: {:?}", room.ids());
+        };
+        let claude = |name: &str| Room::claude(&format!("silent-{name}"));
+        let other = |host: &str, name: &str| {
+            let room = Room::new(&format!("silent-{host}-{name}"));
+            room.dispatched(host, "sid", &[]);
+            room
+        };
+
+        let mut room = claude("told-long-ago");
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", turn(100, "好"));
+        room.run(60);
+        room.now += Duration::from_secs(3600);
+        room.restart();
+        sent(room, "told long ago", 1);
+
+        let mut room = claude("baseline");
+        let dir = room.dir.clone();
+        let migrated = json!({"v":1,"ledger_bytes":0,"cutover_at":unix(room.now)});
+        std::fs::write(dir.join("migration.json"), migrated.to_string()).unwrap();
+        room.cli("sid", cli(IDLE));
+        room.turn("sid", turn(100, "升级前的结果"));
+        sent(room, "from before the switch", 0);
+
+        let room = claude("unlisted");
+        room.turn("sid", turn(100, "好"));
+        sent(room, "not listed any more, its result never told", 1);
+        sent(claude("no-transcript"), "nothing is left of it", 0);
+
+        // A reply stopped it and then failed. Its own failure is the news.
+        let mut room = claude("after-a-say");
+        let more = OpRow {
+            before: Some(stopped_at(100, "working")),
+            ..room.row()
+        };
+        room.op(OpKind::Say, OpPhase::Begin, OP2, more);
+        let receipt = Some(json!({"ok":false,"code":"wake_failed","retry":"check","sent":null}));
+        let more = OpRow {
+            receipt,
+            ..room.row()
+        };
+        room.op(OpKind::Say, OpPhase::End, OP2, more);
+        room.now += Duration::from_secs(2);
+        room.cli("sid", json!({"state":"stopped"}));
+        room.turn("sid", mid_turn(100));
+        sent(room, "stopped by a reply that failed", 1);
+
+        // Archived, and nothing written since: nobody looks at those.
+        let mut room = claude("archived");
+        let more = OpRow {
+            at: unix(room.now) - 1000,
+            receipt: Some(json!({"ok":true})),
+            ..room.row()
+        };
+        room.op(OpKind::Finish, OpPhase::End, OP2, more);
+        room.cli("sid", json!({"state":"done"}));
+        room.turn("sid", turn(100, "好"));
+        sent(room, "archived", 1);
+
+        sent(other("cursor", "no-run"), "cursor, no run recorded", 0);
+        let room = other("cursor", "no-log");
+        cursor_run(&room, OP2, 0, (1, 1));
+        sent(room, "cursor, its log gone", 0);
+        sent(other("dsh", "no-log"), "dsh, no log", 0);
+
+        // These may all have something to tell yet.
+        let held = |mut room: Room, name: &str| {
+            room.queue(OP, "sid", "选蓝色");
+            room.run(120);
+            assert!(room.desk.deliveries.tried.is_empty(), "{name}");
+        };
+        let mut room = claude("never-answered");
+        room.answers = false;
+        room.turn("sid", turn(100, "好"));
+        held(room, "claude never answered");
+        let mut room = claude("working");
+        room.cli("sid", cli(BUSY));
+        room.turn("sid", mid_turn(100));
+        held(room, "at work");
+        let mut room = claude("unclear");
+        room.cli("sid", cli(IDLE));
+        let unclear = Turn {
+            ended: Known::Unsure,
+            ..turn(100, "好")
+        };
+        room.turn("sid", unclear);
+        held(room, "not known to have ended");
+    }
+
     /// The answer to a question, queued and not yet sent, when the session's
     /// process ends for being idle eight hours, with no window to see it. The
     /// next one has to send it, once, to the same session: nothing else will.
@@ -5265,13 +6242,8 @@ echo $!
     #[cfg(unix)]
     fn answered_after_an_idle_end(name: &str, state: &str, stops: usize) {
         let b = Building::replied(name, "查完了。\n\n问：红还是蓝");
-        let events = || {
-            let path = b.root.join("state/events.jsonl");
-            let events: Vec<OfficeEvent> = read_jsonl(&path).unwrap();
-            events
-        };
         let window = b.open_process();
-        b.wait("the question", || !events().is_empty());
+        b.wait("the question", || !b.events().is_empty());
         b.wait("a try while it is busy", || b.delivers() > 0);
         b.close_process(window);
         assert!(b.ended().is_none() && b.read("did").is_empty());
@@ -5281,20 +6253,8 @@ echo $!
         let window = b.open_process();
         b.wait("the delivery", || b.ended().is_some());
         b.close_process(window);
-        b.arrived_once(stops);
-        b.watch_again();
-        // The question once, and once what it was woken to do. Neither the
-        // idle end nor our own stop is told, as a stop or as a crash.
-        let told = events();
-        let kinds: Vec<_> = told.iter().map(|e| (e.kind, e.turn, e.outcome)).collect();
-        assert_eq!(
-            kinds,
-            [
-                (Kind::Waiting, 1, None),
-                (Kind::Result, 2, Some(Outcome::Done))
-            ],
-            "{told:?}"
-        );
+        b.arrived_once(stops, (Kind::Waiting, "问：红还是蓝"));
+        // Neither the idle end nor our own stop was told as anything.
     }
 
     /// Nobody has seen yet that a stop works on a session hours after its
@@ -5398,10 +6358,11 @@ echo $!
         };
 
         let window = b.open_process();
-        b.wait("a first look and try", || {
-            let looked = b.shown().is_some_and(|t| t.run != RunState::Unknown);
-            looked && b.read("said").contains("\"op\":\"deliver\"")
+        b.wait("a first look", || {
+            b.shown().is_some_and(|t| t.run != RunState::Unknown)
         });
+        // As long as a turn that were over would have to hold for.
+        std::thread::sleep(Duration::from_secs(6));
         // Read before the clock is: both are then from before that moment.
         let (task, told, ended) = (b.shown().unwrap(), results(), b.ended());
         assert!(
@@ -5411,11 +6372,7 @@ echo $!
         assert!(task.background && task.resumes_agents);
         assert!(!task.can.contains(&Action::Say), "{:?}", task.can);
         assert!(told.is_empty() && ended.is_none(), "{told:?}");
-        let blocked = b.read("said");
-        assert!(
-            blocked.contains(r#""blocked_by":"background""#),
-            "{blocked}"
-        );
+        assert_eq!(b.delivers(), 0, "it may be at work, and has told nothing");
 
         b.wait("the reply to be offered", || {
             b.shown().is_some_and(|t| t.can.contains(&Action::Say))
@@ -5435,6 +6392,7 @@ echo $!
         assert_eq!(kinds.len(), 2, "each once: {told:?}");
         let result = told.iter().find(|e| e.kind == Kind::Result).unwrap();
         assert!(result.at >= unix(quiet_at) + 5, "told at {}", result.at);
+        assert!(end.at >= result.at, "its result came first");
         let stuck = told.iter().find(|e| e.kind == Kind::Stuck).unwrap();
         assert_eq!(stuck.key, format!("queue:{OP}"));
         assert!(stuck.text.ends_with(&b.text));
@@ -5659,7 +6617,7 @@ echo $!
         let drawn = calibrate(&raw, &cal, opened + Duration::from_secs(2));
         let then = seen(&raw, &drawn, &views, &HashMap::new(), opened);
         assert!(then.waiting);
-        assert_eq!(then.agents[0].group, "waiting");
+        assert_eq!(then.agents[0].group, TaskGroup::Waiting);
         assert_eq!(then.agents[0].since, unix(opened) - 900);
         // What the hooks said is kept apart from what was made of it.
         assert_eq!(then.facts["sid"].hook, Hook::Idle);

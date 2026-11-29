@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -30,8 +30,11 @@ const WHOLE: u64 = 1 << 30;
 const TAIL: u64 = 16 << 20;
 /// The bytes before the place reading stopped, to notice a rewritten file.
 const GUARD: usize = 64;
-/// Sessions kept in memory. Past it the cache starts over.
+/// Past this many sessions in memory, those not asked about for [`IDLE`] go.
+/// The ones in use stay however many they are: dropped, each round would read
+/// them all again. The window asks at least once a minute.
 const CACHED: usize = 256;
+const IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// `Unsure` is never a `No`: whatever is safe only without the thing asked
 /// about must wait for a `No`.
@@ -84,12 +87,17 @@ pub struct Turn {
     /// Subagents a wake would start again: any that is not known to have
     /// ended for good, also one that failed and runs no more.
     pub agents: Known,
+    /// `agents` is only unsure as it began too short a time ago.
+    pub settling: bool,
     /// Subagents at work right now, which a stop would cut off. Means nothing
     /// for a session without a process.
     pub agents_running: Known,
     /// The same from the transcript alone, which is all there is once a
     /// session is off the CLI's list.
     pub recorded_agents: Known,
+    /// Whether it ever had a subagent. A `No` is a whole transcript without a
+    /// trace of one, so there is none for a wake to bring back.
+    pub ever_agents: Known,
     /// The subagents not known to have ended, as their ids were recorded.
     pub agent_ids: Vec<String>,
     /// When the transcript was last written, in Unix milliseconds.
@@ -201,6 +209,11 @@ struct Fold {
     agents: BTreeMap<String, Agent>,
     /// The last turn ended with subagents running, and none has ended since.
     agents_pending: bool,
+    /// The last turn ended so, whatever was said since. It does not prove
+    /// that one still runs, but no end told since is proof by its words alone.
+    left_running: bool,
+    /// Any trace of a subagent at all, however it ended.
+    ever_agents: bool,
     /// When the session last started, woke or was sent something.
     started: Option<u64>,
     /// Part of it was not read, or not as JSON.
@@ -229,6 +242,16 @@ fn user_text(v: &Value) -> Option<String> {
 /// What the harness writes as the user's when a person interrupts a turn.
 fn interrupted(text: &str) -> bool {
     text.trim_start().starts_with("[Request interrupted")
+}
+
+/// A subagent whose turn ended with a command of its own in the background
+/// is reported `completed`, and again once the command is over and it has
+/// gone on. Only the wording tells the two apart: no field does.
+fn awaits_its_own(note: &str) -> bool {
+    let words: Vec<_> = note.split_whitespace().map(str::to_lowercase).collect();
+    words
+        .join(" ")
+        .contains("is waiting on its own background work")
 }
 
 /// Every `<tag>…</tag>` in `text`.
@@ -264,6 +287,7 @@ impl Fold {
             return;
         };
         if v["isSidechain"] == true {
+            self.ever_agents = true;
             return;
         }
         match v["type"].as_str() {
@@ -275,6 +299,8 @@ impl Fold {
                 (self.over, self.records_ends, self.enqueued) = (Some(true), true, 0);
                 let pending = &v["pendingBackgroundAgentCount"];
                 self.agents_pending = !pending.is_null() && pending.as_u64() != Some(0);
+                self.left_running = self.agents_pending;
+                self.ever_agents |= self.agents_pending;
             }
             _ => self.seen.feed(text),
         }
@@ -413,10 +439,11 @@ impl Fold {
             self.seen.feed(line);
         }
         let blocks = v["message"]["content"].as_array().into_iter().flatten();
-        let ids: Vec<&str> = blocks
-            .filter(|b| b["type"] == "tool_use")
-            .filter_map(|b| b["id"].as_str())
-            .collect();
+        let calls = blocks.filter(|b| b["type"] == "tool_use");
+        self.ever_agents |= calls
+            .clone()
+            .any(|b| b["name"] == "Agent" || b["name"] == "Task");
+        let ids: Vec<&str> = calls.filter_map(|b| b["id"].as_str()).collect();
         let lines = self.seen.recent_tools.iter().rev();
         let made: Vec<_> = ids
             .iter()
@@ -432,6 +459,9 @@ impl Fold {
     /// back to work.
     fn agent_started(&mut self, result: &Value) {
         let launched = result["status"] == "async_launched" || result["isAsync"] == true;
+        // One that ran in the foreground has an id too, whatever tool ran it.
+        self.ever_agents |=
+            launched || !result["agentId"].is_null() || !result["resumedAgentId"].is_null();
         let id = result["agentId"].as_str().filter(|_| launched);
         for id in [id, result["resumedAgentId"].as_str()]
             .into_iter()
@@ -446,17 +476,21 @@ impl Fold {
 
     fn notified(&mut self, place: Place, text: &str, at: Option<u64>) {
         for note in tags(text, "task-notification") {
-            let word = match tags(note, "status").next() {
+            let status = tags(note, "status").next();
+            let restarted = status.is_none() && note.contains("was restarted");
+            let word = match status {
+                Some("completed") if awaits_its_own(note) => Word::Running,
                 Some("completed" | "killed") => Word::Ended,
-                None if note.contains("was restarted") => Word::Running,
+                None if restarted => Word::Running,
                 _ => Word::Other,
             };
-            if word == Word::Running {
+            if restarted {
                 self.started = self.started.max(at);
             }
+            self.ever_agents |= word == Word::Running;
             for id in tags(note, "task-id") {
-                // Shells notify in the same form. Only a restart names an
-                // agent whose launch could have been missed.
+                // Shells notify in the same form. Only a restart and a wait
+                // name an agent whose launch could have been missed.
                 if word == Word::Running {
                     self.agents.entry(id.to_owned()).or_insert_with(Agent::new);
                 }
@@ -481,7 +515,11 @@ impl Fold {
         let any = |word| self.agents.values().any(|a| a.word() == word);
         if any(Word::Running) || self.agents_pending {
             Known::Yes
-        } else if any(Word::Other) || self.gaps || self.seen.awaits_any(&["Agent", "Task"]) {
+        } else if any(Word::Other)
+            || self.left_running
+            || self.gaps
+            || self.seen.awaits_any(&["Agent", "Task"])
+        {
             Known::Unsure
         } else {
             Known::No
@@ -518,25 +556,23 @@ impl Fold {
             _ => Known::No,
         };
         let listed = looks.before.lists_agents() || looks.after.lists_agents();
-        let agents = match (recorded_agents, flight) {
+        let agents_if = |settled| match (recorded_agents, flight) {
             _ if listed => Known::Yes,
-            (Known::Yes, _)
-            | (
-                _,
-                Flight::Is {
-                    agents: Known::Yes, ..
-                },
-            ) => Known::Yes,
+            (Known::Yes, _) => Known::Yes,
             // Emptied by the stop, so it says nothing.
             (recorded, Flight::Stopped) => recorded,
+            // One that waits for its own command is not listed, only the
+            // command is. This holds whatever words it is reported in.
             (
                 Known::No,
                 Flight::Is {
                     agents: Known::No, ..
                 },
-            ) if settled => Known::No,
+            ) if settled && (shells == Known::No || !self.ever_agents) => Known::No,
             _ => Known::Unsure,
         };
+        let agents = agents_if(settled);
+        let settling = agents == Known::Unsure && agents_if(true) == Known::No;
         // The CLI has had time to list them, after the turn that could have
         // sent one out. How the last one ended does not matter, but one that
         // has no end on record takes more than that.
@@ -579,8 +615,14 @@ impl Fold {
             tool: self.calls.last().map(|(_, line)| line.clone()),
             shells,
             agents,
+            settling,
             agents_running,
             recorded_agents,
+            ever_agents: match self.ever_agents {
+                true => Known::Yes,
+                false if self.gaps => Known::Unsure,
+                false => Known::No,
+            },
             agent_ids: self
                 .agents
                 .iter()
@@ -715,6 +757,7 @@ fn job_file(short_id: Option<&str>) -> Option<Vec<u8>> {
 /// A transcript read so far.
 #[derive(Debug)]
 struct Log {
+    asked: Instant,
     path: PathBuf,
     file: (u64, u64),
     modified: Option<SystemTime>,
@@ -726,13 +769,13 @@ struct Log {
 }
 
 #[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(crate) fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
 #[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> (u64, u64) {
+pub(crate) fn file_id(_: &std::fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
@@ -762,6 +805,7 @@ impl Log {
     fn open_with(path: PathBuf, whole: u64, tail: u64) -> std::io::Result<Self> {
         let size = std::fs::metadata(&path)?.len();
         let mut log = Self {
+            asked: Instant::now(),
             path,
             file: (0, 0),
             modified: None,
@@ -805,12 +849,12 @@ impl Log {
 
     /// Read what was added. `false` when the file is not the one read before.
     fn read_on(&mut self) -> std::io::Result<bool> {
+        if self.is_current() {
+            return Ok(true);
+        }
         let mut file = File::open(&self.path)?;
         let meta = file.metadata()?;
         let modified = meta.modified().ok();
-        if modified.is_some() && modified == self.modified && meta.len() == self.size {
-            return Ok(file_id(&meta) == self.file);
-        }
         if !self.still_fits(&mut file, &meta)? {
             return Ok(false);
         }
@@ -828,92 +872,104 @@ impl Log {
 static LOGS: Mutex<Option<HashMap<String, Log>>> = Mutex::new(None);
 
 /// Ask `what` of the log `key` names, read up to date. `None` when it cannot
-/// be found or read: a part of it could not be told from the whole.
-fn with_log<T>(
-    key: &str,
-    find: impl FnOnce() -> Option<PathBuf>,
-    what: impl FnOnce(&Log) -> T,
-) -> Option<T> {
+/// be read: a part of it could not be told from the whole.
+fn with_log<T>(key: &str, path: PathBuf, what: impl FnOnce(&Log) -> T) -> Option<T> {
     let mut logs = LOGS.lock().unwrap_or_else(PoisonError::into_inner);
     let logs = logs.get_or_insert_default();
     let kept = logs
         .remove(key)
+        .filter(|log| log.path == path)
         .and_then(|mut log| log.read_on().ok()?.then_some(log));
     let log = match kept {
         Some(log) => log,
-        None => {
-            let path = find()?;
-            Log::open(path.clone())
-                .inspect_err(|e| eprintln!("agent-office: 读 {} 失败：{e}", path.display()))
-                .ok()?
-        }
+        None => Log::open(path.clone())
+            .inspect_err(|e| eprintln!("agent-office: 读 {} 失败：{e}", path.display()))
+            .ok()?,
     };
     let out = what(&log);
-    if logs.len() >= CACHED {
-        logs.clear();
-    }
-    logs.insert(key.to_owned(), log);
+    let asked = Instant::now();
+    forget_idle(logs, asked);
+    logs.insert(key.to_owned(), Log { asked, ..log });
     Some(out)
 }
 
+fn forget_idle(logs: &mut HashMap<String, Log>, now: Instant) {
+    if logs.len() >= CACHED {
+        logs.retain(|_, log| now.saturating_duration_since(log.asked) < IDLE);
+    }
+}
+
 fn with_transcript<T>(session_id: &str, what: impl FnOnce(&Log) -> T) -> Option<T> {
-    with_log(
-        session_id,
-        || crate::claude_cli::transcript(session_id),
-        what,
-    )
+    // Looked for each time: another file can turn up beside the one read.
+    with_log(session_id, crate::claude_cli::transcript(session_id)?, what)
 }
 
 fn turn_of(log: &Log, looks: &Looks) -> Turn {
     let now = millis(SystemTime::now()).unwrap_or(0);
     let written = log.modified.and_then(millis);
+    let turn = log
+        .fold
+        .turn_at(looks, written.filter(|_| log.is_current()), now);
     Turn {
         last_write: written,
         transcript_at: Some(log.at),
-        ..log
-            .fold
-            .turn_at(looks, written.filter(|_| log.is_current()), now)
+        // Half a line at the end could be about the first one.
+        ever_agents: match turn.ever_agents {
+            Known::No if log.at != log.size => Known::Unsure,
+            known => known,
+        },
+        ..turn
     }
 }
 
 /// Reads the disk, the whole transcript the first time: never call it on the
 /// render thread.
 pub fn inspect(session_id: &str, short_id: Option<&str>) -> Turn {
+    inspect_at(session_id, short_id, || {
+        crate::claude_cli::transcript(session_id)
+    })
+}
+
+/// The same for one of many, all found in one list of the files.
+pub fn inspect_in(
+    all: &crate::claude_cli::Transcripts,
+    session_id: &str,
+    short_id: Option<&str>,
+) -> Turn {
+    inspect_at(session_id, short_id, || all.find(session_id).ok()?)
+}
+
+fn inspect_at(
+    session_id: &str,
+    short_id: Option<&str>,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> Turn {
     // Before the transcript: an agent that ends in between is then counted
     // once too often, not missed. And after it, for one that starts.
     let before = job_file(short_id);
     let looks = || Looks::new(session_id, before.as_deref(), job_file(short_id).as_deref());
-    with_transcript(session_id, |log| turn_of(log, &looks())).unwrap_or_else(|| {
-        let flight = Looks::new(session_id, before.as_deref(), None).before;
-        let listed = match flight {
-            Flight::Is {
-                agents: Known::Yes, ..
-            } => Known::Yes,
-            _ => Known::Unsure,
-        };
-        Turn {
-            agents: listed,
-            agents_running: listed,
-            shells: match flight {
-                Flight::Is {
-                    shells: Known::Yes, ..
-                } => Known::Yes,
-                _ => Known::Unsure,
-            },
-            ..Turn::default()
-        }
-    })
+    let read = |path| with_log(session_id, path, |log| turn_of(log, &looks()));
+    find()
+        .and_then(read)
+        .unwrap_or_else(|| unread(Looks::new(session_id, before.as_deref(), None).before))
+}
+
+/// What is known with no transcript to read.
+fn unread(flight: Flight) -> Turn {
+    let nothing = Fold {
+        gaps: true,
+        ..Fold::default()
+    };
+    nothing.turn_at(&Looks::same(flight), None, 0)
 }
 
 /// The same from a task log agent-office keeps itself, as it does for DSH.
 /// Only the turn, the question and the reply mean anything there.
 pub fn inspect_log(path: &Path) -> Turn {
     let key = path.display().to_string();
-    with_log(
-        &key,
-        || Some(path.to_path_buf()),
-        |log| turn_of(log, &Looks::same(Flight::Unreadable)),
-    )
+    with_log(&key, path.to_path_buf(), |log| {
+        turn_of(log, &Looks::same(Flight::Unreadable))
+    })
     .unwrap_or_default()
 }
 
@@ -930,6 +986,9 @@ pub struct Activity {
     pub any: bool,
     /// A person's message, or what cannot be told from one.
     pub human: bool,
+    /// The main session at work, or told something that may have begun a
+    /// turn: all but the notice a stop leaves of what it killed.
+    pub main: bool,
 }
 
 /// What was written after the first `from` bytes. `None` when that cannot be
@@ -993,7 +1052,22 @@ impl Activity {
         };
         self.any |= any;
         self.human |= human;
+        self.main |= any
+            && match v["type"].as_str() {
+                Some("system") => v["subtype"] == "turn_duration",
+                Some("queue-operation") => !only_killed(v),
+                _ => true,
+            };
     }
+}
+
+/// Whether all it does is queue word of what was killed.
+fn only_killed(v: &Value) -> bool {
+    let text = v["content"].as_str().unwrap_or_default();
+    let mut notes = tags(text, "task-notification").peekable();
+    v["operation"] == "enqueue"
+        && notes.peek().is_some()
+        && notes.all(|note| tags(note, "status").next() == Some("killed"))
 }
 
 // ── what it all means ────────────────────────────────────────────────────
@@ -1034,14 +1108,20 @@ pub enum Wait {
     Attention(Text),
 }
 
-/// `no_pid_for` is how long it has had no process; `None` when it has one.
-pub fn phase(s: &Session, t: &Turn, no_pid_for: Option<Duration>) -> Phase {
-    let word = |field: &Field<String>| match field {
-        Field::Missing => Some(String::new()),
-        Field::Is(word) => Some(word.clone()),
+/// Its status and state, empty where the CLI gave none. `None` when either
+/// cannot be read.
+fn words(s: &Session) -> Option<(&str, &str)> {
+    let word = |field| match field {
+        &Field::Missing => Some(""),
+        Field::Is(word) => Some(String::as_str(word)),
         Field::Unreadable => None,
     };
-    let (Some(status), Some(state)) = (word(&s.status), word(&s.state)) else {
+    Some((word(&s.status)?, word(&s.state)?))
+}
+
+/// `no_pid_for` is how long it has had no process; `None` when it has one.
+pub fn phase(s: &Session, t: &Turn, no_pid_for: Option<Duration>) -> Phase {
+    let Some((status, state)) = words(s) else {
         return Phase::Unknown;
     };
     let question = || {
@@ -1058,7 +1138,7 @@ pub fn phase(s: &Session, t: &Turn, no_pid_for: Option<Duration>) -> Phase {
         return Phase::Unknown;
     }
     if s.pid == Field::Missing {
-        return match state.as_str() {
+        return match state {
             "stopped" => Phase::Stopped,
             "done" => question().unwrap_or(Phase::TurnDone),
             // It kept what it was waiting for, whether or not it comes back.
@@ -1071,14 +1151,14 @@ pub fn phase(s: &Session, t: &Turn, no_pid_for: Option<Duration>) -> Phase {
     if status == "waiting" {
         return Phase::Waiting(Wait::Input);
     }
-    if !matches!(status.as_str(), "busy" | "idle" | "") {
+    if !matches!(status, "busy" | "idle" | "") {
         return Phase::Unknown;
     }
     if let Some(asked) = question() {
         return asked;
     }
     let busy = status == "busy";
-    match (t.ended, state.as_str()) {
+    match (t.ended, state) {
         (_, "stopped") => Phase::Unknown,
         (Known::No | Known::Unsure, _) if busy => Phase::Working,
         (Known::No, "working") => Phase::Working,
@@ -1120,12 +1200,7 @@ pub enum Takes {
 /// about sessions that are not background ones, or not on the list, and about
 /// a busy sibling and [`resumes_agents`]. What cannot be read is `Busy`.
 pub fn takes(s: &Session, t: &Turn) -> Takes {
-    let word = |field: &Field<String>| match field {
-        Field::Missing => Some(String::new()),
-        Field::Is(word) => Some(word.clone()),
-        Field::Unreadable => None,
-    };
-    let (Some(status), Some(state)) = (word(&s.status), word(&s.state)) else {
+    let Some((status, state)) = words(s) else {
         return Takes::Busy;
     };
     if s.kind != "background" || s.pid == Field::Unreadable {
@@ -1133,7 +1208,7 @@ pub fn takes(s: &Session, t: &Turn) -> Takes {
     }
     let over = t.ended == Known::Yes;
     if s.pid == Field::Missing {
-        return match (status.as_str(), state.as_str()) {
+        return match (status, state) {
             ("", "stopped" | "done") => Takes::Now,
             // Left waiting for hours, a session ends by itself, and this is
             // how it looks from then on. One that just crashed looks the same,
@@ -1144,9 +1219,9 @@ pub fn takes(s: &Session, t: &Turn) -> Takes {
             _ => Takes::Busy,
         };
     }
-    let known = matches!(status.as_str(), "" | "busy" | "idle" | "waiting")
-        && matches!(state.as_str(), "working" | "blocked" | "done");
-    match status.as_str() {
+    let known = matches!(status, "" | "busy" | "idle" | "waiting")
+        && matches!(state, "working" | "blocked" | "done");
+    match status {
         _ if !known => Takes::Busy,
         "waiting" => Takes::Waiting,
         _ if over && (t.agents_running != Known::No || t.shells != Known::No) => Takes::Background,
@@ -1175,6 +1250,15 @@ pub fn unfinished_agents(s: Option<&Session>, t: &Turn) -> Known {
     }
 }
 
+/// Whether it started or was told something so lately that nothing can be
+/// said yet of what runs beside it.
+pub fn just_began(t: &Turn) -> bool {
+    let told = t.turn_key.as_ref().and_then(|at| at.parse::<u64>().ok());
+    let now = millis(SystemTime::now());
+    told.zip(now)
+        .is_some_and(|(told, now)| told <= now && now < told + SETTLE.as_millis() as u64)
+}
+
 /// Whether waking the session would, or might, start old subagents again, and
 /// they would repeat their commands. `s` is its row in the CLI's list, `None`
 /// when it has none. For one still running this is about what a stop and a
@@ -1185,7 +1269,14 @@ pub fn resumes_agents(ops: &SessionOps, s: Option<&Session>, t: &Turn) -> bool {
     let woken_since = ops.before_stop.as_ref().is_some_and(|before| {
         before.turn_key.is_some() && t.turn_key.is_some() && before.turn_key != t.turn_key
     });
-    (resting(s) && ops.resumes_agents() && !woken_since) || unfinished_agents(s, t) != Known::No
+    // It may only have been stopped too soon to tell. A `Some(true)` is not
+    // doubt, and nothing read later takes it back.
+    let never = t.ever_agents == Known::No
+        && ops.before_stop.as_ref().is_some_and(|before| {
+            before.unfinished_agents.is_none() && before.settling == Some(true)
+        });
+    (resting(s) && ops.resumes_agents() && !woken_since && !never)
+        || unfinished_agents(s, t) != Known::No
 }
 
 #[cfg(test)]
@@ -1311,6 +1402,208 @@ mod tests {
             fold(&[enqueued(&note("a9", None))]).recorded_agents(),
             Known::Yes
         );
+    }
+
+    /// One whose own command runs on in the background says `completed`, then
+    /// goes on when the command is over and says so again. Taken for the end,
+    /// that first word let a redirect stop it without asking anybody.
+    #[test]
+    fn a_subagent_waiting_for_its_own_command_is_not_over() {
+        let said = |summary: &str| {
+            format!(
+                "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n\
+                 <summary>Agent \"x\" {summary}</summary>\n</task-notification>"
+            )
+        };
+        let waits = said("is waiting on its own background work");
+        let command = enqueued(&note("b1", Some("completed")));
+        for place in [enqueued, as_user, attached] {
+            let mut lines = vec![launch("a1"), place(&waits)];
+            let waiting = fold(&lines);
+            assert_eq!(waiting.recorded_agents(), Known::Yes);
+            assert_eq!(waiting.turn(EMPTY, LONG_AFTER).agent_ids, ["a1"]);
+            lines.push(command.clone());
+            assert_eq!(fold(&lines).recorded_agents(), Known::Yes);
+            lines.push(place(&said("finished")));
+            assert_eq!(fold(&lines).recorded_agents(), Known::No);
+            let killed = note("a1", Some("killed"));
+            let killed = fold(&[launch("a1"), place(&waits), place(&killed)]);
+            assert_eq!(killed.recorded_agents(), Known::No);
+        }
+        let odd = said("IS  waiting\non its own\u{a0}Background work.");
+        let odd = fold(&[launch("a1"), enqueued(&odd)]);
+        assert_eq!(odd.recorded_agents(), Known::Yes);
+        // Its first word can be handed over after its last.
+        let late = [
+            launch("a1"),
+            enqueued(&waits),
+            enqueued(&said("finished")),
+            as_user(&waits),
+        ];
+        assert_eq!(fold(&late).recorded_agents(), Known::No);
+        // It is at work already, so the wait is no start of anything.
+        let mut timed = enqueued(&waits);
+        timed["timestamp"] = stamp(T0 + 60_000).into();
+        let timed = fold(&[human(T0, "go"), launch("a1"), timed]);
+        assert_eq!(timed.started, fold(&[human(T0, "go")]).started);
+    }
+
+    /// The words above are the CLI's to change. Whatever it says, such a
+    /// subagent's command is listed, so while there is one, none of them is
+    /// known to be over. A session that never had any is not held up by that.
+    #[test]
+    fn a_running_command_leaves_it_open_whether_a_subagent_waits_for_it() {
+        let ask = |lines: &[Value], flight| fold(lines).turn(flight, LONG_AFTER);
+        let over =
+            |lines: &[Value]| [&[human(T0, "go")], lines, &[says("好"), turn_over()]].concat();
+        let had = over(&[launch("a1"), enqueued(&note("a1", Some("completed")))]);
+        let never = over(&[]);
+        let command = job(json!({"tasks":1,"kinds":["local_bash"]}));
+        let monitor = job(json!({"tasks":0,"kinds":[],"drainableMonitors":1}));
+        for flight in [command, monitor] {
+            let turn = ask(&had, flight);
+            assert_eq!(turn.agents, Known::Unsure, "{flight:?}");
+            assert_eq!(turn.agents_running, Known::No, "{flight:?}");
+            assert_eq!(ask(&never, flight).agents, Known::No, "{flight:?}");
+        }
+        assert_eq!(ask(&had, EMPTY).agents, Known::No);
+        let live = session("busy", "working", Some(1));
+        let none = SessionOps::default();
+        assert!(resumes_agents(&none, Some(&live), &ask(&had, command)));
+        assert!(!resumes_agents(&none, Some(&live), &ask(&never, command)));
+        assert!(!resumes_agents(&none, Some(&live), &ask(&had, EMPTY)));
+    }
+
+    /// Without a process nothing but the transcript is left to go by, and its
+    /// words for an end may change. A last turn that ended with one running
+    /// cannot prove that it is not over, and says no end is known to be one.
+    #[test]
+    fn a_last_turn_that_left_one_running_keeps_its_end_in_doubt() {
+        let mut left = turn_over();
+        left["pendingBackgroundAgentCount"] = 1.into();
+        let done = enqueued(&note("a1", Some("completed")));
+        let lines = [human(T0, "go"), launch("a1"), left, done];
+        let stopped = session("", "stopped", None);
+        let warns = |lines: &[Value]| {
+            let turn = fold(lines).turn(Flight::Stopped, LONG_AFTER);
+            resumes_agents(&SessionOps::default(), Some(&stopped), &turn)
+        };
+        assert_eq!(fold(&lines).recorded_agents(), Known::Unsure);
+        assert!(warns(&lines));
+        // The turn that took its result in has ended with none.
+        let after = [&lines[..], &[says("好"), turn_over()]].concat();
+        assert_eq!(fold(&after).recorded_agents(), Known::No);
+        assert!(!warns(&after));
+    }
+
+    /// "Never had one" lifts a warning, so any trace of one, in any record,
+    /// must keep it. So must anything that could not be read.
+    #[test]
+    fn only_a_whole_transcript_without_a_trace_proves_there_never_was_a_subagent() {
+        let ever = |lines: &[Value]| fold(lines).turn(EMPTY, LONG_AFTER).ever_agents;
+        let call = |name: &str| {
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1",
+                "name":name,"input":{"command":"ls"}}]}})
+        };
+        let result = |result: Value| {
+            json!({"type":"user","toolUseResult":result,
+                "message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}})
+        };
+        let plain = [
+            human(T0, "go"),
+            call("Bash"),
+            result(json!({"backgroundTaskId":"b1"})),
+            enqueued(&note("b1", Some("completed"))),
+            as_user(&note("b1", Some("killed"))),
+            says("好"),
+            turn_over(),
+        ];
+        assert_eq!(ever(&plain), Known::No);
+        let mut counted = turn_over();
+        counted["pendingBackgroundAgentCount"] = 1.into();
+        let mut aside = says("好");
+        aside["isSidechain"] = true.into();
+        for trace in [
+            call("Agent"),
+            call("Task"),
+            launch("a1"),
+            resumed("a1"),
+            result(json!({"status":"async_launched"})),
+            result(json!({"status":"completed","agentId":"a1"})),
+            enqueued(&note("a1", None)),
+            as_user(&note("a1", None)),
+            attached(&note("a1", None)),
+            enqueued(
+                "<task-notification><task-id>a1</task-id><status>completed</status>\
+                 is waiting on its own background work</task-notification>",
+            ),
+            counted,
+            aside,
+        ] {
+            let lines = [&plain[..], std::slice::from_ref(&trace)].concat();
+            assert_eq!(ever(&lines), Known::Yes, "{trace}");
+        }
+        let mut torn = fold(&plain);
+        torn.feed(b"{\"type\":\"user\",\"toolUse\n");
+        assert_eq!(torn.turn(EMPTY, LONG_AFTER).ever_agents, Known::Unsure);
+
+        let dir = scratch("ever");
+        let path = dir.join("s.jsonl");
+        write(&path, &plain);
+        let looks = Looks::same(EMPTY);
+        let read = |log: std::io::Result<Log>| turn_of(&log.unwrap(), &looks).ever_agents;
+        assert_eq!(read(Log::open(path.clone())), Known::No);
+        let tail = Log::open_with(path.clone(), 10, 200);
+        assert_eq!(read(tail), Known::Unsure, "only the end was read");
+        let mut text = std::fs::read(&path).unwrap();
+        text.extend(b"{\"type\":\"assistant\"");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read(Log::open(path)), Known::Unsure, "half a line");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(Turn::default().ever_agents, Known::Unsure);
+    }
+
+    /// Stopped within seconds of a message, no session can be told apart from
+    /// one whose subagents are still coming back. One that never had any must
+    /// not warn of them for good; a doubt of any other kind must.
+    #[test]
+    fn a_session_that_never_had_subagents_warns_of_none_once_it_is_stopped() {
+        let turn = |ever_agents| Turn {
+            turn_key: Some("1".into()),
+            recorded_agents: Known::No,
+            ever_agents,
+            ..Turn::default()
+        };
+        let before = |unfinished_agents| SessionOps {
+            before_stop: Some(StopSnapshot {
+                turn_key: Some("1".into()),
+                unfinished_agents,
+                settling: Some(true),
+                ..StopSnapshot::default()
+            }),
+            ..SessionOps::default()
+        };
+        let down = session("", "stopped", None);
+        let mut other = before(None);
+        for settling in [None, Some(false)] {
+            other.before_stop.as_mut().unwrap().settling = settling;
+            assert!(resumes_agents(&other, Some(&down), &turn(Known::No)));
+        }
+        let warns =
+            |before: &SessionOps, s: Option<&Session>, t: &Turn| resumes_agents(before, s, t);
+        for s in [Some(&down), None] {
+            assert!(!warns(&before(None), s, &turn(Known::No)));
+            assert!(warns(&before(None), s, &turn(Known::Yes)));
+            assert!(warns(&before(None), s, &turn(Known::Unsure)));
+            assert!(warns(&before(Some(true)), s, &turn(Known::No)));
+        }
+        // Still there, or about to be: the first seconds are still unsure.
+        for s in [
+            session("busy", "working", Some(1)),
+            session("", "working", None),
+        ] {
+            assert!(resumes_agents(&before(None), Some(&s), &turn(Known::No)));
+        }
     }
 
     /// Sending a finished subagent more work writes no `restarted`. Only the
@@ -2289,28 +2582,45 @@ mod tests {
             write(&path, &[&first[..], lines].concat());
             activity_in(&path, from)
         };
-        let seen = |any, human| Some(Activity { any, human });
-        assert_eq!(since(&[]), seen(false, false));
+        let seen = |any, human, main| Some(Activity { any, human, main });
+        assert_eq!(since(&[]), seen(false, false, false));
         let harmless = json!({"type":"last-prompt","lastPrompt":"go"});
-        assert_eq!(since(&[harmless]), seen(false, false));
+        assert_eq!(since(&[harmless]), seen(false, false, false));
+        let mut aside = says("子代理的回复");
+        aside["isSidechain"] = true.into();
+        assert_eq!(since(&[aside]), seen(false, false, false));
         let mut interrupted = human(T0 + 1, "[Request interrupted by user]");
         interrupted.as_object_mut().unwrap().remove("origin");
-        for (line, theirs) in [
-            (human(T0 + 1, "新消息"), true),
-            (sent_mid_turn(T0 + 1, "x", "新消息"), true),
-            (enqueued("新消息"), true),
-            (enqueued(&note("a1", Some("completed"))), false),
-            (enqueued("<agent-message from=\"a1\">x"), false),
-            (attached(&note("a1", None)), false),
-            (as_user(&note("a1", None)), false),
-            (launch("a1"), false),
-            (says("新回复"), false),
-            (turn_over(), false),
-            (interrupted, false),
+        // A stop reports the commands and subagents it ended, and that alone
+        // is no work of the main session. Whatever else is told to it, or
+        // taken off its queue, may have begun a turn that the stop cut off.
+        let dequeued = json!({"type":"queue-operation","operation":"dequeue"});
+        let killed = note("b1", Some("killed"));
+        let both = format!("{killed}\n{}", note("b2", Some("completed")));
+        let other = json!({"type":"system","subtype":"away_summary"});
+        for (line, theirs, main) in [
+            (human(T0 + 1, "新消息"), true, true),
+            (sent_mid_turn(T0 + 1, "x", "新消息"), true, true),
+            (enqueued("新消息"), true, true),
+            (enqueued(&killed), false, false),
+            (enqueued(&both), false, true),
+            (enqueued(&note("a1", Some("completed"))), false, true),
+            (enqueued(&note("a1", Some("failed"))), false, true),
+            (enqueued(&note("a1", None)), false, true),
+            (enqueued("<agent-message from=\"a1\">x"), false, true),
+            (enqueued("<task-notification>"), false, true),
+            (as_user(&killed), false, true),
+            (attached(&killed), false, true),
+            (dequeued, false, true),
+            (other, false, false),
+            (launch("a1"), false, true),
+            (says("新回复"), false, true),
+            (turn_over(), false, true),
+            (interrupted, false, true),
         ] {
             assert_eq!(
                 since(std::slice::from_ref(&line)),
-                seen(true, theirs),
+                seen(true, theirs, main),
                 "{line}"
             );
         }
@@ -2326,6 +2636,82 @@ mod tests {
         assert_eq!(activity_in(&path, from + 3), None, "past its end");
         assert_eq!(activity_in(&dir.join("gone"), 0), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With no transcript to read, only the job file is left, and it can show
+    /// what is running but never that nothing is.
+    #[test]
+    fn without_a_transcript_only_what_is_listed_is_known() {
+        let known = [Known::Yes, Known::No, Known::Unsure];
+        let each = known
+            .iter()
+            .flat_map(|a| known.iter().map(move |s| (*a, *s)));
+        let flights = each.map(|(agents, shells)| Flight::Is { agents, shells });
+        for flight in flights.chain([Flight::Stopped, Flight::Unreadable]) {
+            let (agents, shells) = match flight {
+                Flight::Is { agents, shells } => (agents, shells),
+                _ => (Known::Unsure, Known::Unsure),
+            };
+            let yes = |known| match known {
+                Known::Yes => Known::Yes,
+                _ => Known::Unsure,
+            };
+            let want = Turn {
+                agents: yes(agents),
+                agents_running: yes(agents),
+                shells: yes(shells),
+                ..Turn::default()
+            };
+            assert_eq!(unread(flight), want, "{flight:?}");
+        }
+    }
+
+    /// Every session ever asked about would stay in memory otherwise, with
+    /// what was read of it. One asked about lately is about to be again.
+    #[test]
+    fn only_what_nobody_asks_about_any_more_is_forgotten() {
+        let dir = scratch("forget");
+        let path = dir.join("s.jsonl");
+        write(&path, &[turn_over()]);
+        let now = Instant::now() + IDLE * 2;
+        let fill = |idle: usize, used: usize| {
+            let log = |asked| Log {
+                asked,
+                ..Log::open(path.clone()).unwrap()
+            };
+            let idle = (0..idle).map(|n| (format!("idle-{n}"), log(now - IDLE)));
+            let used = (0..used).map(|n| (format!("used-{n}"), log(now - IDLE / 2)));
+            let mut logs: HashMap<_, _> = idle.chain(used).collect();
+            forget_idle(&mut logs, now);
+            let kept = |kind: &str| logs.keys().filter(|id| id.starts_with(kind)).count();
+            (kept("idle"), kept("used"))
+        };
+        assert_eq!(fill(0, 300), (0, 300));
+        assert_eq!(fill(100, 200), (0, 200));
+        assert_eq!(fill(55, 200), (55, 200), "there is room");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Time alone clears only this doubt. One about a job file that cannot be
+    /// read, or lists what is not known here, is just as large later on.
+    #[test]
+    fn only_the_time_since_it_began_makes_a_session_settling() {
+        let quiet = [human(T0, "go"), says("好"), turn_over()];
+        let at = fold(&quiet).started.unwrap();
+        let settling = |lines: &[Value], flight, now| fold(lines).turn(flight, now).settling;
+        assert!(settling(&quiet, EMPTY, at + 5_000));
+        assert!(!settling(&quiet, EMPTY, at + 10_000), "it is sure");
+        let odd = job(json!({"tasks":1,"kinds":["new"]}));
+        let listed = job(json!({"tasks":1,"kinds":["local_agent"]}));
+        for flight in [odd, listed, Flight::Unreadable, Flight::Stopped] {
+            assert!(!settling(&quiet, flight, at + 5_000), "{flight:?}");
+        }
+        let failed = enqueued(&note("a1", Some("failed")));
+        let had = [&quiet[..], &[launch("a1"), failed, turn_over()]].concat();
+        assert!(!settling(&had, EMPTY, at + 5_000), "not the time alone");
+        let mut torn = fold(&quiet);
+        torn.feed(b"{\"type\":\"user\",\"toolUse\n");
+        assert!(!torn.turn(EMPTY, at + 5_000).settling);
     }
 
     /// The window tells one permission request from the next by it, and the

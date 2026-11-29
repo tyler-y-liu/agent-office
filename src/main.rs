@@ -108,7 +108,9 @@ fn main() -> Result<()> {
         eprintln!("{warning}");
         return Ok(());
     }
-    store::start_window();
+    if keeps_records(&args) {
+        store::start_window();
+    }
     // The windows look out on Victoria Harbour, so the sky keeps Hong Kong's
     // time whatever zone the machine is in.
     pixtuoid_scene::sky::set_clock_zone(fun::utc_offset());
@@ -120,9 +122,24 @@ fn main() -> Result<()> {
     floating::run(&rt, shot)
 }
 
+/// Whether this window looks after the records on disk. A shot only looks at
+/// the office, beside whichever window is really in use.
+fn keeps_records(args: &[&str]) -> bool {
+    args.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::opens_window;
+    use super::{keeps_records, opens_window};
+
+    /// A shot taken to check the look once moved and cleaned the real tasks.
+    #[test]
+    fn a_shot_leaves_the_records_alone() {
+        assert!(keeps_records(&[]));
+        for shot in [&["--shot"][..], &["--shot", "out.png"]] {
+            assert!(opens_window(shot) && !keeps_records(shot), "{shot:?}");
+        }
+    }
 
     /// A mistyped command used to open the office. The window's own two
     /// forms still have to; `floating` is gone before this is asked.

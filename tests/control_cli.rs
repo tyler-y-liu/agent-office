@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+mod common;
+use common::write_exe;
+
 const SID: &str = "1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab";
 const SHORT: &str = "1a2b3c4d";
 const COPY: &str = "c0c0c0c0-5e6f-4a1b-8c2d-0123456789ab";
@@ -183,11 +186,6 @@ fn check_root(root: &Path, tag: &str) {
 fn op_id() -> String {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("{:08x}-0000-4000-8000-{n:012x}", std::process::id())
-}
-
-fn write_exe(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn ps(pid: i32, column: &str) -> String {
@@ -1907,6 +1905,992 @@ fn a_command_left_running_is_listed_and_a_redirect_waits() {
     }
 }
 
+/// Right after an archive the window has not written its snapshot again. The
+/// list would still show the task, or still hide one that was brought back.
+#[test]
+fn the_list_does_not_wait_for_the_window_to_see_what_was_archived() {
+    let office = Office::new("archive-list");
+    let mut task = office.ask(&["tasks", "--json"])["tasks"][0].clone();
+    let mut list = |seen: bool| {
+        task["archived"] = seen.into();
+        let snapshot = json!({"agents":[],"tasks":[task]}).to_string();
+        std::fs::write(office.path("state/remote-state.json"), snapshot).unwrap();
+        let shown = office.ask(&["tasks", "--json"])["tasks"].clone();
+        let all = office.ask(&["tasks", "--json", "--all"])["tasks"][0]["archived"].clone();
+        let hidden = shown.as_array().unwrap().is_empty();
+        assert_eq!(all, hidden, "{shown}");
+        hidden
+    };
+    assert!(!list(true), "it never was");
+    assert_eq!(office.do_it("finish")["ok"], true);
+    assert!(list(false), "the snapshot is from before the finish");
+    assert!(list(true));
+    assert_eq!(office.do_it("unarchive")["ok"], true);
+    assert!(!list(true), "the snapshot is from before it came back");
+    // Spoken to on the Mac, which the journal does not know.
+    assert_eq!(office.do_it("finish")["ok"], true);
+    std::thread::sleep(Duration::from_millis(1100));
+    office.append(SID, &[human_now()]);
+    assert!(!list(false), "somebody is working in it");
+}
+
+/// It can never be sent, so waiting longer only keeps its owner from hearing
+/// of it. What may pass by itself still has to be waited for.
+#[test]
+fn a_queued_message_ends_only_for_what_will_never_pass() {
+    let queued = |name: &str| {
+        let office = Office::new(name);
+        let work = office.path("work");
+        std::fs::create_dir(&work).unwrap();
+        let mut task = office.task(SID, 17, "写接口");
+        task["dir"] = work.display().to_string().into();
+        office.ledger(&[task]);
+        let pid = office.live("busy", "working");
+        let id = office.queue("改一下");
+        office.live_as(pid, "idle", "done");
+        (office, id)
+    };
+    let deliver = |office: &Office, id: &str| office.ask(&["say", "--deliver", "--op-id", id]);
+    let ends = |office: &Office, id: &str, want: &str| {
+        let line = deliver(office, id);
+        assert_eq!(line["code"], want, "{line}");
+        assert_eq!(
+            (&line["op"], &line["queued"], &line["sent"]),
+            (&"say".into(), &false.into(), &false.into()),
+            "{line}"
+        );
+        assert_eq!(office.state(id), "done", "{want}");
+        office.untouched(want);
+        assert_eq!(deliver(office, id)["state"], "done", "{want}");
+    };
+    let waits = |office: &Office, id: &str, why: &str| {
+        let line = deliver(office, id);
+        assert_eq!(line["queued"], true, "{why}: {line}");
+        assert_eq!(office.state(id), "queued", "{why}");
+        office.untouched(why);
+    };
+    let (office, id) = queued("never-dir");
+    std::fs::remove_dir(office.path("work")).unwrap();
+    ends(&office, &id, "bad_request");
+
+    let (office, id) = queued("never-talk");
+    std::fs::remove_file(office.path("stub/rows").join(SHORT)).unwrap();
+    let talk = office.transcript_path(SID);
+    let text = std::fs::read(&talk).unwrap();
+    // It is there and cannot be told, so it may be told later.
+    let other = office.path("claude/projects/q");
+    std::fs::create_dir(&other).unwrap();
+    let copy = other.join(format!("{SID}.jsonl"));
+    std::fs::write(&copy, &text).unwrap();
+    waits(&office, &id, "two conversations");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&talk).unwrap();
+    // Listed, it may still write one.
+    office.down("done");
+    waits(&office, &id, "listed");
+    std::fs::remove_file(office.path("stub/rows").join(SHORT)).unwrap();
+    ends(&office, &id, "no_such_task");
+
+    let (office, id) = queued("never-role");
+    let mut task: Value = serde_json::from_str(&office.read("state/dispatched.jsonl")).unwrap();
+    task["role"] = "nobody".into();
+    office.ledger(&[task]);
+    std::fs::remove_file(office.path("stub/rows").join(SHORT)).unwrap();
+    ends(&office, &id, "unsupported");
+
+    // Gone and back again between the two looks.
+    let (office, id) = queued("back-again");
+    let work = office.path("work");
+    std::fs::remove_dir(&work).unwrap();
+    let child = office.spawn(&["say", "--deliver", "--op-id", &id]);
+    std::thread::sleep(Duration::from_millis(400));
+    std::fs::create_dir(&work).unwrap();
+    let line = answer(child, &["deliver"]);
+    assert_eq!(line["queued"], true, "{line}");
+    assert_eq!(deliver(&office, &id)["ok"], true);
+
+    // All of these can pass: signing in, a slow or broken list, no window.
+    let (mut office, id) = queued("later");
+    for (hook, does) in [
+        ("on_auth", "echo '{\"loggedIn\": false}'; exit 1"),
+        ("on_agents", "exit 1"),
+        ("on_agents", "echo nonsense; exit 0"),
+        ("on_agents", HUNG),
+    ] {
+        office.stub(hook, does);
+        waits(&office, &id, does);
+        office.unstub(hook);
+    }
+    let claude = office.path("bin/claude");
+    write_exe(&claude, "#!/no/such/interpreter\n");
+    waits(&office, &id, "claude cannot be run");
+    write_exe(&claude, CLAUDE);
+    drop(office.listener.take());
+    waits(&office, &id, "no window");
+}
+
+/// How a subagent is reported, as an enqueued notification.
+fn reported(id: &str, status: &str, summary: &str) -> Value {
+    json!({"type":"queue-operation","operation":"enqueue","content":format!(
+        "<task-notification>\n<task-id>{id}</task-id>\n<status>{status}</status>\n\
+         <summary>{summary}</summary>\n</task-notification>")})
+}
+
+fn dequeued() -> Value {
+    json!({"type":"queue-operation","operation":"dequeue"})
+}
+
+/// A session whose own turn is over, with one background command running.
+/// The stop ends that and reports it, which is all it writes.
+fn beside_a_command(name: &str, wrote: &[Value]) -> Office {
+    let office = Office::new(name);
+    office.live("busy", "working");
+    office.append(SID, &[human(60, "做")]);
+    office.append(SID, wrote);
+    office.append(SID, &[says("好"), over()]);
+    office.job(json!({"tasks":1,"kinds":["local_bash"],"drainableMonitors":0}));
+    let killed = reported("b1", "killed", "x").to_string();
+    office.stub("killed", &format!("{killed}\n"));
+    office.stub(
+        "on_stop",
+        "cat \"$STUB/killed\" >> \"$CLAUDE_CONFIG_DIR/projects/p/$STUB_SID.jsonl\"
+        down \"$2\" \"$STUB_SID\" stopped; exit 0",
+    );
+    office
+}
+
+/// As it was with a real one: it starts a command in the background and is
+/// reported `completed`, though it goes on when the command is over. Nothing
+/// listed but the command, a redirect stopped it without asking, and a stop
+/// recorded that there was none.
+#[test]
+fn a_subagent_waiting_for_its_own_command_comes_back_only_if_agreed_to() {
+    let waits = "Agent \"x\" is waiting on its own background work";
+    for (name, summary, unfinished) in [
+        ("waits", waits, json!(true)),
+        // Put in words not known here, its running command still shows.
+        ("waits-new", "Agent \"x\" 在等命令", Value::Null),
+    ] {
+        let first = reported("a1", "completed", summary);
+        let office = beside_a_command(name, &[launched("a1"), first.clone(), dequeued()]);
+        let line = office.do_it("redirect");
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
+        for more in [&["--", "改"][..], &["--allow-resume", "--", "改"]] {
+            let line = office.say(more);
+            assert_eq!(code(&line), ("background", "new_op"), "{line}");
+        }
+        office.untouched(name);
+
+        let line = office.do_it("stop");
+        assert_eq!(
+            (&line["ok"], &line["interrupted"]),
+            (&true.into(), &false.into()),
+            "its own turn was over: {line}"
+        );
+        let note = line["final"]["note"].as_str().unwrap();
+        assert!(note.contains("可能重复执行命令"), "{note}");
+        let ops = office.ops();
+        let before = ops.iter().rev().find(|r| r["before"].is_object());
+        let before = &before.unwrap()["before"];
+        assert_eq!(before["unfinished_agents"], unfinished, "{before}");
+        office.job_state("stopped", Value::Null);
+        let line = office.do_it("say");
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
+        assert_eq!(office.wakes().len(), 0);
+
+        // It went on and was reported again, so now it is over.
+        let last = reported("a1", "completed", "Agent \"x\" finished");
+        let office = Office::new(&format!("{name}-over"));
+        let wrote = [human(60, "做"), launched("a1"), first, dequeued()];
+        office.append(SID, &wrote);
+        office.append(SID, &[last, dequeued(), says("好"), over()]);
+        assert_eq!(office.do_it("say")["ok"], true);
+    }
+
+    // With no subagent ever, a command of its own asks for no such consent.
+    let office = beside_a_command("no-agents", &[]);
+    let line = office.do_it("redirect");
+    assert_eq!(
+        (&line["ok"], &line["interrupted"]),
+        (&true.into(), &false.into()),
+        "{line}"
+    );
+}
+
+/// `interrupted` tells the owner that an answer was lost. Ending only what
+/// ran beside a finished turn loses none, and a turn that was still waiting
+/// for its subagent does.
+#[test]
+fn only_the_sessions_own_turn_counts_as_interrupted() {
+    let call = |name: &str| {
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1",
+            "name":name,"input":{}}]}})
+    };
+    let mut pending = over();
+    pending["pendingBackgroundAgentCount"] = 1.into();
+    let agent = json!({"tasks":1,"kinds":["local_agent"],"drainableMonitors":0});
+    let asked = human(60, "做");
+    let spoke = says("新的一轮");
+    let behind = vec![
+        asked.clone(),
+        call("Agent"),
+        launched("a1"),
+        says("好"),
+        pending.clone(),
+    ];
+    let finished = reported("a1", "completed", "Agent \"x\" finished");
+    for (name, wrote, stop_wrote, want) in [
+        // It ended by itself, which may have begun a turn right then.
+        ("told", behind, finished, true),
+        // Launched in the background, and the turn ended without it.
+        (
+            "behind",
+            vec![
+                asked.clone(),
+                call("Agent"),
+                launched("a1"),
+                says("好"),
+                pending.clone(),
+            ],
+            reported("a1", "killed", "x"),
+            false,
+        ),
+        // In the foreground: its call has no result, so the turn goes on.
+        (
+            "ahead",
+            vec![asked.clone(), call("Agent")],
+            reported("a1", "killed", "x"),
+            true,
+        ),
+        // The session itself had begun to go on.
+        (
+            "began",
+            vec![
+                asked.clone(),
+                call("Agent"),
+                launched("a1"),
+                says("好"),
+                pending,
+            ],
+            spoke,
+            true,
+        ),
+    ] {
+        let office = Office::new(&format!("cut-{name}"));
+        office.live("busy", "working");
+        office.append(SID, &wrote);
+        office.job(agent.clone());
+        office.stub("wrote", &format!("{stop_wrote}\n"));
+        office.stub(
+            "on_stop",
+            "cat \"$STUB/wrote\" >> \"$CLAUDE_CONFIG_DIR/projects/p/$STUB_SID.jsonl\"
+            down \"$2\" \"$STUB_SID\" stopped; exit 0",
+        );
+        let line = office.do_it("stop");
+        assert_eq!(
+            (&line["ok"], &line["interrupted"]),
+            (&true.into(), &want.into()),
+            "{name}: {line}"
+        );
+    }
+}
+
+/// One session can have a second file in another project, with nothing but the
+/// records written at its end. Read in place of the conversation, it says
+/// that there never was a subagent, and an agreed-to risk becomes a silent one.
+#[test]
+fn a_file_without_the_conversation_is_never_read_in_its_place() {
+    let office = Office::new("two-files");
+    let beside = |name: String, text: &str| {
+        let dir = office.path("claude/projects").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{SID}.jsonl")), text).unwrap();
+    };
+    // Enough of them that one comes first, in whatever order they are listed.
+    let end = "{\"type\":\"last-prompt\"}\n\n{\"type\":\"cost-state\"}\n";
+    for n in 0..20 {
+        beside(format!("w{n}"), if n % 2 == 0 { end } else { "" });
+    }
+    let failed = reported("a1", "failed", "x");
+    office.append(SID, &[human(60, "做"), launched("a1"), says("好")]);
+    office.append(SID, &[failed, dequeued(), over()]);
+    for cmd in ["say", "redirect"] {
+        let line = office.do_it(cmd);
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
+    }
+    let line = office.say(&["--allow-resume", "--", "改"]);
+    assert_eq!(line["ok"], true, "{line}");
+    let sent = &office.wakes()[0][4];
+    assert!(sent.contains("a1"), "{sent}");
+
+    // Two conversations, or one that may be: nothing says which is right.
+    let calls = office.calls().len();
+    let own = format!("{}\n", says("另一份"));
+    for other in [
+        &*own,
+        "{\"type\":\"last-prompt\"}\nnot json\n",
+        "{\"type\":",
+    ] {
+        beside("w0".into(), other);
+        for cmd in ["say", "redirect"] {
+            let args = [cmd, "--task", "17", "--allow-resume", "--", "改"];
+            let line = office.ask(&args);
+            assert_eq!(line["ok"], false, "{other}: {line}");
+            assert_ne!(line["code"], "no_such_task", "it is there: {line}");
+            assert_eq!(line["retry"], "new_op", "{other}: {line}");
+        }
+        // Off the list, the files are all there is to know it by.
+        let row = office.path("stub/rows").join(SHORT);
+        let kept = std::fs::read(&row).unwrap();
+        std::fs::remove_file(&row).unwrap();
+        let line = office.say(&["--allow-resume", "--", "改"]);
+        assert_eq!(code(&line), ("locked", "new_op"), "{other}: {line}");
+        std::fs::write(&row, kept).unwrap();
+    }
+    assert_eq!(office.calls().len(), calls, "nothing was stopped or woken");
+    beside("w0".into(), end);
+    let line = office.say(&["--allow-resume", "--", "改"]);
+    assert_eq!(line["ok"], true, "{line}");
+}
+
+/// The message before it is on its way. Queued for the turn that one is about
+/// to replace, this one could only ever be dropped as out of date.
+#[test]
+fn a_message_queued_while_another_is_sent_waits_for_the_turn_that_starts() {
+    let sending = |name: &str, seconds: u32| {
+        let office = Office::new(name);
+        office.stub(
+            "on_wake",
+            &format!(
+                "touch \"$STUB/here\"; sleep {seconds}
+                start \"$STUB_SHORT\"; say \"$STUB_SID\" wake
+                row \"$STUB_SHORT\" \"$STUB_SID\" busy working \"$pid\"
+                woken \"$STUB_SHORT\"; exit 0"
+            ),
+        );
+        let first = ["say", "--task", "17", "--", "第一条"];
+        let child = office.spawn(&first);
+        office.wait_for("stub/here");
+        let second = ["say", "--task", "17", "--queue", "--", "第二条"];
+        let line = answer(office.spawn(&second), &second);
+        (office, child, line)
+    };
+    let (office, child, line) = sending("queue-next", 7);
+    let first = answer(child, &[]);
+    assert_eq!(first["sent"], true, "{first}");
+    assert_eq!(
+        (&line["queued"], &line["sent"]),
+        (&true.into(), &false.into()),
+        "{line}"
+    );
+    let pid = office.read(&format!("stub/pid.{SHORT}"));
+    office.live_as(pid.trim().parse().unwrap(), "idle", "done");
+    office.unstub("on_wake");
+    let id = line["op_id"].as_str().unwrap();
+    let line = office.ask(&["say", "--deliver", "--op-id", id]);
+    assert_eq!(line["ok"], true, "{line}");
+    assert_eq!(office.wakes()[1][4], "第二条");
+
+    // It takes too long: told at once, its sender can try again.
+    let (office, child, line) = sending("queue-long", 22);
+    assert_eq!(code(&line), ("locked", "new_op"), "{line}");
+    assert_eq!(line["sent"], false, "{line}");
+    let first = answer(child, &[]);
+    assert_eq!(first["sent"], true, "{first}");
+    let id = line["op_id"].as_str().unwrap();
+    assert_eq!(office.state(id), "none", "it can never be out of date");
+    assert_eq!(office.wakes().len(), 1);
+
+    // Another kind of operation starts no turn, so there it waits as before.
+    let office = Office::new("queue-stop");
+    office.live("busy", "working");
+    office.append(SID, &[human(60, "做")]);
+    // The process outlives it, so the stop holds the session all that time.
+    office.stub("on_stop", "touch \"$STUB/here\"; sleep 8; exit 0");
+    let child = office.spawn(&["stop", "--task", "17"]);
+    office.wait_for("stub/here");
+    let line = office.say(&["--queue", "--", "第二条"]);
+    assert_eq!(
+        (&line["queued"], &line["blocked_by"]),
+        (&true.into(), &"locked".into()),
+        "{line}"
+    );
+    answer(child, &["stop"]);
+}
+
+/// An answer typed hours after its question, when the session has gone on to
+/// something else. Whatever it asks by now, this is no answer to it.
+#[test]
+fn an_answer_to_an_earlier_turn_is_refused_before_anything_is_stopped() {
+    let office = Office::new("expect");
+    let task = office.ask(&["tasks", "--json"])["tasks"][0].clone();
+    let path = office.path("state/remote-state.json");
+    let seen = |turn: u64, age: u64| {
+        let mut task = task.clone();
+        task["turn"] = turn.into();
+        std::fs::write(&path, json!({"agents":[],"tasks":[task]}).to_string()).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(age);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    let repo = office.path("repo").display().to_string();
+    let old_form = ["say", "--host", "claude", "--session", SID, "--dir", &repo];
+    let typed: [&[&str]; 5] = [
+        &["say", "--task", "17"],
+        &["say", "--task", "17", "--queue"],
+        &["say", "--task", "17", "--allow-resume"],
+        &["redirect", "--task", "17"],
+        &old_form,
+    ];
+    fn with<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        [args, &["--expect-turn", "3", "--", "蓝"]].concat()
+    }
+    let refused = |why: &str| {
+        for args in typed {
+            let line = office.ask(&with(args));
+            assert_eq!(code(&line), ("stale", "new_op"), "{why} {args:?}: {line}");
+            assert_eq!(line["sent"], false, "{why} {args:?}: {line}");
+        }
+    };
+    refused("no snapshot");
+    for (turn, age) in [(4, 0), (2, 0), (0, 0), (3, 100)] {
+        seen(turn, age);
+        refused(&format!("turn {turn}, {age} s ago"));
+    }
+    std::fs::write(&path, r#"{"agents":[],"tasks":[]}"#).unwrap();
+    refused("no such task in it");
+    // Busy, it would be queued, and stay for a turn it was not meant for.
+    let pid = office.live("busy", "working");
+    seen(4, 0);
+    refused("busy");
+    office.untouched("it was meant for another turn");
+    assert_eq!(office.ops(), [Value::Null; 0], "nothing may have begun");
+
+    seen(3, 0);
+    let id = op_id();
+    let queued = with(&["say", "--task", "17", "--queue", "--op-id", &id]);
+    assert_eq!(office.ask(&queued)["queued"], true);
+    office.live_as(pid, "idle", "done");
+    let line = office.ask(&["say", "--deliver", "--op-id", &id]);
+    assert_eq!(line["ok"], true, "{line}");
+    // From here on a retry is told what became of it, whatever turn it is.
+    seen(9, 0);
+    let again = office.ask(&queued);
+    assert_eq!(
+        (&again["ok"], &again["replayed"]),
+        (&true.into(), &true.into())
+    );
+    assert_eq!(office.wakes().len(), 1);
+    // The turn it was meant for is a part of what was asked.
+    let mut other = queued.clone();
+    other[7] = "9";
+    assert_eq!(code(&office.ask(&other)), ("op_conflict", "never"));
+
+    seen(3, 0);
+    for args in typed.into_iter().filter(|args| !args.contains(&"--queue")) {
+        let before = office.wakes().len();
+        let line = office.ask(&with(args));
+        assert_eq!(line["ok"], true, "{args:?}: {line}");
+        assert_eq!(office.wakes().len(), before + 1);
+    }
+    // Without one, nothing changes.
+    seen(9, 0);
+    assert_eq!(office.do_it("say")["ok"], true);
+    for bad in ["0", "-1", "+3", "1.5", "x", "", "99999999999999999999"] {
+        let args = ["say", "--task", "17", "--expect-turn", bad, "--", "蓝"];
+        assert_eq!(code(&office.ask(&args)), ("bad_request", "never"), "{bad}");
+    }
+    for cmd in ["stop", "finish", "unarchive"] {
+        let args = [cmd, "--task", "17", "--expect-turn", "3"];
+        assert_eq!(code(&office.ask(&args)), ("bad_request", "never"), "{cmd}");
+    }
+    let twice = ["--expect-turn", "3", "--expect-turn", "3", "--", "蓝"];
+    assert_eq!(code(&office.say(&twice)), ("bad_request", "never"));
+    let text = office.say(&["--", "--expect-turn", "0"]);
+    assert_eq!(text["ok"], true, "after -- it is text: {text}");
+}
+
+/// The window tells the owner of a reply before it has the next message sent.
+/// One written after that, and before the CLI has the session, would be
+/// followed by a message its reader had never seen.
+#[test]
+fn a_queued_message_waits_until_the_last_reply_has_been_told() {
+    let ask = "问：红还是蓝？";
+    let office = |name: &str| {
+        let office = Office::new(name);
+        let pid = office.live("busy", "blocked");
+        office.append(SID, &[says(ask), over()]);
+        let id = office.queue("蓝");
+        office.live_as(pid, "idle", "blocked");
+        // The whole reply is the question, so both have the same key.
+        let body = office.read(&format!("state/queue/{id}.json"));
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let key = body["question_key"].as_str().unwrap().to_owned();
+        (office, id, key)
+    };
+    let deliver = |office: &Office, id: &str, told: Option<&str>| {
+        let args = ["say", "--deliver", "--op-id", id];
+        let mut command = office.command(&args);
+        if let Some(told) = told {
+            command.env("AGENT_OFFICE_TOLD", told);
+        }
+        answer(command.spawn().unwrap(), &args)
+    };
+    let waits = |office: &Office, id: &str, told: &str, why: &str| {
+        let line = deliver(office, id, Some(told));
+        assert_eq!(
+            (&line["queued"], &line["blocked_by"]),
+            (&true.into(), &"locked".into()),
+            "{why}: {line}"
+        );
+        office.untouched(why);
+        assert_eq!(office.state(id), "queued", "{why}");
+    };
+    let (told, id, key) = office("told");
+    waits(&told, &id, "", "told of none");
+    waits(&told, &id, "x", "told of another");
+    // What it starts is not to take it for its own. The check itself starts
+    // `claude` too, to look at the sessions.
+    let saw = "echo \"${AGENT_OFFICE_TOLD-none}\" >> \"$STUB/saw\"";
+    for hook in ["on_auth", "on_agents", "on_stop", "on_wake"] {
+        told.stub(hook, saw);
+    }
+    let line = deliver(&told, &id, Some(&key));
+    assert_eq!(line["ok"], true, "{line}");
+    let saw = told.read("stub/saw");
+    assert!(saw.lines().count() >= 4, "{saw}");
+    assert!(saw.lines().all(|l| l == "none"), "{saw}");
+
+    // The same turn and no new question, so nothing else holds it back.
+    let (late, id, key) = office("told-late");
+    late.append(SID, &[says("后台任务有结果了"), over()]);
+    waits(&late, &id, &key, "a reply since");
+    let line = deliver(&late, &id, None);
+    assert_eq!(line["ok"], true, "by hand it is not asked: {line}");
+
+    // It comes while the CLI waits for the session.
+    let (raced, id, key) = office("told-raced");
+    let reply = format!("{}\n{}\n", says("后台任务有结果了"), over());
+    raced.stub("reply", &reply);
+    raced.stub(
+        "on_auth",
+        "cat \"$STUB/reply\" >> \"$CLAUDE_CONFIG_DIR/projects/p/$STUB_SID.jsonl\"; rm \"$STUB/on_auth\"",
+    );
+    waits(&raced, &id, &key, "a reply during the checks");
+
+    let (gone, id, key) = office("told-gone");
+    let dir = gone.path("claude/projects/q");
+    std::fs::create_dir(&dir).unwrap();
+    let copy = dir.join(format!("{SID}.jsonl"));
+    std::fs::copy(gone.transcript_path(SID), &copy).unwrap();
+    waits(&gone, &id, &key, "which reply cannot be told");
+    std::fs::remove_file(copy).unwrap();
+    let line = deliver(&gone, &id, Some(&key));
+    assert_eq!(line["ok"], true, "{line}");
+
+    // With no reply at all, that is what it was told of.
+    let none = Office::new("told-none");
+    none.transcript(SID, &[human(0, "写接口")]);
+    let pid = none.live("busy", "working");
+    let id = none.queue("继续");
+    none.append(SID, &[over()]);
+    none.live_as(pid, "idle", "done");
+    waits(&none, &id, "x", "there is none");
+    let line = deliver(&none, &id, Some(""));
+    assert_eq!(line["ok"], true, "{line}");
+
+    // DSH has its reply in a log of the office's own.
+    let host = dsh("told-dsh");
+    let queue = ["say", "--task", "17", "--queue", "--", "继续"];
+    let busy = json!({"state":dsh_is(true, json!({}))});
+    let (line, _) = with_host(&host, busy, || host.ask(&queue));
+    let id = line["op_id"].as_str().unwrap();
+    let answers = || {
+        json!({"state":dsh_is(false, json!({})),
+            "say":dsh_is(true, json!({"accepted":true}))})
+    };
+    let (line, asked) = with_host(&host, answers(), || deliver(&host, id, Some("x")));
+    assert_eq!(line["blocked_by"], "locked", "{line}");
+    assert!(asked.iter().all(|a| a["op"] != "say"), "{asked:?}");
+    let (line, _) = with_host(&host, answers(), || deliver(&host, id, Some("")));
+    assert_eq!(line["ok"], true, "{line}");
+}
+
+/// A long task elsewhere writes all day, and its file can have a torn line or
+/// talk about such records. None of that makes it a relative, so it must never
+/// hold up everything else.
+#[test]
+fn a_busy_stranger_never_holds_a_reply_back() {
+    use std::sync::atomic::AtomicBool;
+    let office = Office::new("stranger");
+    let file = office.lines_in(
+        "a",
+        FOUND,
+        &[
+            says("derived-from"),
+            from(COPY, &[SID]),
+            says(&"长".repeat(500_000)),
+        ],
+    );
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("not json\n{\"type\":\"user\",\n");
+    std::fs::write(&file, text).unwrap();
+    office.other("busy");
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut options = std::fs::File::options();
+            let mut out = options.append(true).open(&file).unwrap();
+            let line = format!("{}\n", says("还在写"));
+            let (head, rest) = line.split_at(line.len() / 2);
+            while !over.load(Ordering::Relaxed) {
+                out.write_all(head.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                out.write_all(rest.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let sent: Vec<Value> = (0..5).map(|_| office.do_it("say")).collect();
+        over.store(true, Ordering::Relaxed);
+        for line in sent {
+            assert_eq!(line["ok"], true, "{line}");
+        }
+    });
+}
+
+/// Where a session came from, as one of its own files says it.
+fn from(sid: &str, sources: &[&str]) -> Value {
+    let sources: Vec<Value> = sources.iter().map(|id| json!({"id":id})).collect();
+    json!({"type":"derived-from","sessionId":sid,"sessions":sources})
+}
+
+/// A session of its own, busy on the Mac and in no ledger, so its files are
+/// all that tells where it came from.
+const FOUND: &str = "d0d0d0d0-5e6f-4a1b-8c2d-0123456789ab";
+
+impl Office {
+    /// Task 17, a message waiting for it, and [`FOUND`] idle beside it.
+    fn beside(name: &str) -> (Self, String) {
+        let office = Self::new(name);
+        let pid = office.live("busy", "working");
+        let id = office.queue("排着");
+        office.live_as(pid, "idle", "done");
+        office.other("idle");
+        (office, id)
+    }
+
+    fn other(&self, status: &str) {
+        let state = if status == "busy" { "working" } else { "done" };
+        let row = json!({"sessionId":FOUND,"status":status,"state":state,"pid":1});
+        self.row(COPY_SHORT, row);
+    }
+
+    fn lines_in(&self, project: &str, sid: &str, lines: &[Value]) -> PathBuf {
+        let dir = self.path("claude/projects").join(project);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{sid}.jsonl"));
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Every way to send refuses for `want`, with nothing stopped or woken.
+    fn held_back(&self, id: &str, want: &str, other: &Value, why: &str) {
+        let check = |line: &Value| {
+            assert_eq!(code(line), (want, "new_op"), "{why}: {line}");
+            assert_eq!(line["sent"], false, "{why}: {line}");
+            assert_eq!(&line["other"], other, "{why}: {line}");
+        };
+        let redirect = ["redirect", "--task", "17", "--allow-resume", "--", "改"];
+        check(&self.ask(&redirect));
+        let line = self.ask(&["say", "--deliver", "--op-id", id]);
+        assert_eq!(
+            (&line["queued"], &line["blocked_by"], &line["other"]),
+            (&true.into(), &want.into(), other),
+            "{why}: {line}"
+        );
+        // While that one waits, any other is refused for it alone.
+        self.ask(&["cancel", "--task", "17", "--target", id]);
+        check(&self.say(&["--allow-resume", "--", "改"]));
+        let line = self.say(&["--queue", "--", "再排"]);
+        assert_eq!(
+            (&line["queued"], &line["blocked_by"], &line["other"]),
+            (&true.into(), &want.into(), other),
+            "{why}: {line}"
+        );
+        self.untouched(why);
+    }
+}
+
+/// A relative at work changes the same files. Its record can be in a file
+/// with no conversation, after a conversation, or megabytes into one, and it
+/// may have been written more than once.
+#[test]
+fn a_relative_is_found_wherever_its_record_is() {
+    let other = json!({"task":null,"session_id":FOUND,"title":""});
+    let big = says(&"长".repeat(500_000));
+    let layouts: [(&str, Vec<(&str, Vec<Value>)>); 7] = [
+        ("alone", vec![("a", vec![from(FOUND, &[SID])])]),
+        (
+            "apart",
+            vec![
+                ("a", vec![human(1, "x"), says("好")]),
+                (
+                    "b",
+                    vec![from(FOUND, &[ROOT, SID]), json!({"type":"cost-state"})],
+                ),
+            ],
+        ),
+        (
+            "two-talks",
+            vec![
+                ("a", vec![from(FOUND, &[ROOT]), says("一")]),
+                ("b", vec![from(FOUND, &[SID]), says("二")]),
+            ],
+        ),
+        (
+            "late",
+            vec![("a", vec![human(1, "x"), from(FOUND, &[SID])])],
+        ),
+        (
+            "far",
+            vec![("a", vec![human(1, "x"), big.clone(), from(FOUND, &[SID])])],
+        ),
+        (
+            "grown",
+            vec![("a", vec![from(FOUND, &[ROOT]), from(FOUND, &[ROOT, SID])])],
+        ),
+        // The far one, only in a file without a conversation.
+        (
+            "far-apart",
+            vec![
+                ("a", vec![says("好")]),
+                (
+                    "b",
+                    vec![
+                        json!({"type":"x","text":"长".repeat(500_000)}),
+                        from(FOUND, &[SID]),
+                    ],
+                ),
+            ],
+        ),
+    ];
+    for (name, files) in layouts {
+        let (office, id) = Office::beside(&format!("rel-{name}"));
+        for (project, lines) in &files {
+            office.lines_in(project, FOUND, lines);
+        }
+        office.other("busy");
+        office.held_back(&id, "sibling_busy", &other, name);
+        office.other("idle");
+        assert_eq!(office.do_it("stop")["ok"], true, "a stop changes no files");
+    }
+    // Its own record counts as much as the other's.
+    let (office, id) = Office::beside("rel-own");
+    office.append(SID, &[big, from(SID, &[FOUND])]);
+    office.other("busy");
+    office.held_back(&id, "sibling_busy", &other, "its own");
+    // Another session's record, copied along, says nothing of this one.
+    let (office, id) = Office::beside("rel-copied");
+    office.lines_in("a", FOUND, &[from(COPY, &[SID]), says("好")]);
+    office.other("busy");
+    let line = office.ask(&["say", "--deliver", "--op-id", &id]);
+    assert_eq!(line["ok"], true, "{line}");
+}
+
+/// Where one came from cannot be told, so it may be a relative. No relative is
+/// named, as there is none to show, and nothing is done.
+#[test]
+fn a_session_that_may_be_a_relative_is_waited_for_but_never_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let put = |path: &Path, text: &str| {
+        let mut all = std::fs::read_to_string(path).unwrap();
+        all.push_str(text);
+        std::fs::write(path, all).unwrap();
+    };
+    for (name, broken) in [
+        ("half", "{\"type\":\"deri"),
+        ("bad", "{\"type\":\"derived-from\",{\"type\":\"user\"}\n"),
+        ("form", "{\"type\":\"derived-from\",\"sessionId\":1}\n"),
+        ("unread", ""),
+    ] {
+        let (office, id) = Office::beside(&format!("may-{name}"));
+        let file = office.lines_in("a", FOUND, &[says("好")]);
+        // All that can be read says it is nobody's relative.
+        let closing = office.lines_in("b", FOUND, &[json!({"type":"cost-state"})]);
+        put(&closing, broken);
+        if broken.is_empty() {
+            mode(&closing, 0o000);
+        }
+        office.other("busy");
+        office.held_back(&id, "locked", &Value::Null, name);
+        // What is proven goes before what is in doubt, whichever is listed
+        // first.
+        for (first, short) in [("00000000", COPY_SHORT), (COPY_SHORT, "ffffffff")] {
+            let _ = std::fs::remove_file(office.path("stub/rows").join(COPY_SHORT));
+            let row =
+                |sid: &str| json!({"sessionId":sid,"status":"busy","state":"working","pid":1});
+            office.row(first, row(FOUND));
+            office.row(short, row(COPY));
+            office.lines_in("a", COPY, &[from(COPY, &[SID])]);
+            for (doubt, proven) in [(first, short), (short, first)] {
+                office.row(doubt, row(FOUND));
+                office.row(proven, row(COPY));
+                let line = office.do_it("redirect");
+                assert_eq!(code(&line), ("sibling_busy", "new_op"), "{name}: {line}");
+                assert_eq!(line["other"]["session_id"], COPY, "{name}: {line}");
+            }
+            for short in [first, short] {
+                std::fs::remove_file(office.path("stub/rows").join(short)).unwrap();
+            }
+        }
+        // Idle, it changes no files, whoever it is.
+        office.other("idle");
+        assert_eq!(office.do_it("redirect")["ok"], true, "{name}");
+        mode(&closing, 0o600);
+        drop(file);
+    }
+
+    // Its own source is in doubt: anyone at work may be a relative.
+    let office = Office::new("may-own");
+    put(
+        &office.transcript_path(SID),
+        "{\"type\":\"derived-from\",\"sessi\n",
+    );
+    // What turn it is in is clear again after that, or nothing could wait.
+    office.append(SID, &[human(60, "做"), says("好"), over()]);
+    let pid = office.live("busy", "working");
+    let id = office.queue("排着");
+    office.live_as(pid, "idle", "done");
+    office.lines_in("a", FOUND, &[says("好")]);
+    office.other("busy");
+    office.held_back(&id, "locked", &Value::Null, "its own");
+    office.other("idle");
+    let args = ["redirect", "--task", "17", "--allow-resume", "--", "改"];
+    let line = office.ask(&args);
+    assert_eq!(line["ok"], true, "nobody is at work: {line}");
+
+    // With no file at all it is new, and nobody's copy.
+    let (office, id) = Office::beside("may-new");
+    office.other("busy");
+    let line = office.ask(&["say", "--deliver", "--op-id", &id]);
+    assert_eq!(line["ok"], true, "{line}");
+}
+
+/// A message sent just now.
+fn human_now() -> Value {
+    let out = Command::new("/bin/date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%S.000Z"])
+        .output()
+        .unwrap();
+    let mut line = human(60, "做");
+    line["timestamp"] = String::from_utf8(out.stdout).unwrap().trim().into();
+    line
+}
+
+/// Stopped within seconds of a message, nothing can be said of subagents yet.
+/// With none ever started, that doubt must not turn into a warning that stays
+/// until the owner agrees to a risk there never was.
+#[test]
+fn a_session_stopped_at_once_warns_only_if_it_ever_had_subagents() {
+    let none = json!({"tasks":0,"kinds":[]});
+    let stopped = |name: &str, wrote: &[Value], job: &Value| {
+        let office = Office::new(name);
+        office.job(job.clone());
+        office.live("busy", "working");
+        office.append(SID, wrote);
+        office.append(SID, &[human_now(), says("在做")]);
+        office.stub("on_stop", "down \"$2\" \"$STUB_SID\" stopped; exit 0");
+        let line = office.do_it("stop");
+        assert_eq!(line["ok"], true, "{line}");
+        let begun = &office.ops()[0];
+        assert_eq!(begun["before"].get("unfinished_agents"), Some(&Value::Null));
+        office.job_state("stopped", Value::Null);
+        (office, line["final"]["note"].clone())
+    };
+    let (office, note) = stopped("fresh", &[], &none);
+    assert_eq!(note, Value::Null);
+    let whole = std::fs::read(office.transcript_path(SID)).unwrap();
+    let refused = |why: &str| {
+        let line = office.do_it("say");
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{why}: {line}");
+        std::fs::write(office.transcript_path(SID), &whole).unwrap();
+    };
+    // It is over by its own account, and was not there when it was stopped.
+    let done = reported("a1", "completed", "Agent \"x\" finished");
+    office.append(SID, &[launched("a1"), done.clone()]);
+    refused("a trace since");
+    let half = [&whole[..], b"{\"type\":\"assistant\""].concat();
+    std::fs::write(office.transcript_path(SID), half).unwrap();
+    refused("half a line");
+    let line = office.do_it("say");
+    assert_eq!(line["ok"], true, "{line}");
+
+    // The time is not all that was in doubt, and the rest never clears up.
+    let odd = json!({"tasks":1,"kinds":["new"]});
+    let had = [launched("a1"), done];
+    for (name, wrote, job) in [
+        ("fresh-had", &had[..], &none),
+        ("fresh-unread", &[], &Value::Null),
+        ("fresh-odd", &[], &odd),
+    ] {
+        let (office, note) = stopped(name, wrote, job);
+        let note = note.as_str().unwrap();
+        assert!(
+            note.contains("不能确认之前的子代理都已结束"),
+            "{name}: {note}"
+        );
+        let line = office.do_it("say");
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{name}: {line}");
+    }
+
+    // A record from before the reason was kept says nothing of it.
+    let (office, _) = stopped("fresh-old", &[], &none);
+    let ops = office.ops().into_iter().map(|mut row| {
+        if let Some(before) = row["before"].as_object_mut() {
+            before.remove("settling");
+        }
+        format!("{row}\n")
+    });
+    let ops: String = ops.collect();
+    std::fs::write(office.path("state/ops.jsonl"), ops).unwrap();
+    let line = office.do_it("say");
+    assert_eq!(code(&line), ("resumes_agents", "new_op"), "old: {line}");
+}
+
+/// Just woken, it has nothing running that anyone has seen. Told that a task
+/// has not ended, the owner would go and look for one.
+#[test]
+fn a_session_that_only_just_began_is_not_said_to_have_tasks() {
+    let office = Office::new("just");
+    let said = |wrote: &[Value], job: Value| {
+        office.transcript(SID, wrote);
+        office.job(job);
+        let line = office.do_it("say");
+        assert_eq!(code(&line), ("background", "new_op"), "{line}");
+        line["error"].as_str().unwrap().to_owned()
+    };
+    let none = || json!({"tasks":0,"kinds":[]});
+    let now = [human_now(), says("好"), over()];
+    let error = said(&now, none());
+    assert!(error.contains("刚启动或刚收到消息"), "{error}");
+    let command = json!({"tasks":1,"kinds":["local_bash"]});
+    let agent = [human_now(), launched("a1"), says("好"), over()];
+    let old = [human(60, "做"), says("好"), over()];
+    for (wrote, job) in [
+        (&now[..], command),
+        (&agent, none()),
+        (&old, json!({"tasks":1,"kinds":["new"]})),
+    ] {
+        let error = said(wrote, job.clone());
+        assert!(error.contains("还没结束"), "{job}: {error}");
+    }
+    office.untouched("it was too soon");
+}
+
 /// Woken, the session starts its old subagents again, and they run their
 /// commands a second time. Only the person can agree to that.
 #[test]
@@ -1951,7 +2935,7 @@ fn old_subagents_come_back_only_if_that_was_agreed_to() {
     let note = line["final"]["note"].as_str().unwrap();
     assert!(note.contains("这里不能确认它们是否已停下"), "{note}");
     // An id is put in front of the model, so it can only be an id.
-    let prefix = "只处理本会话自己启动的子代理和后台任务，不要查看、联系或停止其他会话。（已知的子代理：a1b2）先用 TaskStop 逐个停掉本会话恢复的子代理和后台任务；TaskList 返回空不代表已经停下。无法确认时就说明情况，不要继续。都停下后，再按下面的要求做：\n";
+    let prefix = "只处理本会话自己启动的子代理和后台任务，不要查看、联系或停止其他会话。（已知的子代理：a1b2）先用 TaskStop 逐个停掉本会话恢复的子代理和后台任务；如果 TaskStop 说找不到，它可能还没恢复，再试两次；仍找不到就继续做下面的要求，之后一收到它恢复的通知就马上停掉它。TaskList 返回空不代表已经停下。按下面的要求做：\n";
     let sent = &office.wakes()[0];
     assert_eq!(sent.len(), 5);
     assert_eq!(sent[4], format!("{prefix}改成这样"));
@@ -2145,6 +3129,42 @@ fn only_a_copy_this_command_started_is_stopped() {
             let note = line["final"]["note"].as_str().unwrap();
             assert!(note.contains(COPY_SHORT), "{note}");
             assert_eq!(stops.len(), 1);
+        });
+        // It holds this very message, but not all of where it came from
+        // could be read. It may be the owner's own.
+        s.spawn(|| {
+            let torn = format!(
+                r#"printf '{{"type":"derived-from","v\n' >> "$CLAUDE_CONFIG_DIR/projects/p/{COPY}.jsonl""#
+            );
+            for (name, then, want) in [
+                ("k-doubt", "echo failed >&2; exit 1".to_owned(), "wake_failed"),
+                (
+                    "k-doubt-ok",
+                    format!("{woken}; woken $STUB_SHORT; exit 0"),
+                    "unknown",
+                ),
+            ] {
+                // With no record at all to read, and with one that says so.
+                for known in [true, false] {
+                    let copied = if known {
+                        copied("改一下")
+                    } else {
+                        copied("改一下").replace(&derived, ":")
+                    };
+                    if known && want == "unknown" {
+                        continue;
+                    }
+                    let on_wake = format!("{copied}; {torn}; {then}");
+                    let (line, stops, copies, office) = run(name, on_wake, &stop);
+                    assert_eq!(code(&line), (want, "check"), "{known}: {line}");
+                    assert_eq!(line["sent"], Value::Null, "{line}");
+                    let note = line["final"]["note"].as_str().unwrap();
+                    assert!(note.contains(COPY_SHORT), "{note}");
+                    assert_eq!((stops.len(), copies), (1, json!([])), "{line}");
+                    let pid = office.read(&format!("stub/pid.{COPY_SHORT}"));
+                    assert!(alive(pid.trim().parse().unwrap()), "it was stopped");
+                }
+            }
         });
         // It says there is a copy, and there is nothing to prove which.
         s.spawn(|| {
@@ -2396,6 +3416,9 @@ fn a_refused_retry_never_denies_what_an_earlier_one_sent() {
         std::fs::create_dir(&ledger).unwrap();
         let line = office.ask(&named("claude", &*repo));
         assert_eq!((&line["code"], &line["sent"]), (&"locked".into(), &sent));
+        // It may have arrived, so it is not one to send again.
+        let retry = if sent.is_null() { "check" } else { "new_op" };
+        assert_eq!(line["retry"], retry, "{want}: {line}");
         std::fs::remove_dir(&ledger).unwrap();
         std::fs::write(&ledger, &rows).unwrap();
     };
@@ -2529,6 +3552,15 @@ fn a_task_is_archived_only_once_it_is_stopped_and_a_reply_brings_it_back() {
     );
     assert!(!alive(pid));
     assert_eq!(archived(), true);
+    // Refused before anything was done, it is where it was too.
+    let before = std::fs::read(office.transcript_path(SID)).unwrap();
+    office.append(SID, &[launched("a1")]);
+    for cmd in ["say", "redirect"] {
+        let line = office.do_it(cmd);
+        assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
+        assert_eq!(line["final"]["archived"], true, "{cmd}: {line}");
+    }
+    std::fs::write(office.transcript_path(SID), before).unwrap();
     office.stub("on_wake", "exit 1");
     let line = office.do_it("say");
     assert_eq!(line["code"], "wake_failed", "{line}");
@@ -3262,12 +4294,20 @@ fn a_cursor_process_that_is_not_proven_gets_no_signal() {
     std::fs::write(office.path("state/ops.jsonl"), &journal).unwrap();
     assert_eq!(cursor.ask("stop")["ok"], true);
     assert!(gone(pid));
-    // Nothing runs the session any more, and its number is a stranger's.
+    // Nothing runs the session any more, and its number is a stranger's. The
+    // run is over then, and its task must not be stuck for good. The stranger
+    // has no part in that: one signal would end it.
     as_if(program);
     cursor.record(&|run| run["start"] = (run["start"].as_u64().unwrap() - 1).into());
-    for cmd in ["stop", "redirect", "finish"] {
+    for cmd in ["stop", "finish", "redirect"] {
         let line = cursor.ask(cmd);
-        assert_eq!(code(&line), ("identity", "never"), "{cmd}: {line}");
+        assert_eq!(
+            (&line["ok"], &line["op"]),
+            (&true.into(), &cmd.into()),
+            "{line}"
+        );
+        assert_eq!(line["interrupted"], false, "{line}");
+        assert!(alive(program), "{cmd}");
     }
     end(last);
 }

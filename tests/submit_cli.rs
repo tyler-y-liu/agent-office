@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod common;
+use common::write_exe;
+
 const TASK: &str = "写接口";
 const FAST: Duration = Duration::from_secs(5);
 const DSH_OK: Duration = Duration::from_secs(12);
@@ -186,17 +189,6 @@ fn wait_child(child: &mut std::process::Child, timeout: Duration) -> ExitStatus 
             panic!("dispatch did not exit within {timeout:?}; killed the child");
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn write_exe(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).unwrap();
     }
 }
 
@@ -911,6 +903,52 @@ fn launch_with(name: &str, claude: &str) -> Launch {
     launch
 }
 
+/// Whoever gave an id reads the answer from stdout, and takes none for "it may
+/// have started". A request that can never work has to say so instead.
+#[test]
+fn bad_arguments_with_an_id_are_answered_on_stdout_too() {
+    let launch = Launch::new("parse-op");
+    install_sentinel(&launch);
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let done = launch.run(&args, FAST);
+        assert!(!done.status.success(), "{args:?}");
+        done
+    };
+    let id = OP.to_uppercase();
+    #[rustfmt::skip]
+    let cases: [(&[&str], &str, serde_json::Value); 5] = [
+        (&["dispatch", "--submit", "--op-id", &id, "--role", "nobody", "--", TASK], "没有 nobody 这个角色", OP.into()),
+        (&["dispatch", "--submit", "--op-id", "x", "--role", "qa", "--", TASK], "--op-id 不是 UUID", serde_json::Value::Null),
+        (&["dispatch", "--submit", "--role", "qa", "--op-id"], "用法", serde_json::Value::Null),
+        (&["dispatch", "--submit", "--op-id", &id, "--agent", "other", "--", TASK], "不认识 agent", OP.into()),
+        (&["dispatch", "--op-id", &id, "--role", "qa", "--", TASK], "--submit", OP.into()),
+    ];
+    for (args, error, op_id) in cases {
+        let done = run(args);
+        assert!(done.stderr.contains(error), "{args:?}: {}", done.stderr);
+        let line = one_json(&done.stdout);
+        assert!(line["error"].as_str().unwrap().contains(error), "{line}");
+        let same = [
+            ("ok", false.into()),
+            ("op", "dispatch".into()),
+            ("op_id", op_id),
+            ("code", "bad_request".into()),
+            ("retry", "never".into()),
+        ];
+        for (key, want) in same {
+            assert_eq!(line[key], want, "{key}: {line}");
+        }
+    }
+    // After `--` it is a part of the task.
+    let literal = run(&[
+        "dispatch", "--submit", "--role", "nobody", "--", "--op-id", OP,
+    ]);
+    assert!(literal.stderr.contains("nobody"), "{}", literal.stderr);
+    assert_eq!(literal.stdout, "");
+    assert_eq!(launch.invocations(), 0);
+}
+
 /// The page times out while the agent starts, and asks again. Without the
 /// id, or with it taken for a part of the task, that starts a second agent
 /// in the same folder.
@@ -961,18 +999,18 @@ fn the_same_operation_never_dispatches_twice() {
 /// what never started. A caller with no id is answered as it always was.
 #[test]
 fn a_failed_dispatch_says_if_it_may_be_sent_again() {
-    let ask = |launch: &Launch, dir: &Path| {
+    let ask = |launch: &Launch, dir: &Path, id: &str| {
         let plain = launch.run(&submit_cmd("claude", dir), Duration::from_secs(60));
         let old = one_json(&plain.stdout);
         assert_eq!(old.as_object().unwrap().len(), 5, "{old}");
-        let cmd = with_op(submit_cmd("claude", dir), OP);
+        let cmd = with_op(submit_cmd("claude", dir), id);
         let got = launch.run(&cmd, Duration::from_secs(60));
         assert_eq!((got.status.code(), got.stderr.as_str()), (Some(1), ""));
         let line = one_json(&got.stdout);
         assert_fail(&line, "claude");
         assert_eq!(
             (&line["op"], &line["op_id"]),
-            (&"dispatch".into(), &OP.into())
+            (&"dispatch".into(), &id.into())
         );
         let word = |key: &str| line[key].as_str().unwrap().to_owned();
         (word("code"), word("retry"))
@@ -980,11 +1018,42 @@ fn a_failed_dispatch_says_if_it_may_be_sent_again() {
     let want = |code: &str, retry: &str| (code.to_owned(), retry.to_owned());
 
     let launch = launch_with("op-unsent", CLAUDE_SIGNED_OUT_STUB);
-    assert_eq!(ask(&launch, &launch.work), want("office_down", "new_op"));
-    let listener = listen(&launch);
+    let state = || {
+        let args = ["op", "--op-id", OP].map(str::to_owned);
+        one_json(&launch.run(&args, FAST).stdout)["state"].clone()
+    };
     let gone = launch.root.join("gone");
-    assert_eq!(ask(&launch, &gone), want("bad_request", "new_op"));
-    assert_eq!(ask(&launch, &launch.work), want("host_down", "new_op"));
+    let never = "3e40b521-c145-48f3-a1fa-6ebe3a0d6d5c";
+    assert_eq!(
+        ask(&launch, &gone, never),
+        want("bad_request", "new_op"),
+        "an id that was never used"
+    );
+    assert_eq!(
+        ask(&launch, &launch.work, OP),
+        want("office_down", "new_op")
+    );
+    // Right after that, nobody can tell that try from one just starting, so
+    // a new id could start a second agent beside it. However slow this
+    // machine is, it was only just now.
+    let locks = launch.ledger().with_file_name("locks");
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(locks.join(format!("op-{OP}.lock")))
+        .unwrap();
+    lock.set_modified(std::time::SystemTime::now()).unwrap();
+    assert_eq!(state(), "running");
+    lock.set_modified(std::time::SystemTime::now()).unwrap();
+    assert_eq!(ask(&launch, &gone, OP), want("bad_request", "check"));
+    // Later on, it is known that it never began.
+    let start = Instant::now();
+    while state() != "none" {
+        assert!(start.elapsed() < Duration::from_secs(20), "still not known");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(ask(&launch, &gone, OP), want("bad_request", "new_op"));
+    let listener = listen(&launch);
+    assert_eq!(ask(&launch, &launch.work, OP), want("host_down", "new_op"));
     assert_eq!(launch.invocations(), 0);
     // None of these began, so the same id can still be used.
     write_exe(&launch.path.join("claude"), CLAUDE_STUB);
@@ -994,12 +1063,13 @@ fn a_failed_dispatch_says_if_it_may_be_sent_again() {
         "claude",
         &launch.work,
     );
+    assert_eq!(launch.invocations(), 1);
     drop(listener);
 
     let failing = CLAUDE_STUB.replace("echo invoked", "exit 3; echo invoked");
     let launch = launch_with("op-failed", &failing);
     let _listener = listen(&launch);
-    assert_eq!(ask(&launch, &launch.work), want("wake_failed", "check"));
+    assert_eq!(ask(&launch, &launch.work, OP), want("wake_failed", "check"));
 }
 
 /// A hung `claude` may have started the agent before it hung. The dispatch
@@ -1051,11 +1121,64 @@ fn a_dispatch_that_cannot_be_recorded_still_names_its_session() {
                 (&line["code"], &line["retry"]),
                 (&"unknown".into(), &"check".into())
             );
+            // The store cannot be opened now, so the retry finds no answer.
+            // That is not the same as none: a new id starts a second agent.
+            let again = one_json(&launch.run(&cmd, FAST).stdout);
+            assert_eq!(
+                (&again["ok"], &again["code"], &again["retry"]),
+                (&false.into(), &"locked".into(), &"check".into()),
+                "{again}"
+            );
         } else {
             assert!(line.get("code").is_none(), "{line}");
         }
         assert_eq!(launch.invocations(), 1);
     }
+}
+
+/// Each of these ends a retry before its id is looked up. Only a look at the
+/// journal that finds nothing under it can say that it never ran.
+#[test]
+fn only_an_id_that_was_never_used_can_be_replaced() {
+    let launch = launch_with("op-never", CLAUDE_STUB);
+    let _listener = listen(&launch);
+    // Not the folder it is run in.
+    let work = launch.root.join("task");
+    std::fs::create_dir(&work).unwrap();
+    let cmd = with_op(submit_cmd("claude", &work), OP);
+    let kept = launch.root.join("kept");
+    let retry = |cmd: &[String], code: &str, want: &str| {
+        let line = one_json(&launch.run(cmd, FAST).stdout);
+        assert_eq!(
+            (&line["code"], &line["retry"]),
+            (&code.into(), &want.into()),
+            "{line}"
+        );
+    };
+    let gone = |want: &str| {
+        std::fs::rename(&work, &kept).unwrap();
+        retry(&cmd, "bad_request", want);
+        std::fs::rename(&kept, &work).unwrap();
+    };
+    gone("new_op");
+    assert_eq!(one_json(&launch.run(&cmd, FAST).stdout)["ok"], true);
+    gone("check");
+    // The journal cannot be read, so nothing is known about any id.
+    let journal = launch.ledger().with_file_name("ops.jsonl");
+    let rows = std::fs::read(&journal).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    gone("check");
+    let line = one_json(&launch.run(&cmd, FAST).stdout);
+    assert_eq!(
+        (&line["ok"], &line["retry"]),
+        (&false.into(), &"check".into()),
+        "{line}"
+    );
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::write(&journal, rows).unwrap();
+    assert_eq!(one_json(&launch.run(&cmd, FAST).stdout)["replayed"], true);
+    assert_eq!(launch.invocations(), 1);
 }
 
 /// Killed while `claude --bg` runs, nobody knows if the agent started. The

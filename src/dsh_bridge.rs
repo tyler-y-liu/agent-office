@@ -70,14 +70,7 @@ fn start_hint() -> String {
 }
 
 fn valid_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && !id.ends_with(".result")
+    crate::store::valid_id(id) && !id.ends_with(".result")
 }
 
 fn validate(request: &DispatchRequest) -> Result<()> {
