@@ -1284,7 +1284,10 @@ impl Store {
         rows.extend(serde_json::from_slice::<LedgerRow>(&bytes[end..]).ok());
         for row in &mut rows {
             if row.host == "claude" && row.copy_of.is_none() {
-                let found = lineage(&row.session_id);
+                let mut found = lineage(&row.session_id);
+                // Whatever was read: its own copy is hidden for good.
+                found.ids.retain(|id| *id != row.session_id);
+                found.source.take_if(|id| *id == row.session_id);
                 // Only a reply that started a copy was recorded with no role.
                 // Any other is known to be a dispatch, unless a record says
                 // otherwise, even if not every record could be read.
@@ -1808,6 +1811,52 @@ mod tests {
 
     fn row(sid: &str) -> LedgerRow {
         LedgerRow::new(sid, "claude", "backend", "/abs", "写接口")
+    }
+
+    /// Filed as its own copy, a task is hidden under itself for good: nothing
+    /// looks at this again once it is moved.
+    #[test]
+    fn a_migrated_task_is_never_filed_as_its_own_copy() {
+        let root = scratch("own-copy");
+        let store = upgrading(&root);
+        let ledger = root.join("old/dispatched.jsonl");
+        for (sid, role) in [
+            ("role", "qa"),
+            ("none", ""),
+            ("role-more", "qa"),
+            ("none-more", ""),
+        ] {
+            append(&ledger, &old_line(sid, "claude", role));
+        }
+        store
+            .migrate_with(|sid| {
+                // As if what reads them had let it through.
+                let mut ids = vec![sid.to_owned()];
+                if sid.ends_with("more") {
+                    ids.insert(0, "source".to_owned());
+                }
+                Lineage {
+                    source: ids.last().cloned(),
+                    ids,
+                    sure: true,
+                }
+            })
+            .unwrap();
+        let rows = store.ledger().unwrap();
+        let filed: Vec<_> = rows
+            .iter()
+            .map(|r| (r.copy_of.as_deref(), r.lineage.len()))
+            .collect();
+        assert_eq!(
+            filed,
+            [
+                (None, 0),
+                (Some(UNKNOWN_SOURCE), 0),
+                (Some(UNKNOWN_SOURCE), 1),
+                (Some(UNKNOWN_SOURCE), 1),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Two conversations under one id are not a deleted one. Taken for that,

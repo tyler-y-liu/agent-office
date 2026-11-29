@@ -260,9 +260,14 @@ fn lineage_in(projects: &Path, session_id: &str, until: Instant) -> Lineage {
         io::ErrorKind::NotFound => read(),
         _ => Err(e),
     });
-    let Ok((records, sure)) = read else {
+    let Ok((mut records, sure)) = read else {
         return Lineage::default();
     };
+    // Many records name the session they are in, which is no source of it.
+    for ids in &mut records {
+        ids.retain(|id| id != session_id);
+    }
+    records.retain(|ids| !ids.is_empty());
     let source = records
         .first()
         .filter(|first| sure && records.iter().all(|r| r == *first))
@@ -848,6 +853,38 @@ mod tests {
         }
         let bad = lineage_in(Path::new("/"), "../copy", Instant::now());
         assert!(!bad.sure);
+    }
+
+    /// A record can name the session it is in. Taken for its source, that
+    /// files a task as its own copy, which hides it from the list, and it
+    /// covers up the real source of a copy.
+    #[test]
+    fn a_session_is_never_its_own_source() {
+        let got = |records: &[&[&str]]| {
+            let copy = Copied::new("own");
+            let text: String = records.iter().map(|ids| came_from("copy", ids)).collect();
+            copy.write("p", text);
+            copy.says()
+        };
+        let none = said("", None, true);
+        let found = said("source", Some("source"), true);
+        assert_eq!(got(&[&["copy"]]), none);
+        assert_eq!(got(&[&["copy"], &["copy", "copy"]]), none);
+        assert_eq!(got(&[&["source", "copy"]]), found);
+        assert_eq!(got(&[&["copy", "source"]]), found);
+        let both = said("root source", Some("source"), true);
+        assert_eq!(got(&[&["root", "source", "copy"]]), both);
+        // Naming only itself, a record says nothing that another denies.
+        for records in [[&["copy"][..], &["source"]], [&["source"], &["copy"]]] {
+            assert_eq!(got(&records), found, "{records:?}");
+        }
+        assert_eq!(
+            got(&[&["source"], &["other", "copy"]]),
+            said("source other", None, true)
+        );
+        // With none to begin with it is still no record anyone can read.
+        assert_eq!(got(&[&[]]), said("", None, false));
+        assert_eq!(got(&[&[], &["copy"]]), said("", None, false));
     }
 
     /// Too long to take in, a line can still be looked through for the words

@@ -1047,13 +1047,15 @@ fn fill(task: &mut Task, live: &Live, tracked: Option<&Tracked>, fact: Option<&F
     task.run = live.run;
     task.background = live.background;
     let closed = task.archived && !has_process(live.run);
+    // Also of one nothing else is known of: a message to it can fail, and
+    // that event names its turn.
+    task.turn = tracked.map_or(0, |t| t.turn);
     let Some(tracked) = tracked.filter(|t| t.phase != Phase::Unknown) else {
         if let Some(fact) = fact.filter(|_| !closed) {
             task.group = fact.group;
         }
         return;
     };
-    task.turn = tracked.turn;
     task.since = tracked.since;
     task.text = tracked.text();
     if closed {
@@ -2134,6 +2136,8 @@ mod tests {
         /// Ticks since `claude` last answered; it does every ten.
         since_poll: u32,
         answers: bool,
+        /// How long the events were, and how many, when last checked.
+        told: (u64, usize),
     }
 
     fn desk(dir: &Path, turns: &Turns, exe: PathBuf) -> Desk {
@@ -2189,7 +2193,28 @@ mod tests {
                 now: UNIX_EPOCH + Duration::from_secs(crate::store::now() + 100),
                 since_poll: 0,
                 answers: true,
+                told: (0, 0),
             }
+        }
+
+        /// Its owner answers an event by the turn it names, which is refused
+        /// unless the snapshot names the same one.
+        fn check_turns(&mut self) {
+            let path = self.dir.join("events.jsonl");
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if len == self.told.0 {
+                return;
+            }
+            let Ok(events) = read_jsonl::<OfficeEvent>(&path) else {
+                return;
+            };
+            for e in events.iter().skip(self.told.1) {
+                let tasks = &self.desk.tasks;
+                if let Some(task) = tasks.iter().find(|t| t.session_id == e.session_id) {
+                    assert!(e.turn >= 1 && e.turn == task.turn, "{} != {e:?}", task.turn);
+                }
+            }
+            self.told = (len, events.len());
         }
 
         fn dispatched(&self, host: &str, sid: &str, lineage: &[&str]) {
@@ -2239,6 +2264,7 @@ mod tests {
                     waiting: false,
                 }));
                 self.desk.tick(self.now);
+                self.check_turns();
                 self.now += Duration::from_secs(1);
             }
         }
@@ -6086,6 +6112,115 @@ echo $!
             assert!(text.starts_with("排队的消息没有送到\n原因\n"), "{text}");
             assert!(text.ends_with("原文：选蓝色"), "{text}");
             assert!(room.task("sid").queued.is_none(), "{code}");
+        }
+    }
+
+    /// A message can fail before anything is known of its session. Its owner
+    /// hears of that as turn 1, and an answer to turn 1 was refused for a
+    /// snapshot that still said 0.
+    #[test]
+    fn a_failure_of_a_session_nothing_is_known_of_names_the_snapshot_s_turn() {
+        let mut room = Room::claude("turn-of-failure");
+        room.queue(OP, "sid", "选蓝色");
+        room.run(1);
+        ended(
+            &room,
+            &json!({"ok":false,"code":"no_such_task","retry":"never","sent":false,"error":"原因"}),
+        );
+        for _ in 0..2 {
+            room.run(5);
+            let (events, task) = (room.events(), room.task("sid"));
+            assert_eq!((events.len(), events[0].turn, task.turn), (1, 1, 1));
+            assert_eq!(task.run, RunState::Unknown);
+            room.restart();
+        }
+    }
+
+    /// Told that it is stuck, a run has not ended. Its process can go right
+    /// after the window looked and before the delivery does, which then sends
+    /// the message: what that run came to would never be told. The delivery
+    /// cannot tell either: Cursor has no reply to compare, and a DSH turn that
+    /// ends in an error has no new one.
+    #[test]
+    fn a_stuck_turn_holds_a_queued_message_until_its_end_is_told() {
+        let me = std::process::id() as i32;
+        let start = pixtuoid_core::source::pid_start_marker(me).unwrap();
+        let running = |stuck: bool| {
+            let mut fact = hooked(Hook::Running, UNIX_EPOCH);
+            fact.claude = false;
+            fact.stuck = stuck.then_some(Stuck::Quiet(7));
+            fact
+        };
+        let human = json!({"type":"user","timestamp":"2027-01-15T07:59:00.000Z",
+            "message":{"content":"写接口"}});
+        for (host, recovers) in [
+            ("cursor", false),
+            ("cursor", true),
+            ("dsh", false),
+            ("dsh", true),
+        ] {
+            let name = format!("{host}-{recovers}");
+            let mut room = Room::new(&format!("stuck-{name}"));
+            room.dispatched(host, "sid", &[]);
+            let log = match host {
+                "cursor" => room.dir.join("cursor-sid.log"),
+                _ => crate::tasks::task_log(&room.dir.join("dsh"), "sid"),
+            };
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let begun = match host {
+                "cursor" => String::new(),
+                _ => format!("{human}\n"),
+            };
+            std::fs::write(&log, &begun).unwrap();
+            if host == "cursor" {
+                cursor_run(&room, OP2, 0, (me, start));
+            }
+            room.facts.insert("sid".into(), running(true));
+            room.queue(OP, "sid", "选蓝色");
+            room.run(90);
+            let kinds = |room: &Room| room.events().iter().map(|e| e.kind).collect::<Vec<_>>();
+            assert_eq!(kinds(&room), [Kind::Stuck], "{name}");
+            assert!(room.desk.deliveries.tried.is_empty(), "{name}: it is stuck");
+            if recovers {
+                room.facts.insert("sid".into(), running(false));
+                room.run(30);
+                assert!(room.desk.deliveries.tried.is_empty(), "{name}: at work");
+            }
+
+            let (end, outcome) = match (host, recovers) {
+                ("cursor", false) => (None, Outcome::Failed),
+                ("cursor", true) => (
+                    Some(json!({"type":"result","is_error":false,"result":"做完了"})),
+                    Outcome::Done,
+                ),
+                (_, recovers) => {
+                    let reason = if recovers { "completed" } else { "error" };
+                    let end = json!({"type":"agent-office","event":"turn_end","reason":reason,
+                        "timestamp":"2027-01-15T08:00:00.000Z"});
+                    let outcome = if recovers {
+                        Outcome::Done
+                    } else {
+                        Outcome::Failed
+                    };
+                    (Some(end), outcome)
+                }
+            };
+            let end = end.map_or(String::new(), |end| format!("{end}\n"));
+            std::fs::write(&log, begun + &end).unwrap();
+            if host == "cursor" {
+                // Its number is another process's now.
+                cursor_run(&room, OP2, 0, (me, start + 1));
+            }
+            room.run(5);
+            assert_eq!(kinds(&room), [Kind::Stuck], "{name}: not held for long");
+            assert!(room.desk.deliveries.tried.is_empty(), "{name}: not told");
+            room.run(5);
+            let events = room.events();
+            assert_eq!(kinds(&room), [Kind::Stuck, Kind::Result], "{name}");
+            assert_eq!(events[1].outcome, Some(outcome), "{name}");
+            assert_eq!(room.desk.deliveries.tried.len(), 1, "{name}");
+            room.run(10);
+            assert_eq!(kinds(&room).len(), 2, "{name}: told once");
         }
     }
 

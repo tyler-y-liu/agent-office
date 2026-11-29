@@ -568,7 +568,7 @@ pub fn advance(
     if now.saturating_sub(began) < after {
         return Vec::new();
     }
-    old.settled = told_as.is_some();
+    old.settled = matches!(told_as, Some((Kind::Waiting | Kind::Result, _)));
     let was_so = old
         .baseline
         .take()

@@ -2529,6 +2529,7 @@ fn a_busy_stranger_never_holds_a_reply_back() {
         &[
             says("derived-from"),
             from(COPY, &[SID]),
+            from(FOUND, &[FOUND]),
             says(&"长".repeat(500_000)),
         ],
     );
@@ -2556,6 +2557,39 @@ fn a_busy_stranger_never_holds_a_reply_back() {
             assert_eq!(line["ok"], true, "{line}");
         }
     });
+}
+
+/// A stop takes seconds, and a relative can start work in them. Only the look
+/// right before the wake can see that, and without it two sessions change the
+/// same files.
+#[test]
+fn a_relative_that_starts_work_during_the_stop_is_seen_before_the_wake() {
+    for cmd in ["say", "redirect"] {
+        let office = Office::new(&format!("sib-late-{cmd}"));
+        let mut copy = office.task(COPY, 3, "改页面");
+        copy["lineage"] = json!([SID]);
+        copy["copy_of"] = SID.into();
+        office.ledger(&[office.task(SID, 17, "写接口"), copy]);
+        let idle = json!({"sessionId":COPY,"status":"idle","state":"done","pid":1});
+        office.row(COPY_SHORT, idle);
+        office.stub(
+            "on_stop",
+            &format!("row {COPY_SHORT} {COPY} busy working 1"),
+        );
+        let line = office.do_it(cmd);
+        assert_eq!(code(&line), ("sibling_busy", "new_op"), "{cmd}: {line}");
+        assert_eq!(line["sent"], false, "{cmd}: {line}");
+        let other = json!({"task":3,"session_id":COPY,"title":"改页面"});
+        assert_eq!(line["other"], other, "{cmd}: {line}");
+        // Its own stop, and nothing asked of the other one.
+        assert_eq!(office.calls(), [format!("stop {SHORT}")], "{cmd}");
+        assert_eq!(office.wakes().len(), 0, "{cmd}");
+        let row: Value =
+            serde_json::from_str(&office.read(&format!("stub/rows/{COPY_SHORT}"))).unwrap();
+        let busy = json!({"id":COPY_SHORT,"sessionId":COPY,"kind":"background",
+            "status":"busy","state":"working","pid":1});
+        assert_eq!(row, busy, "{cmd}");
+    }
 }
 
 /// Where a session came from, as one of its own files says it.
@@ -2629,7 +2663,7 @@ impl Office {
 fn a_relative_is_found_wherever_its_record_is() {
     let other = json!({"task":null,"session_id":FOUND,"title":""});
     let big = says(&"长".repeat(500_000));
-    let layouts: [(&str, Vec<(&str, Vec<Value>)>); 7] = [
+    let layouts: [(&str, Vec<(&str, Vec<Value>)>); 8] = [
         ("alone", vec![("a", vec![from(FOUND, &[SID])])]),
         (
             "apart",
@@ -2660,6 +2694,8 @@ fn a_relative_is_found_wherever_its_record_is() {
             "grown",
             vec![("a", vec![from(FOUND, &[ROOT]), from(FOUND, &[ROOT, SID])])],
         ),
+        // Naming itself too does not hide whose relative it is.
+        ("self", vec![("a", vec![from(FOUND, &[SID, FOUND])])]),
         // The far one, only in a file without a conversation.
         (
             "far-apart",
@@ -3087,6 +3123,21 @@ fn only_a_copy_this_command_started_is_stopped() {
             stopped(
                 "k-text",
                 format!("{}; echo failed >&2; exit 1", copied("改一下")),
+            );
+        });
+        // Its record ends with itself, after where it really came from.
+        s.spawn(|| {
+            let own = derived.replace(
+                r#"{{"id":"%s"}}"#.replace("{{", "{").replace("}}", "}").as_str(),
+                &format!(r#"{{"id":"%s"}},{{"id":"{COPY}"}}"#),
+            );
+            assert_ne!(own, derived);
+            stopped(
+                "k-self",
+                format!(
+                    "{}; echo failed >&2; exit 1",
+                    copied("改一下").replace(&derived, &own)
+                ),
             );
         });
         // The command hangs, and the copy shows up after it was given up on.
