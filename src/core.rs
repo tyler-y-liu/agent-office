@@ -2240,17 +2240,15 @@ mod tests {
         let main = root.join("main");
         std::fs::create_dir_all(&main).unwrap();
         let git = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .status()
                 .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(status.success(), "git {args:?}, as it says above");
         };
         git(&main, &["init", "-q"]);
         git(

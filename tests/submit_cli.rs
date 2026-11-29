@@ -4,7 +4,6 @@
 //! or `Command::spawn`. The binaries here are scripts this file writes.
 //! A lookup that would select anything else refuses to spawn.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +112,8 @@ impl Launch {
 
     fn run(&self, args: &[String], timeout: Duration) -> Finished {
         let bin = office_bin();
-        let mut child = Command::new(&bin)
+        let mut command = Command::new(&bin);
+        command
             .args(args)
             .current_dir(&self.work)
             .env("AGENT_OFFICE_LANG", "zh")
@@ -125,26 +125,10 @@ impl Launch {
             .env("CLAUDE_CONFIG_DIR", &self.claude_config)
             .env("STUB_ARGS", &self.stub_args)
             .env("STUB_COUNT", &self.stub_count)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+            .stdin(Stdio::null());
+        let mut child = common::start(&mut command, &self.root);
         let status = wait_child(&mut child, timeout);
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        let [stdout, stderr] = child.read().map(|text| String::from_utf8(text).unwrap());
         Finished {
             status,
             stdout,
@@ -1048,7 +1032,8 @@ fn a_failed_dispatch_says_if_it_may_be_sent_again() {
     // Later on, it is known that it never began.
     let start = Instant::now();
     while state() != "none" {
-        assert!(start.elapsed() < Duration::from_secs(20), "still not known");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(20), "not known in {took:?}");
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(ask(&launch, &gone, OP), want("bad_request", "new_op"));
@@ -1208,7 +1193,8 @@ fn a_dispatch_that_died_halfway_is_never_run_again() {
         .unwrap();
     let start = Instant::now();
     while launch.invocations() == 0 {
-        assert!(start.elapsed() < FAST, "claude was never started");
+        let took = start.elapsed();
+        assert!(took < FAST, "claude was not started in {took:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
     child.kill().unwrap();

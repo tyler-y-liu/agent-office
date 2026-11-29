@@ -421,7 +421,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_plugin_writes_the_same_start_marker_as_the_kernel() {
-        use std::io::{BufRead, Read};
+        use std::io::BufRead;
         use std::process::{Command, Stdio};
 
         let dir = std::env::temp_dir().join(format!("ao-plugin-marker-{}", std::process::id()));
@@ -465,7 +465,7 @@ setTimeout(() => {}, 30_000)
             .env("AO_TEST_PLUGIN", &plugin)
             .env("AO_TEST_VIEWING", &viewing_dir)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(std::fs::File::create(dir.join("errors")).unwrap())
             .spawn()
             .expect("run the generated plugin in Node");
         let pid = child.id();
@@ -475,13 +475,7 @@ setTimeout(() => {}, 30_000)
         let recorded = serde_json::from_str::<serde_json::Value>(&line);
         let _ = child.kill();
         child.wait().unwrap();
-        let mut errors = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut errors)
-            .unwrap();
+        let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(

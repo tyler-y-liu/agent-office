@@ -4454,7 +4454,7 @@ trap 'rm -f "ROOT/running.$$"' EXIT
         std::fs::create_dir(root.join("bin")).unwrap();
         let start = root.join("bin/start");
         write_script(&start, &stand_in(&root, "bin/start", START));
-        let out = Command::new(&start).arg("1").output().unwrap();
+        let out = crate::atomic::tests::output(Command::new(&start).arg("1"));
         let pid: i32 = String::from_utf8(out.stdout)
             .unwrap()
             .trim()
@@ -4518,7 +4518,8 @@ trap 'rm -f "ROOT/running.$$"' EXIT
             let dir = room.dir.clone();
             let start = Instant::now();
             drop(room);
-            assert!(start.elapsed() < Duration::from_secs(10));
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(10), "{i}: {took:?}");
             assert!(!dir.exists(), "{i}");
         }
     }
@@ -5257,20 +5258,19 @@ echo $!
             let job = json!({"sessionId":SID,"state":"done","inFlight":flight});
             building.write(&format!("claude/jobs/{SHORT}/state.json"), &job.to_string());
             // Not this test's child: ended, it has to be gone.
-            let out = Command::new(building.root.join("bin/start"))
-                .arg("1")
-                .output();
-            let pid = String::from_utf8(out.unwrap().stdout).unwrap();
+            let mut start = Command::new(building.root.join("bin/start"));
+            let out = crate::atomic::tests::output(start.arg("1"));
+            let pid = String::from_utf8(out.stdout).unwrap();
             building.write("pid", pid.trim());
             building.session(&format!(
                 r#","status":"busy","state":"working","pid":{}"#,
                 pid.trim()
             ));
-            let out = Command::new(building.root.join("program"))
-                .args(["say", "--task", "1", "--queue", "--op-id", OP, "--"])
-                .arg(&building.text)
-                .output()
-                .unwrap();
+            let out = crate::atomic::tests::output(
+                Command::new(building.root.join("program"))
+                    .args(["say", "--task", "1", "--queue", "--op-id", OP, "--"])
+                    .arg(&building.text),
+            );
             let said = String::from_utf8(out.stdout).unwrap();
             let receipt: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
             assert_eq!(receipt["queued"], true, "{receipt}");

@@ -1306,7 +1306,8 @@ mod tests {
             Err(RunError::TimedOut { stdout, .. }) => assert_eq!(stdout, "said\n"),
             other => panic!("{other:?}"),
         }
-        assert!(start.elapsed() < Duration::from_secs(15));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(15), "{took:?}");
         // Outlives the test's patience, so waiting for it would show.
         let start = Instant::now();
         let length = format!("30.{}", std::process::id());
@@ -1317,7 +1318,8 @@ mod tests {
             Duration::from_secs(20),
         )
         .unwrap();
-        assert!(start.elapsed() < Duration::from_secs(15));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(15), "{took:?}");
         let daemon: i32 = left.stdout.trim().parse().unwrap();
         assert!(daemon > 1);
         let marker = pixtuoid_core::source::pid_start_marker;

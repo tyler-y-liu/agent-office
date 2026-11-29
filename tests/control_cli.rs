@@ -10,18 +10,18 @@
 //! this file started and still holds are killed.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 mod common;
-use common::write_exe;
+use common::{Started, write_exe};
 
 const SID: &str = "1a2b3c4d-5e6f-4a1b-8c2d-0123456789ab";
 const SHORT: &str = "1a2b3c4d";
@@ -188,11 +188,20 @@ fn op_id() -> String {
     format!("{:08x}-0000-4000-8000-{n:012x}", std::process::id())
 }
 
+/// As `Command::output`, without waiting for anybody else's copy of a pipe.
+fn output(command: &mut Command) -> Output {
+    let mut child = common::start(command.stdin(Stdio::null()), &std::env::temp_dir());
+    let status = child.wait().unwrap();
+    let [stdout, stderr] = child.read();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 fn ps(pid: i32, column: &str) -> String {
-    let out = Command::new("/bin/ps")
-        .args(["-ww", "-o", column, "-p", &pid.to_string()])
-        .output()
-        .unwrap();
+    let out = output(Command::new("/bin/ps").args(["-ww", "-o", column, "-p", &pid.to_string()]));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -321,15 +330,13 @@ impl Office {
     /// made here and removed to end it.
     fn orphan(&self, script: &str, life: &str) -> i32 {
         std::fs::write(self.path("stub/lives").join(life), "").unwrap();
-        let out = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("{script} < /dev/null > /dev/null 2>&1 & echo $!"),
-            ])
-            .env("STUB", self.path("stub"))
-            .env("LIFE", self.path("stub/lives").join(life))
-            .output()
-            .unwrap();
+        let script = format!("{script} < /dev/null > /dev/null 2>&1 & echo $!");
+        let out = output(
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("STUB", self.path("stub"))
+                .env("LIFE", self.path("stub/lives").join(life)),
+        );
         let pid = String::from_utf8(out.stdout)
             .unwrap()
             .trim()
@@ -390,14 +397,16 @@ impl Office {
             .env("STUB", self.path("stub"))
             .env("STUB_SID", SID)
             .env("STUB_SHORT", SHORT)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
         command
     }
 
-    fn spawn(&self, args: &[&str]) -> Child {
-        self.command(args).spawn().unwrap()
+    fn spawn(&self, args: &[&str]) -> Started {
+        self.start(&mut self.command(args))
+    }
+
+    fn start(&self, command: &mut Command) -> Started {
+        common::start(command, &self.root)
     }
 
     /// Run a control command and return its one line, checked against the
@@ -486,7 +495,8 @@ impl Office {
     fn wait_for(&self, what: &str) {
         let start = Instant::now();
         while !self.path(what).exists() {
-            assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(20), "no {what} in {took:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -540,7 +550,7 @@ impl Drop for Office {
     }
 }
 
-fn answer(mut child: Child, args: &[&str]) -> Value {
+fn answer(mut child: Started, args: &[&str]) -> Value {
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -553,19 +563,7 @@ fn answer(mut child: Child, args: &[&str]) -> Value {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let [stdout, stderr] = child.read().map(|text| String::from_utf8(text).unwrap());
     assert_eq!(stdout.lines().count(), 1, "{args:?}: {stdout}{stderr}");
     let line: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(status.success(), line["ok"] == true, "{line}");
@@ -618,6 +616,45 @@ fn launched(agent: &str) -> Value {
 fn code(line: &Value) -> (&str, &str) {
     let word = |key: &str| line[key].as_str().unwrap_or("");
     (word("code"), word("retry"))
+}
+
+// ── how these tests read an answer ──
+
+/// A process a command leaves behind can hold its output open, and so can one
+/// of another test that was started at the same moment. Waited for, it counts
+/// as the command's own time, which then fails a limit that was kept.
+#[test]
+fn what_outlives_a_command_never_holds_its_answer() {
+    let office = Office::new("outlives");
+    let said =
+        r#"{"ok":false,"op":"op","op_id":null,"code":"x","retry":"x","final":null,"error":"坏了"}"#;
+    let script =
+        format!("sleep 3 & echo $! > \"$STUB/left\"; echo '{said}'; echo 坏了 >&2; exit 1");
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", &script])
+        .env("STUB", office.path("stub"));
+    let start = Instant::now();
+    let line = answer(office.start(&mut command), &["-c"]);
+    let took = start.elapsed();
+    assert_eq!(line["error"], "坏了", "all of both outputs: {line}");
+    let left: i32 = office.read("stub/left").trim().parse().unwrap();
+    assert!(alive(left), "it waited for what was left: {took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// The other way round: a slow command has to look slow, or no limit on its
+/// time would mean anything.
+#[test]
+fn all_the_time_a_command_takes_is_counted() {
+    let office = Office::new("counted");
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", r#"sleep 3; echo '{"ok":true,"op":"op"}'"#]);
+    let start = Instant::now();
+    let line = answer(office.start(&mut command), &["-c"]);
+    let took = start.elapsed();
+    assert_eq!(line["ok"], true, "{line}");
+    assert!(took >= Duration::from_secs(3), "{took:?}");
 }
 
 // ── Claude: the same session, once ───────────────────────────────────────
@@ -910,10 +947,10 @@ fn a_reply_never_stops_a_session_that_may_be_at_work() {
     // Woken five seconds ago, it has not listed yet what came back with it.
     let mut woken = human(60, "好");
     let date = |back: &str| {
-        let out = Command::new("/bin/sh")
-            .args(["-c", &format!("date -u -v-{back}S +%FT%T.000Z 2>/dev/null || date -u -d '-{back} seconds' +%FT%T.000Z")])
-            .output()
-            .unwrap();
+        let script = format!(
+            "date -u -v-{back}S +%FT%T.000Z 2>/dev/null || date -u -d '-{back} seconds' +%FT%T.000Z"
+        );
+        let out = output(Command::new("/bin/sh").args(["-c", &script]));
         Value::from(String::from_utf8(out.stdout).unwrap().trim())
     };
     woken["timestamp"] = date("5");
@@ -1396,7 +1433,8 @@ fn a_session_without_a_process_is_watched_until_it_cannot_come_back() {
                     (&true.into(), &false.into()),
                     "{line}"
                 );
-                assert!(took < Duration::from_secs(10) && calls.is_empty());
+                assert!(took < Duration::from_secs(10), "{took:?}: {calls:?}");
+                assert!(calls.is_empty(), "{took:?}: {calls:?}");
             });
         }
     });
@@ -1460,7 +1498,7 @@ fn an_answer_the_next_morning_reaches_the_session_that_asked() {
         let office = Office::new(name);
         std::fs::remove_file(office.path("stub/rows").join(SHORT)).unwrap();
         std::fs::remove_file(office.path("state/dispatched.jsonl")).unwrap();
-        let connected = office.command(&["connect"]).output().unwrap();
+        let connected = output(&mut office.command(&["connect"]));
         assert!(connected.status.success());
         // It sends out a subagent, asks, and ends its turn.
         office.stub(
@@ -1473,7 +1511,7 @@ fn an_answer_the_next_morning_reaches_the_session_that_asked() {
             "dispatch", "--submit", "--op-id", &op_id(), "--role", "backend",
             "--agent", "claude", "--dir", &dir, "--", "写接口",
         ];
-        let out = office.command(&args).output().unwrap();
+        let out = output(&mut office.command(&args));
         let line: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             (&line["ok"], &line["session_id"], &line["task"]),
@@ -2435,7 +2473,7 @@ fn a_queued_message_waits_until_the_last_reply_has_been_told() {
         if let Some(told) = told {
             command.env("AGENT_OFFICE_TOLD", told);
         }
-        answer(command.spawn().unwrap(), &args)
+        answer(office.start(&mut command), &args)
     };
     let waits = |office: &Office, id: &str, told: &str, why: &str| {
         let line = deliver(office, id, Some(told));
@@ -2886,10 +2924,7 @@ fn a_session_that_may_be_a_relative_is_waited_for_but_never_named() {
 
 /// A message sent just now.
 fn human_now() -> Value {
-    let out = Command::new("/bin/date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%S.000Z"])
-        .output()
-        .unwrap();
+    let out = output(Command::new("/bin/date").args(["-u", "+%Y-%m-%dT%H:%M:%S.000Z"]));
     let mut line = human(60, "做");
     line["timestamp"] = String::from_utf8(out.stdout).unwrap().trim().into();
     line
@@ -3412,7 +3447,7 @@ fn operations_at_once_run_one_after_the_other_and_each_only_once() {
     let office = Office::new("once");
     let id = op_id();
     let args = ["say", "--task", "17", "--op-id", &id, "--", "一次"];
-    let children: Vec<Child> = (0..6).map(|_| office.spawn(&args)).collect();
+    let children: Vec<Started> = (0..6).map(|_| office.spawn(&args)).collect();
     let lines: Vec<Value> = children.into_iter().map(|c| answer(c, &args)).collect();
     assert_eq!(office.wakes().len(), 1, "{lines:?}");
     for line in &lines {
@@ -3438,7 +3473,7 @@ fn operations_at_once_run_one_after_the_other_and_each_only_once() {
         &["stop", "--task", "17"],
         &["say", "--task", SID, "--", "三"],
     ];
-    let children: Vec<Child> = all.iter().map(|args| office.spawn(args)).collect();
+    let children: Vec<Started> = all.iter().map(|args| office.spawn(args)).collect();
     let mut sent = 0;
     for (child, args) in children.into_iter().zip(all) {
         let line = answer(child, args);
@@ -3832,10 +3867,7 @@ fn sending_a_queued_message_is_a_say_that_takes_nothing_else() {
         assert_eq!(code(&line), ("bad_request", "never"), "{args:?}: {line}");
     }
     // As a command it is unknown, and an unknown one opens nothing.
-    let out = office
-        .command(&["deliver", "--op-id", &id])
-        .output()
-        .unwrap();
+    let out = output(&mut office.command(&["deliver", "--op-id", &id]));
     assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0));
     office.untouched("sent by a malformed request");
     assert_eq!(office.state(&id), "queued");
@@ -3892,7 +3924,7 @@ fn only_a_passing_obstacle_queues_a_message() {
     std::fs::rename(office.path("repo"), office.path("moved")).unwrap();
     let args = ["say", "--task", "17", "--queue", "--", "x"];
     let mut command = office.command(&args);
-    let child = command.current_dir(&office.root).spawn().unwrap();
+    let child = office.start(command.current_dir(&office.root));
     assert_eq!(answer(child, &args)["code"], "bad_request");
     office.untouched("queueing touched a session");
 }
@@ -4233,7 +4265,7 @@ impl Cursor {
         write_exe(&office.path("bin/cursor-agent"), CURSOR);
         office.stub("on_run", on_run);
         std::fs::remove_file(office.path("state/dispatched.jsonl")).unwrap();
-        let connected = office.command(&["connect", "cursor"]).output().unwrap();
+        let connected = output(&mut office.command(&["connect", "cursor"]));
         assert!(connected.status.success());
         let dir = office.path("repo").display().to_string();
         #[rustfmt::skip]
@@ -4241,7 +4273,7 @@ impl Cursor {
             "dispatch", "--submit", "--op-id", &op_id(), "--role", "backend",
             "--agent", "cursor", "--dir", &dir, "--", "写接口",
         ];
-        let out = office.command(&args).output().unwrap();
+        let out = output(&mut office.command(&args));
         let line: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(line["ok"], true, "{line}");
         let sid = line["session_id"].as_str().unwrap().to_owned();
@@ -4387,7 +4419,8 @@ fn a_cursor_process_that_is_not_proven_gets_no_signal() {
             .lines()
             .any(|l| l == pid.to_string())
         {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(10), "{took:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
         pid

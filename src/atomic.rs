@@ -57,6 +57,34 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// As `Command::output`, with files for pipes. On macOS a pipe made while
+    /// another thread starts a process can be inherited by that one too, and
+    /// a stand-in of another test then keeps it open for up to a minute.
+    pub(crate) fn output(command: &mut std::process::Command) -> std::process::Output {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let file = || {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("ao-out-{}-{n}", std::process::id()));
+            let write = std::fs::File::create_new(&path).unwrap();
+            let read = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (write, read)
+        };
+        let ((out, mut stdout), (err, mut stderr)) = (file(), file());
+        let command = command.stdin(std::process::Stdio::null());
+        let status = command.stdout(out).stderr(err).status().unwrap();
+        let mut output = std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        stdout.read_to_end(&mut output.stdout).unwrap();
+        stderr.read_to_end(&mut output.stderr).unwrap();
+        output
+    }
+
     pub(crate) fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }

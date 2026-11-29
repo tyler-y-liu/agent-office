@@ -1909,16 +1909,16 @@ mod tests {
 
     /// Run `test` again in a process whose every path is in `dir`.
     fn run_apart(test: &str, dir: &Path) {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("store::tests::{test}")])
-            .env_clear()
-            .env(APART, dir)
-            .env("HOME", dir.join("home"))
-            .env("TMPDIR", dir)
-            .env("AGENT_OFFICE_SOCKET", dir.join("office/s.sock"))
-            .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
-            .output()
-            .unwrap();
+        let out = crate::atomic::tests::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("store::tests::{test}")])
+                .env_clear()
+                .env(APART, dir)
+                .env("HOME", dir.join("home"))
+                .env("TMPDIR", dir)
+                .env("AGENT_OFFICE_SOCKET", dir.join("office/s.sock"))
+                .env("CLAUDE_CONFIG_DIR", dir.join("claude")),
+        );
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
