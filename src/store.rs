@@ -1864,16 +1864,8 @@ mod tests {
     /// it. Run apart: where the transcripts are is the whole process's.
     #[test]
     fn a_task_whose_transcript_is_in_doubt_is_kept() {
-        const APART: &str = "AO_STORE_TEST_APART";
-        if let Some(dir) = std::env::var_os(APART) {
-            let dir = Path::new(&dir);
-            // Nothing here may be anybody's real one.
-            let projects = crate::tasks::projects_root().unwrap();
-            for place in [projects, Store::from_env().dir, state_dir()] {
-                assert!(place.starts_with(dir), "{}", place.display());
-            }
-            assert!(Store::from_env().legacy.is_none());
-            let store = Store::at(dir);
+        if let Some(dir) = apart() {
+            let store = Store::at(&dir);
             store.compact(now() + 400 * DAY).unwrap();
             let left = numbered(&store);
             assert_eq!(left, pairs(&[("doubt", 1), ("last", 4)]));
@@ -1897,22 +1889,99 @@ mod tests {
             std::fs::create_dir_all(&project).unwrap();
             std::fs::write(project.join(format!("{sid}.jsonl")), text).unwrap();
         }
+        run_apart("a_task_whose_transcript_is_in_doubt_is_kept", &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const APART: &str = "AO_STORE_TEST_APART";
+
+    /// The folder of a test that runs apart, in the process that does.
+    fn apart() -> Option<PathBuf> {
+        let dir = PathBuf::from(std::env::var_os(APART)?);
+        // Nothing here may be anybody's real one.
+        let projects = crate::tasks::projects_root().unwrap();
+        for place in [projects, Store::from_env().dir, state_dir()] {
+            assert!(place.starts_with(&dir), "{}", place.display());
+        }
+        assert!(Store::from_env().legacy.is_none());
+        Some(dir)
+    }
+
+    /// Run `test` again in a process whose every path is in `dir`.
+    fn run_apart(test: &str, dir: &Path) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "store::tests::a_task_whose_transcript_is_in_doubt_is_kept",
-            ])
+            .args(["--exact", &format!("store::tests::{test}")])
             .env_clear()
-            .env(APART, &dir)
+            .env(APART, dir)
             .env("HOME", dir.join("home"))
-            .env("TMPDIR", &dir)
+            .env("TMPDIR", dir)
             .env("AGENT_OFFICE_SOCKET", dir.join("office/s.sock"))
-            .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && said.contains("1 passed"), "{said}");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each of these was dispatched, and its file names who did that. Filed
+    /// as a copy of that session, a task is hidden from the list for good.
+    /// Run apart: it goes by real files, as the first start after an update.
+    #[test]
+    fn a_task_launched_by_a_session_is_not_moved_as_its_copy() {
+        if let Some(dir) = apart() {
+            let store = upgrading(&dir);
+            store.migrate().unwrap();
+            let rows = store.ledger().unwrap();
+            let filed: Vec<_> = rows
+                .iter()
+                .map(|r| (&*r.session_id, r.copy_of.as_deref(), r.lineage.join(" ")))
+                .collect();
+            let want = |sid, copy_of, from: &str| (sid, copy_of, from.to_owned());
+            assert_eq!(
+                filed,
+                [
+                    want("launched", None, ""),
+                    want("forked", Some("source"), "root source"),
+                    want("mixed", Some("source"), "source"),
+                    want("reply", Some("source"), "source"),
+                    want("no-role", Some(UNKNOWN_SOURCE), ""),
+                    want("new-word", None, ""),
+                ]
+            );
+            return;
+        }
+        let root = scratch("launched");
+        let store = upgrading(&root);
+        let project = root.join("claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let (launch, fork) = (("launch", "parent"), ("fork", "source"));
+        let tasks: [(&str, &str, &[(&str, &str)]); 6] = [
+            ("launched", "qa", &[launch]),
+            ("forked", "qa", &[("fork", "root"), fork]),
+            ("mixed", "qa", &[launch, fork, launch]),
+            ("reply", "", &[fork]),
+            ("no-role", "", &[launch]),
+            ("new-word", "qa", &[("branch", "source")]),
+        ];
+        for (sid, role, from) in tasks {
+            let ledger = store.legacy.as_ref().unwrap().join("dispatched.jsonl");
+            append(&ledger, &old_line(sid, "claude", role));
+            let from: Vec<_> = from
+                .iter()
+                .map(
+                    |(via, id)| serde_json::json!({"type":"claude_code_session","id":id,"via":via}),
+                )
+                .collect();
+            let record = serde_json::json!({"type":"derived-from","v":1,"sessionId":sid,
+                "sessions":from});
+            let file = project.join(format!("{sid}.jsonl"));
+            append(&file, &format!("{record}\n{{\"type\":\"user\"}}\n"));
+        }
+        run_apart(
+            "a_task_launched_by_a_session_is_not_moved_as_its_copy",
+            &root,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// One line as the released CLI writes it: five fields, no number.

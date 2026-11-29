@@ -1240,7 +1240,8 @@ fn a_busy_sibling_is_named_and_neither_session_is_touched() {
     let found = "d0d0d0d0-5e6f-4a1b-8c2d-0123456789ab";
     office.transcript(
         found,
-        &[json!({"type":"derived-from","sessionId":found,"sessions":[{"id":SID}]})],
+        &[json!({"type":"derived-from","sessionId":found,
+            "sessions":[{"id":SID,"via":"fork"}]})],
     );
     busy(found, json!({}));
     let line = office.do_it("say");
@@ -2592,10 +2593,64 @@ fn a_relative_that_starts_work_during_the_stop_is_seen_before_the_wake() {
     }
 }
 
-/// Where a session came from, as one of its own files says it.
+/// The sessions one was copied from, as one of its own files says it.
 fn from(sid: &str, sources: &[&str]) -> Value {
-    let sources: Vec<Value> = sources.iter().map(|id| json!({"id":id})).collect();
-    json!({"type":"derived-from","sessionId":sid,"sessions":sources})
+    let forks: Vec<_> = sources.iter().map(|id| ("fork", *id)).collect();
+    came(sid, &forks)
+}
+
+/// The same with how it came from each.
+fn came(sid: &str, sources: &[(&str, &str)]) -> Value {
+    let sources: Vec<Value> = sources
+        .iter()
+        .map(|(via, id)| json!({"type":"claude_code_session","id":id,"via":via}))
+        .collect();
+    json!({"type":"derived-from","v":1,"sessionId":sid,"sessions":sources})
+}
+
+/// The owner dispatches from a Claude session, which is busy then, and often
+/// several tasks at once. Taken for copies, none could be answered until all
+/// the others were idle. Neither is what a session was before a `/clear`.
+#[test]
+fn who_launched_a_session_never_holds_its_reply_back() {
+    let launch = |id| ("launch", id);
+    for (name, mine, theirs) in [
+        ("parent", vec![launch(FOUND)], vec![]),
+        ("child", vec![], vec![launch(SID)]),
+        ("siblings", vec![launch(ROOT)], vec![launch(ROOT)]),
+        ("cleared", vec![("clear", FOUND)], vec![("clear", SID)]),
+        ("kept", vec![("compact", SID)], vec![("resume", FOUND)]),
+        // Each is a copy, of other sessions, from the same launcher.
+        (
+            "copies",
+            vec![launch(ROOT), ("fork", "a"), launch(ROOT)],
+            vec![launch(ROOT), ("fork", "b"), launch(ROOT)],
+        ),
+    ] {
+        let office = Office::new(&format!("via-{name}"));
+        if !mine.is_empty() {
+            office.append(SID, &[came(SID, &mine)]);
+        }
+        let mut lines = vec![says("在做")];
+        if !theirs.is_empty() {
+            lines.push(came(FOUND, &theirs));
+        }
+        office.lines_in("a", FOUND, &lines);
+        office.other("busy");
+        let line = office.do_it("say");
+        assert_eq!(
+            (&line["ok"], &line["sent"]),
+            (&true.into(), &true.into()),
+            "{name}: {line}"
+        );
+        assert_eq!(office.wakes().len(), 1, "{name}");
+        assert_eq!(office.do_it("redirect")["ok"], true, "{name}");
+        assert_eq!(office.wakes().len(), 2, "{name}");
+        // Nothing was asked of the other one.
+        let stops = office.calls();
+        let other = stops.iter().any(|call| call.contains(COPY_SHORT));
+        assert!(!other, "{name}: {stops:?}");
+    }
 }
 
 /// A session of its own, busy on the Mac and in no ledger, so its files are
@@ -2663,7 +2718,9 @@ impl Office {
 fn a_relative_is_found_wherever_its_record_is() {
     let other = json!({"task":null,"session_id":FOUND,"title":""});
     let big = says(&"长".repeat(500_000));
-    let layouts: [(&str, Vec<(&str, Vec<Value>)>); 8] = [
+    let launched = ("launch", ROOT);
+    let mixed = [launched, ("fork", SID), launched];
+    let layouts: [(&str, Vec<(&str, Vec<Value>)>); 9] = [
         ("alone", vec![("a", vec![from(FOUND, &[SID])])]),
         (
             "apart",
@@ -2694,6 +2751,8 @@ fn a_relative_is_found_wherever_its_record_is() {
             "grown",
             vec![("a", vec![from(FOUND, &[ROOT]), from(FOUND, &[ROOT, SID])])],
         ),
+        // Launched by one session, as a copy of another.
+        ("mixed", vec![("a", vec![came(FOUND, &mixed)])]),
         // Naming itself too does not hide whose relative it is.
         ("self", vec![("a", vec![from(FOUND, &[SID, FOUND])])]),
         // The far one, only in a file without a conversation.
@@ -2747,10 +2806,19 @@ fn a_session_that_may_be_a_relative_is_waited_for_but_never_named() {
         all.push_str(text);
         std::fs::write(path, all).unwrap();
     };
+    // It names this very session, and not in a word known for a copy, so it
+    // is no proof of one and no proof of none.
+    let mut no_via = from(FOUND, &[SID]);
+    let entry = no_via["sessions"][0].as_object_mut().unwrap();
+    assert_eq!(entry.remove("via"), Some("fork".into()));
+    let no_via = format!("{no_via}\n");
+    let new_via = format!("{}\n", came(FOUND, &[("branch", SID)]));
     for (name, broken) in [
         ("half", "{\"type\":\"deri"),
         ("bad", "{\"type\":\"derived-from\",{\"type\":\"user\"}\n"),
         ("form", "{\"type\":\"derived-from\",\"sessionId\":1}\n"),
+        ("no-via", &*no_via),
+        ("new-via", &*new_via),
         ("unread", ""),
     ] {
         let (office, id) = Office::beside(&format!("may-{name}"));
@@ -3064,7 +3132,7 @@ fn a_session_off_the_list_gets_every_option_back_or_is_refused() {
 #[test]
 fn only_a_copy_this_command_started_is_stopped() {
     let derived = format!(
-        r#"printf '{{"type":"derived-from","sessionId":"{COPY}","sessions":[{{"id":"{ROOT}"}},{{"id":"%s"}}]}}\n' "$STUB_SID" > "$CLAUDE_CONFIG_DIR/projects/p/{COPY}.jsonl""#
+        r#"printf '{{"type":"derived-from","sessionId":"{COPY}","sessions":[{{"id":"{ROOT}","via":"fork"}},{{"id":"%s","via":"fork"}}]}}\n' "$STUB_SID" > "$CLAUDE_CONFIG_DIR/projects/p/{COPY}.jsonl""#
     );
     let copied = |text: &str| {
         format!(
@@ -3128,8 +3196,8 @@ fn only_a_copy_this_command_started_is_stopped() {
         // Its record ends with itself, after where it really came from.
         s.spawn(|| {
             let own = derived.replace(
-                r#"{{"id":"%s"}}"#.replace("{{", "{").replace("}}", "}").as_str(),
-                &format!(r#"{{"id":"%s"}},{{"id":"{COPY}"}}"#),
+                r#"{"id":"%s","via":"fork"}"#,
+                &format!(r#"{{"id":"%s","via":"fork"}},{{"id":"{COPY}","via":"fork"}}"#),
             );
             assert_ne!(own, derived);
             stopped(
@@ -3140,6 +3208,26 @@ fn only_a_copy_this_command_started_is_stopped() {
                 ),
             );
         });
+        // It holds this very message, and this session only launched it, or
+        // nothing known says what it is. It may be anybody's.
+        for (name, via) in [
+            ("k-launch", r#","via":"launch""#),
+            ("k-no-via", ""),
+            ("k-new-via", r#","via":"branch""#),
+        ] {
+            let (run, stop) = (&run, &stop);
+            let other = derived.replace(r#""%s","via":"fork""#, &format!("\"%s\"{via}"));
+            assert_ne!(other, derived);
+            let copied = copied("改一下").replace(&derived, &other);
+            s.spawn(move || {
+                let on_wake = format!("{copied}; echo failed >&2; exit 1");
+                let (line, stops, copies, office) = run(name, on_wake, stop);
+                assert_eq!(code(&line), ("wake_failed", "check"), "{name}: {line}");
+                assert_eq!((stops.len(), copies), (1, json!([])), "{name}: {line}");
+                let pid = office.read(&format!("stub/pid.{COPY_SHORT}"));
+                assert!(alive(pid.trim().parse().unwrap()), "{name} was stopped");
+            });
+        }
         // The command hangs, and the copy shows up after it was given up on.
         s.spawn(|| {
             stopped(

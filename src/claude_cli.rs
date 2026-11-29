@@ -325,13 +325,22 @@ fn said(line: &[u8], session_id: &str) -> Said {
     {
         return Said::Nothing;
     }
-    let ids = record.sessions.as_array().and_then(|all| {
-        let ids = all.iter().map(|s| s["id"].as_str().map(str::to_owned));
-        ids.collect::<Option<Vec<_>>>()
-    });
-    match ids {
-        Some(ids) if record.session_id.is_string() && !ids.is_empty() => Said::From(ids),
-        _ => Said::Unclear,
+    let all = record.sessions.as_array().filter(|all| !all.is_empty());
+    let Some(all) = all.filter(|_| record.session_id.is_string()) else {
+        return Said::Unclear;
+    };
+    let mut ids = Vec::new();
+    for s in all {
+        match (s["id"].as_str(), s["via"].as_str()) {
+            (Some(id), Some("fork")) => ids.push(id.to_owned()),
+            // Who started it, or what it was itself before: no copy's source.
+            (Some(_), Some("launch" | "clear" | "compact" | "resume")) => {}
+            _ => return Said::Unclear,
+        }
+    }
+    match ids.is_empty() {
+        true => Said::Nothing,
+        false => Said::From(ids),
     }
 }
 
@@ -840,10 +849,11 @@ mod tests {
         for broken in [
             "{\"type\":\"derived-from\",\"sessio\n",
             "{\"type\":\"user\",\"text\":\"derived-from\n",
-            "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"x\"}]}\n",
+            "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"x\",\"via\":\"fork\"}]}\n",
             "{\"type\":\"derived-from\",\"sessionId\":\"copy\"}\n",
             "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[]}\n",
-            "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[{\"id\":1}]}\n",
+            "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[{\"id\":1,\"via\":\"fork\"}]}\n",
+            "{\"type\":\"derived-from\",\"sessionId\":\"copy\",\"sessions\":[{\"id\":1,\"via\":\"launch\"}]}\n",
         ] {
             assert_eq!(got(&[broken]), said("", None, false), "{broken:?}");
             // What was found is certain, but there may be more.
@@ -853,6 +863,63 @@ mod tests {
         }
         let bad = lineage_in(Path::new("/"), "../copy", Instant::now());
         assert!(!bad.sure);
+    }
+
+    /// A session also records who launched it, and what it was before a
+    /// `/clear`, a compaction or a resume. Taken for copies, all that one
+    /// session dispatched could be answered only while it and every other of
+    /// them was idle. A word not known here may be another kind of copy.
+    #[test]
+    fn only_a_fork_makes_a_session_a_copy() {
+        let got = |records: &[&[(&str, &str)]]| {
+            let copy = Copied::new("via");
+            let record = |entries: &&[(&str, &str)]| {
+                // As JSON, so that a word can be missing or no word at all.
+                let entries: Vec<_> = entries
+                    .iter()
+                    .map(|(via, id)| match *via {
+                        "" => format!(r#"{{"type":"claude_code_session","id":"{id}"}}"#),
+                        via => format!(
+                            r#"{{"type":"claude_code_session","id":"{id}","via":{via},"started":"x"}}"#
+                        ),
+                    })
+                    .collect();
+                format!(
+                    "{{\"type\":\"derived-from\",\"v\":1,\"sessionId\":\"copy\",\"sessions\":[{}]}}\n",
+                    entries.join(",")
+                )
+            };
+            let text: String = records.iter().map(record).collect();
+            copy.write("p", TALK.to_owned() + &text);
+            copy.says()
+        };
+        let fork = r#""fork""#;
+        let none = said("", None, true);
+        let found = said("source", Some("source"), true);
+        for other in [r#""launch""#, r#""clear""#, r#""compact""#, r#""resume""#] {
+            assert_eq!(got(&[&[(other, "x")]]), none, "{other}");
+            assert_eq!(got(&[&[(other, "copy")]]), none, "{other}");
+            // The way real ones are mixed, and in records of their own.
+            let mixed = [(other, "x"), (fork, "source"), (other, "x")];
+            assert_eq!(got(&[&mixed]), found, "{other}");
+            assert_eq!(got(&[&[(other, "x")], &[(fork, "source")]]), found);
+            let grown = [(fork, "source"), (other, "copy")];
+            assert_eq!(got(&[&[(fork, "source")], &grown]), found, "{other}");
+        }
+        // The nearest one is last, as each source's own record confirms.
+        let chain = [(fork, "root"), (fork, "source")];
+        assert_eq!(got(&[&chain]), said("root source", Some("source"), true));
+
+        for unknown in ["", "null", "7", r#""""#, r#""Fork""#, r#""branch""#, "{}"] {
+            let doubt = (unknown, "x");
+            assert_eq!(got(&[&[doubt]]), said("", None, false), "{unknown:?}");
+            assert_eq!(got(&[&[doubt, (fork, "source")]]).1, None, "{unknown:?}");
+            assert!(!got(&[&[(fork, "source"), doubt]]).2, "{unknown:?}");
+            assert!(!got(&[&[(r#""launch""#, "x"), doubt]]).2, "{unknown:?}");
+            // What another record proves is certain all the same.
+            let both = got(&[&[doubt], &[(fork, "source")]]);
+            assert_eq!(both, said("source", None, false), "{unknown:?}");
+        }
     }
 
     /// A record can name the session it is in. Taken for its source, that
