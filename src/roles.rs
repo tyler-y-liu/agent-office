@@ -2368,6 +2368,66 @@ mod tests {
         }
     }
 
+    /// A PM with no cap ran one task for 15 hours: each retest found
+    /// something new, so a cap per item never tripped, and the only cap sat
+    /// in the checklist, which a desktop or Cursor session never gets. A PM
+    /// waiting on subagents has no turn to look at the clock in, so the
+    /// reminder is as much the rule as the 2 hours.
+    #[test]
+    fn the_pm_card_caps_rework_and_time_on_every_host() {
+        for lang in LANGS {
+            with(lang, || {
+                let rules = match lang {
+                    Lang::Zh => [
+                        "整个任务最多返工两轮，换了新问题也算",
+                        "原有问题默认列为后续",
+                        "再跑一次全量",
+                        "派活时写明这些限制",
+                        "设提醒：每 20 分钟查进展",
+                        "满 2 小时就停",
+                        "逾时停掉",
+                        "等需求方同意再继续",
+                        "上限优先于",
+                    ],
+                    Lang::En => [
+                        "at most two rework rounds, new problems included",
+                        "already there become follow-ups by default",
+                        "runs the full suite once",
+                        "Put these limits in every brief",
+                        "set reminders with a timer tool or background command: check progress every 20 minutes",
+                        "at 2 hours, stop",
+                        "then stop them",
+                        "continue only once the requester agrees",
+                        "These limits override",
+                    ],
+                };
+                for text in [card(Role::Pm).to_owned(), cursor_card(Role::Pm)] {
+                    for rule in rules {
+                        assert!(
+                            text.contains(rule),
+                            "{lang:?} PM card lost {rule:?}:\n{text}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Cursor takes a 10,000 byte link and a Chinese character is nine of
+    /// them: a PM card that keeps growing would refuse ordinary tasks.
+    #[test]
+    fn the_pm_card_leaves_room_for_a_task_in_a_cursor_link() {
+        let dir = Path::new("/Users/someone/code/personal/some-project");
+        for lang in LANGS {
+            with(lang, || {
+                let prompt = cursor_app_prompt(Role::Pm, &"长".repeat(200), dir);
+                if let Err(why) = cursor_app_link(&prompt) {
+                    panic!("{lang:?}: {why}");
+                }
+            });
+        }
+    }
+
     /// The PM's job is to hand work to the others: without the Agent tool
     /// it could only plan. A `tools:` list that forgot it would cut that off.
     #[test]
