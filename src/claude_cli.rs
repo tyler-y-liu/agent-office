@@ -190,6 +190,56 @@ impl Pipe {
     }
 }
 
+/// Part of what `claude stop` says when it cannot reach the daemon. The daemon
+/// exits with the last session, and `claude stop` does not start it.
+pub const NO_DAEMON: &str = "background service may be restarting";
+
+/// Whether a daemon that starts now has no session to bring back. It goes by
+/// this file alone, not by what `claude agents` lists, and leaves it empty
+/// when it exits by itself. After a crash of its own, or of the machine, it
+/// does not. What cannot be read is not empty.
+pub fn nothing_to_bring_back() -> bool {
+    let roster = || {
+        let path = crate::tasks::claude_dir()?.join("daemon/roster.json");
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).ok()?).ok()
+    };
+    roster().is_some_and(|r| r["workers"].as_object().is_some_and(|w| w.is_empty()))
+}
+
+/// Start the daemon with the arguments `claude` itself uses when it needs one.
+/// Started so, it leaves one that already runs alone, and exits once it is not
+/// used.
+pub fn start_daemon(bin: &Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = Command::new(bin);
+    // It may serve other sessions later. They must not get the identity and
+    // the credentials of a session that this was run from, and the directory
+    // it was run in may be gone by then.
+    if std::env::var_os("CLAUDECODE").is_some() {
+        for (name, _) in std::env::vars_os() {
+            let key = name.to_string_lossy();
+            let session = key.starts_with("CLAUDE") || key.starts_with("ANTHROPIC_");
+            if session && key != "CLAUDE_CONFIG_DIR" {
+                cmd.env_remove(&name);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| Path::new(h).is_dir()) {
+        cmd.current_dir(home);
+    }
+    let mut child = cmd
+        .args(["daemon", "run", "--origin", "transient"])
+        .env_remove(crate::control::TOLD)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // It outlives this command, and a signal to this one is not for it.
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Every session `claude` knows. A failed or unreadable answer is an error,
 /// never an empty list: that would say a running session is gone.
 pub fn list(bin: &Path, timeout: Duration) -> Result<Vec<Session>, String> {

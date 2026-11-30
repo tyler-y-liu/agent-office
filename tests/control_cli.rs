@@ -103,6 +103,11 @@ stop)
     down "$2" "$STUB_SID" done
     exit 0
     ;;
+daemon)
+    echo "$*" >> "$STUB/calls"
+    [ -f "$STUB/on_daemon" ] && . "$STUB/on_daemon"
+    exit 9
+    ;;
 --bg)
     old=$(cat "$STUB/pid.$STUB_SHORT" 2> /dev/null)
     alive=
@@ -1487,6 +1492,212 @@ impl Office {
         );
         office
     }
+}
+
+/// What `claude stop` does for as long as no daemon runs (seen on 2.1.332):
+/// the daemon exits with its last session, and only other commands start it.
+const NEEDS_DAEMON: &str = r#"if [ ! -f "$STUB/daemon" ]; then
+    echo "couldn't confirm $2 was stopped — the background service may be restarting. Try again in a moment." >&2
+    exit 1
+fi
+row "$2" "$STUB_SID" '' stopped ''
+echo "stopped $2"
+exit 0"#;
+const START_DAEMON: &str = "daemon run --origin transient";
+
+impl Office {
+    /// Its sessions are gone, and so is the daemon. `workers` are the ones it
+    /// would bring back.
+    fn without_daemon(&self, workers: &str) {
+        self.stub("on_stop", NEEDS_DAEMON);
+        self.stub("on_daemon", "touch \"$STUB/daemon\"; exit 0");
+        let roster = format!(r#"{{"proto":1,"supervisorPid":1,"workers":{workers}}}"#);
+        std::fs::create_dir_all(self.path("claude/daemon")).unwrap();
+        std::fs::write(self.path("claude/daemon/roster.json"), roster).unwrap();
+    }
+}
+
+/// When the last session leaves, so does the daemon, and that is how most
+/// sessions are found in the morning. Without it they could be neither
+/// archived nor answered, however often it was tried.
+#[test]
+fn a_session_that_left_with_the_daemon_can_still_be_stopped_and_answered() {
+    let check = |office: &Office, line: &Value, name: &str, wakes: usize| {
+        assert_eq!(line["ok"], true, "{name}: {line}");
+        let calls = office.calls();
+        let stop = format!("stop {SHORT}");
+        assert_eq!(calls[0], stop, "{name}: {calls:?}");
+        let started = calls.iter().filter(|c| *c == START_DAEMON).count();
+        assert_eq!(started, 1, "{name}: {calls:?}");
+        let last_stop = calls.iter().rposition(|c| *c == stop).unwrap();
+        let start = calls.iter().position(|c| c == START_DAEMON).unwrap();
+        assert!(last_stop > start, "{name}: {calls:?}");
+        // Only once it was down, and not one more time.
+        let woken = calls.iter().filter(|c| c.starts_with("wake")).count();
+        assert_eq!(woken, wakes, "{name}: {calls:?}");
+        assert!(wakes == 0 || calls.last().unwrap() == "wake", "{calls:?}");
+        assert_eq!(office.wakes().len(), wakes, "{name}");
+    };
+    std::thread::scope(|s| {
+        for (cmd, wakes) in [("stop", 0), ("finish", 0), ("redirect", 1), ("say", 1)] {
+            let check = &check;
+            s.spawn(move || {
+                let office = Office::left_asking(&format!("nd-{cmd}"));
+                office.without_daemon("{}");
+                office.stub("on_daemon", "sleep 0.5; touch \"$STUB/daemon\"; exit 0");
+                let line = office.do_it(cmd);
+                check(&office, &line, cmd, wakes);
+                if cmd == "finish" {
+                    assert_eq!(line["final"]["archived"], true, "{line}");
+                }
+            });
+        }
+        s.spawn(|| {
+            let office = Office::left_asking("nd-queued");
+            office.without_daemon("{}");
+            office.live("busy", "working");
+            let id = office.queue("蓝");
+            office.down("blocked");
+            let line = office.ask(&["say", "--deliver", "--op-id", &id]);
+            check(&office, &line, "queued", 1);
+        });
+        // While it starts, a stop can fail in other words, and a look can fail.
+        s.spawn(|| {
+            let office = Office::left_asking("nd-slow");
+            office.without_daemon("{}");
+            office.stub(
+                "on_stop",
+                &format!(
+                    "if [ -f \"$STUB/daemon\" ] && [ ! -f \"$STUB/adopted\" ]; then
+                        touch \"$STUB/adopted\" \"$STUB/blind\"
+                        echo 'starting (adoption in progress)' >&2
+                        exit 1
+                    fi
+                    {NEEDS_DAEMON}"
+                ),
+            );
+            office.stub(
+                "on_agents",
+                "if [ -f \"$STUB/blind\" ]; then rm \"$STUB/blind\"; exit 1; fi",
+            );
+            let line = office.do_it("finish");
+            check(&office, &line, "slow", 0);
+            assert!(office.path("stub/adopted").exists());
+            assert!(!office.path("stub/blind").exists());
+        });
+        // Run from a session, as an agent does. What is that session's own must
+        // not reach the sessions the daemon serves, nor may its directory.
+        s.spawn(|| {
+            let office = Office::left_asking("nd-env");
+            office.without_daemon("{}");
+            office.stub(
+                "on_daemon",
+                "{ pwd -P; /usr/bin/env; } > \"$STUB/daemon.env\"; touch \"$STUB/daemon\"; exit 0",
+            );
+            let mut command = office.command(&["finish", "--task", "17"]);
+            command
+                .env("CLAUDECODE", "1")
+                .env("CLAUDE_CODE_SESSION_ID", "someone")
+                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+            let line = answer(office.start(&mut command), &["finish"]);
+            check(&office, &line, "env", 0);
+            let seen = office.read("stub/daemon.env");
+            let home = office.path("home").canonicalize().unwrap();
+            assert_eq!(seen.lines().next(), home.to_str(), "{seen}");
+            for gone in ["CLAUDECODE=", "CLAUDE_CODE_SESSION_ID=", "ANTHROPIC_"] {
+                assert!(!seen.contains(gone), "{gone}: {seen}");
+            }
+            assert!(seen.contains("CLAUDE_CONFIG_DIR="), "{seen}");
+        });
+    });
+}
+
+/// Starting the daemon is for a session that waited until it ended. It brings
+/// a crashed one back, and that one may be at work by the time of a second
+/// stop, which would cut it off with nothing known of what it had started.
+#[test]
+fn a_daemon_is_started_only_for_a_session_that_stays_away() {
+    let stop = format!("stop {SHORT}");
+    let stop = &stop;
+    std::thread::scope(|s| {
+        // It crashed at work.
+        s.spawn(move || {
+            let office = Office::new("nd-crashed");
+            office.down("working");
+            office.without_daemon("{}");
+            let line = office.do_it("finish");
+            assert_eq!(code(&line), ("stop_timeout", "check"), "{line}");
+            assert_eq!(line["final"]["archived"], false, "{line}");
+            assert_eq!(office.calls(), [stop.as_str()]);
+        });
+        // The stop failed for another reason, which a daemon does not help.
+        s.spawn(move || {
+            let office = Office::left_asking("nd-other");
+            office.without_daemon("{}");
+            office.stub("on_stop", "echo 'no such job' >&2; exit 1");
+            let line = office.do_it("finish");
+            assert_eq!(code(&line), ("stop_timeout", "check"), "{line}");
+            assert_eq!(office.calls(), [stop.as_str()]);
+        });
+        // It would bring back a session, this one or any other, or that
+        // cannot be ruled out. Archiving one task must not set off another.
+        for (name, workers) in [
+            ("other", Some(r#"{"99999999":{"pid":1}}"#)),
+            ("odd", Some("[]")),
+            ("torn", Some("{")),
+            ("none", None),
+        ] {
+            s.spawn(move || {
+                let office = Office::left_asking(&format!("nd-roster-{name}"));
+                office.without_daemon(workers.unwrap_or("{}"));
+                if workers.is_none() {
+                    std::fs::remove_file(office.path("claude/daemon/roster.json")).unwrap();
+                }
+                let line = office.do_it("finish");
+                assert_eq!(code(&line), ("stop_timeout", "check"), "{name}: {line}");
+                let error = line["error"].as_str().unwrap();
+                assert!(error.contains("所以没有启动"), "{name}: {error}");
+                assert_eq!(office.calls(), [stop.as_str()], "{name}");
+            });
+        }
+        // It came back with the daemon: never a second stop, and no message.
+        for cmd in ["finish", "redirect", "say"] {
+            s.spawn(move || {
+                let office = Office::left_asking(&format!("nd-back-{cmd}"));
+                office.without_daemon("{}");
+                // Before the daemon can be reached, as no stop may find it.
+                office.stub(
+                    "on_daemon",
+                    "row \"$STUB_SHORT\" \"$STUB_SID\" busy working 1; touch \"$STUB/daemon\"; exit 0",
+                );
+                let line = office.do_it(cmd);
+                assert_eq!(code(&line), ("raced", "check"), "{cmd}: {line}");
+                let calls = office.calls();
+                let started = calls.iter().position(|c| c == START_DAEMON).unwrap();
+                assert_eq!(started + 1, calls.len(), "{cmd}: {calls:?}");
+                assert_eq!(office.wakes().len(), 0, "{cmd}");
+            });
+        }
+        // The daemon never comes up. It is told in time, with nothing done.
+        for cmd in ["finish", "say"] {
+            s.spawn(move || {
+                let office = Office::left_asking(&format!("nd-never-{cmd}"));
+                office.without_daemon("{}");
+                office.unstub("on_daemon");
+                let start = Instant::now();
+                let line = office.do_it(cmd);
+                let took = start.elapsed();
+                assert_eq!(code(&line), ("stop_timeout", "check"), "{cmd}: {line}");
+                assert!(took < Duration::from_secs(45), "{cmd}: {took:?}");
+                let error = line["error"].as_str().unwrap();
+                assert!(error.contains("已经试过启动后台服务"), "{error}");
+                let calls = office.calls();
+                let started = calls.iter().filter(|c| *c == START_DAEMON).count();
+                assert_eq!(started, 1, "{cmd}: {calls:?}");
+                assert_eq!(office.wakes().len(), 0, "{cmd}");
+            });
+        }
+    });
 }
 
 /// The reason for all of this: a task asks, its owner sleeps, and the answer

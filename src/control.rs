@@ -721,6 +721,8 @@ const EXIT_WAIT: Duration = Duration::from_secs(15);
 /// without a process is watched past that before it counts as stopped.
 const RESTART_WATCH: Duration = Duration::from_secs(15);
 const SETTLE_WAIT: Duration = Duration::from_secs(3);
+/// The daemon takes about half a second to start.
+const DAEMON_WAIT: Duration = Duration::from_secs(5);
 const LEFTOVER_WAIT: Duration = Duration::from_secs(5);
 const CONFIRM_WAIT: Duration = Duration::from_secs(10);
 const KILL_WAIT: Duration = Duration::from_secs(5);
@@ -2252,17 +2254,8 @@ fn judge_stop(stop: &StopRun, after: After) -> Result<Session, HaltError> {
     })
 }
 
-/// `claude stop`, which is done well before the process is, and then proof
-/// that the session is down. Never a signal. What `root` still starts while
-/// it goes is added to `under`.
-fn halt(
-    bin: &Path,
-    sid: &str,
-    short: &str,
-    root: Option<&ProcessId>,
-    under: &mut Vec<ProcessId>,
-) -> Result<Session, HaltError> {
-    let stop = match claude_cli::run(bin, &["stop", short], None, STOP_RUN) {
+fn ask_to_stop(bin: &Path, short: &str) -> Result<StopRun, HaltError> {
+    match claude_cli::run(bin, &["stop", short], None, STOP_RUN) {
         Ok(out) => {
             let said = match crate::roles::last_line(&out.stderr) {
                 said if said.is_empty() => crate::roles::last_line(&out.stdout),
@@ -2274,19 +2267,88 @@ fn halt(
                 format!("{}：{said}", out.status)
             };
             let ok = out.status.success();
-            StopRun { ok, said }
+            Ok(StopRun { ok, said })
         }
-        Err(e @ RunError::Spawn(_)) => {
-            return Err(HaltError {
-                untouched: true,
-                ..HaltError::new(Code::HostDown, format!("{e}，什么都没做"))
-            });
-        }
+        Err(e @ RunError::Spawn(_)) => Err(HaltError {
+            untouched: true,
+            ..HaltError::new(Code::HostDown, format!("{e}，什么都没做"))
+        }),
         Err(e) => {
             let error = format!("{e}，不知道停止有没有生效。先看它现在的状态");
-            return Err(HaltError::new(Code::Unknown, error));
+            Err(HaltError::new(Code::Unknown, error))
         }
+    }
+}
+
+/// Ask again with a daemon to ask, if that is all the first one lacked. Only
+/// for a session that waited until it ended, and only if the daemon brings
+/// none back: this one could be at work by the second stop, which would cut it
+/// off, and others are none of this operation's business. It is looked at
+/// before every try all the same.
+fn ask_with_daemon(
+    bin: &Path,
+    sid: &str,
+    short: &str,
+    mut stop: StopRun,
+) -> Result<StopRun, HaltError> {
+    // `None` when that could not be told.
+    let asleep = || {
+        let all = claude_cli::list(bin, LIST_RUN).ok()?;
+        Some(matches!(
+            find_session(&all, sid),
+            Ok((At::NoProcess, Some(s))) if word(&s.state) == Some("blocked")
+        ))
     };
+    let unreached = !stop.ok && stop.said.contains(claude_cli::NO_DAEMON);
+    if !unreached || asleep() != Some(true) {
+        return Ok(stop);
+    }
+    if !claude_cli::nothing_to_bring_back() {
+        stop.said += "；后台服务没在运行，启动它可能会让别的会话也重新运行（或者不能确认不会），所以没有启动";
+        return Ok(stop);
+    }
+    if let Err(e) = claude_cli::start_daemon(bin) {
+        stop.said += &format!("；启动后台服务也失败了：{e}");
+        return Ok(stop);
+    }
+    let start = Instant::now();
+    // On its way up it fails a stop in more than one way.
+    while !stop.ok && start.elapsed() < DAEMON_WAIT {
+        std::thread::sleep(LIST_POLL);
+        match asleep() {
+            Some(true) => {}
+            Some(false) => break,
+            None => continue,
+        }
+        stop = ask_to_stop(bin, short).map_err(|e| HaltError {
+            error: format!(
+                "启动了后台服务，再次停止时出错，不能确认它已停下：{}",
+                e.error
+            ),
+            code: Code::Unknown,
+            untouched: false,
+        })?;
+    }
+    if !stop.ok {
+        stop.said += "；已经试过启动后台服务";
+    }
+    Ok(stop)
+}
+
+/// `claude stop`, which is done well before the process is, and then proof
+/// that the session is down. Never a signal. What `root` still starts while
+/// it goes is added to `under`.
+fn halt(
+    bin: &Path,
+    sid: &str,
+    short: &str,
+    root: Option<&ProcessId>,
+    under: &mut Vec<ProcessId>,
+) -> Result<Session, HaltError> {
+    let mut stop = ask_to_stop(bin, short)?;
+    if root.is_none() {
+        stop = ask_with_daemon(bin, sid, short, stop)?;
+    }
     let after = match root {
         // It was told nothing, so its process has no reason to go.
         Some(_) if !stop.ok => After::Running,
