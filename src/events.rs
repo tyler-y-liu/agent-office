@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::store::{Ask, LedgerRow, Outcome, StoppedBy, WaitKind};
+use crate::timer::Alarm;
 
 /// How long a state holds before it is told: shorter ones are the session
 /// passing through.
@@ -46,6 +47,8 @@ const ATTENTION: &str = "attention:";
 const UNSURE: &str = "unsure:";
 const QUEUE_FAILED: &str = "queue:";
 const SAY_FAILED: &str = "say:";
+/// Marks the key of an alarm on its time, which its state does not change.
+const TIMER: &str = "timer:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,9 +90,12 @@ pub struct OfficeEvent {
 }
 
 impl OfficeEvent {
-    /// Whether it is about a message and not about what the session is doing.
-    fn is_failure(&self) -> bool {
-        self.key.starts_with(QUEUE_FAILED) || self.key.starts_with(SAY_FAILED)
+    /// Whether it is about a message or the time, and not about what the
+    /// session is doing.
+    fn is_aside(&self) -> bool {
+        [QUEUE_FAILED, SAY_FAILED, TIMER]
+            .iter()
+            .any(|of| self.key.starts_with(of))
     }
 }
 
@@ -746,6 +752,7 @@ pub struct Look {
     pub row: LedgerRow,
     pub obs: Observation,
     pub failures: Vec<Failure>,
+    pub alarms: Vec<Alarm>,
     /// Queued messages that have not ended, by operation, and their texts
     /// where they can still be read: the file is gone once they end.
     pub queued: BTreeMap<String, Option<String>>,
@@ -828,7 +835,7 @@ impl Log {
             }
             match serde_json::from_value::<OfficeEvent>(line) {
                 Ok(event) => {
-                    if !event.is_failure() {
+                    if !event.is_aside() {
                         saved
                             .sessions
                             .entry(event.session_id.clone())
@@ -899,6 +906,14 @@ impl Log {
                 let message = next.queued.get(&failure.op_id).map(String::as_str);
                 let text = failure.text(message);
                 fresh.push(event(&look.row, tracked, Kind::Stuck, id, &key, text, now));
+            }
+            for alarm in &look.alarms {
+                let key = format!("{TIMER}{}", alarm.key);
+                let id = format!("{}:{key}", look.row.session_id);
+                if !self.ids.contains(&id) {
+                    let text = alarm.text.clone();
+                    fresh.push(event(&look.row, tracked, Kind::Stuck, id, &key, text, now));
+                }
             }
             for (op_id, text) in &look.queued {
                 open.insert(op_id.clone());
@@ -1038,6 +1053,7 @@ mod tests {
                 row: row(),
                 obs: obs.clone(),
                 failures,
+                alarms: Vec::new(),
                 queued,
             };
             self.log.step(&[look], self.now * 1000).unwrap();
@@ -1382,6 +1398,7 @@ mod tests {
             row: row(),
             obs: at(1, Phase::done("a", "一")),
             failures: Vec::new(),
+            alarms: Vec::new(),
             queued: BTreeMap::new(),
         };
         let failed = (0..10).any(|i| {
@@ -1411,6 +1428,41 @@ mod tests {
         w.now += 20;
         w.hold(&look.obs, 10);
         assert_eq!(w.ids(), ["t1:result:1"]);
+    }
+
+    /// The window restarts with every update, and an alarm stays due for
+    /// hours: told again each time, it would be muted. It must not pass for
+    /// the task's state either, or its result would look like old news.
+    #[test]
+    fn an_alarm_is_told_once_across_restarts_and_leaves_the_state_alone() {
+        let mut w = Window::new("timer");
+        let alarm = |key: &str| Alarm {
+            agent: pixtuoid_core::AgentId::from_parts("claude-code", "sid"),
+            key: key.into(),
+            text: "跑了很久".into(),
+        };
+        let look = |key: &str| Look {
+            row: row(),
+            obs: at(1, Phase::Working),
+            failures: Vec::new(),
+            alarms: vec![alarm(key)],
+            queued: BTreeMap::new(),
+        };
+        w.log.step(&[look("over:1:1")], T0 * 1000).unwrap();
+        // The state is older than the event, as after a crash.
+        std::fs::remove_file(w.dir.join("watch-state.json")).unwrap();
+        w.log = Log::open(&w.dir, None, T0 + 1).unwrap();
+        let state = w.log.tracked(&row().session_id).map(|t| t.phase.clone());
+        assert!(!matches!(state, Some(Phase::Stuck { .. })), "{state:?}");
+        w.log.step(&[look("over:1:1")], (T0 + 2) * 1000).unwrap();
+        let told = || crate::store::read_jsonl::<OfficeEvent>(&w.dir.join("events.jsonl")).unwrap();
+        assert_eq!(told().len(), 1, "told again after a restart");
+        assert_eq!(
+            (told()[0].kind, told()[0].text.as_str()),
+            (Kind::Stuck, "跑了很久")
+        );
+        w.log.step(&[look("over:1:2")], (T0 + 3) * 1000).unwrap();
+        assert_eq!(told().len(), 2, "two hours more is news");
     }
 
     /// Commands may have run twice, and the owner has to know before taking
@@ -1625,6 +1677,7 @@ mod tests {
             },
             obs: at(1, Phase::done("same", "好")),
             failures: Vec::new(),
+            alarms: Vec::new(),
             queued: BTreeMap::new(),
         };
         for i in 0..10 {
@@ -1900,6 +1953,7 @@ mod tests {
             row: row(),
             obs: at(2, Phase::Working),
             failures: Vec::new(),
+            alarms: Vec::new(),
             queued: BTreeMap::new(),
         };
         assert!(

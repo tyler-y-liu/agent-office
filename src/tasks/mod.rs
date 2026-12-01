@@ -48,6 +48,9 @@ pub struct TaskView {
     pub stuck: Option<Stuck>,
     /// CC has background work whose completion has not arrived.
     pub background: bool,
+    /// When a subagent last stopped only until background work of its own is
+    /// done, if one still has.
+    pub helpers_wait: Option<SystemTime>,
     /// When the current turn began: the human's last prompt.
     pub turn_started: Option<SystemTime>,
     /// What the turn came to, from the agent's last reply: the model's line,
@@ -148,7 +151,7 @@ impl StuckLimits {
 }
 
 /// The limits this process runs with, read once.
-fn stuck_limits() -> &'static StuckLimits {
+pub fn stuck_limits() -> &'static StuckLimits {
     static LIMITS: std::sync::OnceLock<StuckLimits> = std::sync::OnceLock::new();
     LIMITS.get_or_init(|| StuckLimits::from_env().0)
 }
@@ -927,6 +930,7 @@ fn view(e: &Entry, working: bool, now: Instant) -> TaskView {
         phase: t.phase,
         stuck: stuck(t, working, now.duration_since(e.grew_at), stuck_limits()),
         background: t.has_background_work(),
+        helpers_wait: t.helpers_wait(),
         turn_started: t.turn_started,
         outcome: outcome.as_ref().map(|(o, _)| o.clone()),
         outcome_summarized: outcome.is_some_and(|(_, s)| s),

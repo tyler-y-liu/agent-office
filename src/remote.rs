@@ -31,6 +31,7 @@ use crate::store::{
 };
 use crate::tasks::extract::{KEEP_REPLY, Tail, TodoState, Transcript};
 use crate::tasks::{Stuck, TaskView, TaskViews, stuck_at_work};
+use crate::timer::Alarm;
 
 /// How often the snapshot is rewritten when nothing changed; the bridge takes
 /// a file older than three of these for an office that is not running.
@@ -135,6 +136,7 @@ struct Fact {
     /// The reply its summary calls a question, on one line.
     asks: Option<String>,
     summarizing: bool,
+    alarms: Vec<Alarm>,
 }
 
 /// What the window saw at one moment.
@@ -191,6 +193,7 @@ pub fn seen(
     scene: &SceneState,
     views: &TaskViews,
     read: &HashMap<AgentId, SystemTime>,
+    alarms: &[Alarm],
     now: SystemTime,
 ) -> Seen {
     let mut facts = HashMap::new();
@@ -198,7 +201,11 @@ pub fn seen(
         // A subagent can carry its parent's session id.
         if slot.parent_id.is_none() && slot.exiting_at.is_none() {
             let live = scene.agents.get(&slot.agent_id).unwrap_or(slot);
-            let fact = fact(slot, live, views.get(&slot.agent_id), now);
+            let mut fact = fact(slot, live, views.get(&slot.agent_id), now);
+            // A hang it is already called stuck for is told of as that.
+            let of =
+                |a: &&Alarm| a.agent == slot.agent_id && !(fact.stuck.is_some() && a.is_stall());
+            fact.alarms = alarms.iter().filter(of).cloned().collect();
             facts.insert(slot.session_id.to_string(), fact);
         }
     }
@@ -228,6 +235,7 @@ fn fact(raw: &AgentSlot, live: &AgentSlot, view: Option<&TaskView>, now: SystemT
             .filter(|v| v.summary_asks())
             .and_then(|v| v.reply.clone()),
         summarizing: view.is_some_and(|v| v.summarizing),
+        alarms: Vec::new(),
     }
 }
 
@@ -1974,6 +1982,7 @@ impl Desk {
                 row: row.clone(),
                 obs: live.obs.clone(),
                 failures,
+                alarms: fact.map_or_else(Vec::new, |f| f.alarms.clone()),
                 queued,
             });
             lives.push((task, live));
@@ -2397,6 +2406,7 @@ mod tests {
             claude: true,
             asks: None,
             summarizing: false,
+            alarms: Vec::new(),
         }
     }
 
@@ -6737,7 +6747,7 @@ echo $!
         let opened = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let raw = scene_at(opened, &[("sid", None, ActivityState::Idle)]);
         let views = TaskViews::default();
-        let first = seen(&raw, &raw, &views, &HashMap::new(), opened);
+        let first = seen(&raw, &raw, &views, &HashMap::new(), &[], opened);
         assert!(!first.waiting && first.facts["sid"].claude);
         let cal = Calibration {
             at: Some(opened + Duration::from_secs(1)),
@@ -6750,7 +6760,7 @@ echo $!
             )]),
         };
         let drawn = calibrate(&raw, &cal, opened + Duration::from_secs(2));
-        let then = seen(&raw, &drawn, &views, &HashMap::new(), opened);
+        let then = seen(&raw, &drawn, &views, &HashMap::new(), &[], opened);
         assert!(then.waiting);
         assert_eq!(then.agents[0].group, TaskGroup::Waiting);
         assert_eq!(then.agents[0].since, unix(opened) - 900);

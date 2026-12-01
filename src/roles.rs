@@ -271,12 +271,15 @@ pub fn parse_marker(text: &str) -> Option<(Role, &str)> {
 }
 
 /// The line a dispatched prompt's task starts on, after the role's card:
-/// Chinese, then English.
-const TASK_HEADS: [&str; 2] = ["任务：", "Task: "];
+/// Chinese, then English; the last is only read, as pasting a prompt can
+/// turn its colon into this one.
+const TASK_HEADS: [&str; 3] = ["任务：", "Task: ", "任务:"];
 /// What a prompt dispatched without a task says in its place.
-const NO_TASKS: [&str; 2] = [
+const NO_TASKS: [&str; 3] = [
     "还没定，先问我要做什么。",
     "Not set yet: ask me what to do first.",
+    // Pasted, as in [`TASK_HEADS`].
+    "还没定,先问我要做什么。",
 ];
 
 fn task_head() -> &'static str {

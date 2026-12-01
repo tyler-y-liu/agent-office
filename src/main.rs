@@ -27,6 +27,7 @@ mod roles;
 mod store;
 mod tasks;
 mod text;
+mod timer;
 
 use anyhow::Result;
 

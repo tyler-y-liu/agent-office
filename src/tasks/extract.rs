@@ -4,9 +4,10 @@
 //! dsh's own tool names (`bash`, `read`, `todo_write`, ...), and a Codex
 //! rollout says the same in its own lines (`event_msg` / `response_item`).
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -52,6 +53,10 @@ pub struct Transcript {
     pub outstanding: Vec<(String, String)>,
     /// Live CC background tasks, as `(background task id, original tool-use id)`.
     pub(super) background: Vec<(String, String)>,
+    /// Subagents CC reported over while background work of their own runs,
+    /// and when it did. Apart from `background`, which is this session's own
+    /// and decides what may be sent to it.
+    pub(super) waiting_agents: Vec<(String, Option<SystemTime>)>,
     /// When the human last spoke, which is when the current turn began;
     /// `None` when that line carried no timestamp.
     pub turn_started: Option<SystemTime>,
@@ -157,6 +162,12 @@ impl Transcript {
     pub fn has_background_work(&self) -> bool {
         !self.background.is_empty()
     }
+
+    /// When a subagent last stopped only until its background work is done,
+    /// if one still has.
+    pub fn helpers_wait(&self) -> Option<SystemTime> {
+        self.waiting_agents.iter().filter_map(|(_, at)| *at).max()
+    }
 }
 
 /// A successful background launch, keyed both by its new task and original call.
@@ -196,6 +207,37 @@ fn notified_completion(text: &str) -> Option<(String, String)> {
         notification_tag(text, "task-id")?.to_owned(),
         notification_tag(text, "tool-use-id")?.to_owned(),
     ))
+}
+
+/// How CC's notification says, in its own note, that a subagent it calls
+/// completed has not reported yet.
+const AGENT_WAITS: &str = "background work of its own still running";
+
+/// The subagent that handed its work back, if `origin` is of that.
+fn handed_back(origin: &Value) -> Option<&str> {
+    (origin["kind"] == "peer" && origin["handback"] == true)
+        .then(|| origin["senderTaskId"].as_str())?
+}
+
+/// `text` without the tags around what was pasted: a task sent by pasting it
+/// is still what the human said, and it may open with its role's marker.
+fn unpasted(text: &str) -> Cow<'_, str> {
+    if !text.trim_start().starts_with("<pasted_content") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((at, end)) = ["<pasted_content", "</pasted_content"]
+        .iter()
+        .filter_map(|tag| rest.find(tag))
+        .min()
+        .and_then(|at| Some((at, at + rest[at..].find('>')?)))
+    {
+        out.push_str(&rest[..at]);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// What the page is given of one question, and of all of them together.
@@ -399,12 +441,8 @@ impl Transcript {
             // may be written nowhere else.
             Some("attachment") => self.feed_attachment(&v),
             Some("queue-operation") => {
-                if let Some(done) = v
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .and_then(notified_completion)
-                {
-                    self.background_done(&done);
+                if let Some(text) = v.get("content").and_then(Value::as_str) {
+                    self.notified(text, line_time(&v));
                 }
             }
             Some("agent-office") if v["event"] == "turn_end" => {
@@ -429,7 +467,7 @@ impl Transcript {
             // that starts past the prompt itself still finds.
             Some("last-prompt") => {
                 if let Some(p) = v.get("lastPrompt").and_then(Value::as_str) {
-                    self.push_prompt(p);
+                    self.push_prompt(&unpasted(p));
                 }
             }
             _ => {}
@@ -464,6 +502,18 @@ impl Transcript {
         self.prompts.push_back(p);
     }
 
+    /// Take in a task notification. The caller vouches that it is one.
+    fn notified(&mut self, text: &str, at: Option<SystemTime>) {
+        let Some(done) = notified_completion(text) else {
+            return;
+        };
+        self.waiting_agents.retain(|(id, _)| *id != done.0);
+        if notification_tag(text, "note").is_some_and(|note| note.contains(AGENT_WAITS)) {
+            self.waiting_agents.push((done.0.clone(), at));
+        }
+        self.background_done(&done);
+    }
+
     fn background_done(&mut self, (task, call): &(String, String)) {
         self.background.retain(|(t, c)| !(t == task && c == call));
         self.outstanding.retain(|(o, _)| o != call);
@@ -474,9 +524,12 @@ impl Transcript {
         if a["type"] != "queued_command" {
             return;
         }
+        if let Some(agent) = handed_back(&a["origin"]) {
+            self.waiting_agents.retain(|(id, _)| id != agent);
+        }
         if a["commandMode"] == "task-notification" {
-            if let Some(done) = a["prompt"].as_str().and_then(notified_completion) {
-                self.background_done(&done);
+            if let Some(text) = a["prompt"].as_str() {
+                self.notified(text, line_time(v));
             }
         } else if a["commandMode"] == "prompt" && a["origin"]["kind"] == "human" {
             // What a person says next instead of choosing.
@@ -485,6 +538,10 @@ impl Transcript {
     }
 
     fn feed_user(&mut self, v: &Value) {
+        // Before the isMeta check: CC marks a hand-back as that.
+        if let Some(agent) = handed_back(&v["origin"]) {
+            self.waiting_agents.retain(|(id, _)| id != agent);
+        }
         // isMeta: harness caveats. The other two mark the summary /compact
         // writes as a user turn, which would replace the real request.
         let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
@@ -547,10 +604,11 @@ impl Transcript {
             }
             _ => return,
         };
-        if let Some(done) = background_completion(v, &text) {
-            self.background_done(&done);
+        if background_completion(v, &text).is_some() {
+            self.notified(&text, line_time(v));
             return;
         }
+        let text = unpasted(&text);
         self.turn_end = None;
         if v.pointer("/origin/kind")
             .is_none_or(|kind| *kind == "human")
@@ -1045,6 +1103,26 @@ fn head_identity(f: &mut File) -> Option<(Option<Role>, Option<String>)> {
     Some((t.role, t.agent_type))
 }
 
+/// When the last turn to begin in the first `end` bytes of `path` did, with
+/// the line across that point. Read through once, a line at a time.
+fn turn_start_before(path: &Path, end: u64) -> std::io::Result<Option<SystemTime>> {
+    let mut f = BufReader::new(File::open(path)?);
+    let mut t = Transcript::default();
+    let (mut at, mut line) = (0, Vec::new());
+    while at < end {
+        line.clear();
+        let n = f.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        at += n as u64;
+        if let Ok(s) = std::str::from_utf8(&line) {
+            t.feed(s.trim_end());
+        }
+    }
+    Ok(t.turn_started)
+}
+
 /// Reads what a transcript gained since the last poll.
 #[derive(Debug)]
 pub struct Tail {
@@ -1093,6 +1171,8 @@ impl Tail {
         if len == self.offset {
             return Ok(false);
         }
+        let turn = t.turn;
+        let mut skipped = None;
         if self.offset == 0 && len > FIRST_READ {
             // The role and preset are set at the head, which a tail skips.
             if let Some((role, agent_type)) = head_identity(&mut f) {
@@ -1100,6 +1180,7 @@ impl Tail {
                 t.agent_type = agent_type;
             }
             self.offset = len - FIRST_READ;
+            skipped = Some(self.offset);
             // Mid-line: drop up to the first newline as a partial.
             self.skip_partial = true;
         }
@@ -1121,6 +1202,14 @@ impl Tail {
             if let Ok(s) = std::str::from_utf8(line) {
                 t.feed(s);
             }
+        }
+        // A long task's prompt is further back than that, and how long it has
+        // run is told from it. A subagent's clock is its session's.
+        if let Some(end) = skipped
+            && t.turn == turn
+            && !self.path.components().any(|c| c.as_os_str() == "subagents")
+        {
+            t.turn_started = turn_start_before(&self.path, end).unwrap_or_default();
         }
         Ok(true)
     }
@@ -2079,6 +2168,95 @@ mod tests {
                 (TodoState::Pending, "审查：看改动".to_owned()),
             ]
         );
+    }
+
+    /// A task is often sent by pasting its prompt. Its tags hid who it was for
+    /// and when it began, so nothing could tell that it had run all night.
+    #[test]
+    fn a_pasted_prompt_still_gives_the_role_the_task_and_its_start() {
+        let mut t = Transcript::default();
+        let text = "\n\n<pasted_content id=\"89f4\">\n[office:pm] 角色:项目经理\n\n你是项目经理。\n\n任务:改造厨房\n</pasted_content id=\"89f4\">\n";
+        t.feed(
+            &json!({"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-30T07:31:58.792Z",
+                "message":{"role":"user","content":text}})
+            .to_string(),
+        );
+        assert_eq!(t.role, Some(Role::Pm));
+        assert_eq!(t.latest_prompt(), Some("改造厨房"));
+        assert!(t.turn_started.is_some());
+    }
+
+    /// CC calls a subagent completed when it only stops until a command of its
+    /// own is done. Taken at its word, a PM whose helper waits on a hung test
+    /// looks finished, and nobody is told. Its hand-back, which CC marks
+    /// isMeta or queues, is what ends the wait.
+    #[test]
+    fn a_subagent_waiting_on_its_own_work_keeps_the_task_open_until_it_hands_back() {
+        let notice = |note: &str, result: &str| {
+            json!({"type":"user","timestamp":"2026-11-30T22:00:17.944Z","origin":{"kind":"task-notification"},"message":{"content": format!(
+                "<task-notification>\n<task-id>a5e</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>completed</status>\n<note>{note}</note>\n<result>{result}</result>\n</task-notification>")}})
+            .to_string()
+        };
+        let waits =
+            "This agent stopped with background work of its own still running. It may resume.";
+        let origin = json!({"kind":"peer","handback":true,"senderTaskId":"a5e"});
+        for back in [
+            json!({"type":"user","isMeta":true,"origin":origin,"message":{"content":"done"}}),
+            json!({"type":"attachment","attachment":{"type":"queued_command",
+                "commandMode":"prompt","origin":origin,"prompt":"done"}}),
+        ] {
+            let mut t = Transcript::default();
+            t.feed(&notice(waits, ""));
+            t.feed(&notice(waits, ""));
+            assert!(t.helpers_wait().is_some());
+            // Remote control takes that for this session's own shell, and
+            // would refuse replies and redirects over it.
+            assert!(!t.has_background_work());
+            t.feed(&back.to_string());
+            assert!(t.helpers_wait().is_none(), "{back}");
+        }
+        let mut t = Transcript::default();
+        t.feed(&notice(waits, ""));
+        t.feed(&notice("It is done.", waits));
+        assert!(
+            t.helpers_wait().is_none(),
+            "a result quoting the note is no note"
+        );
+    }
+
+    /// Every update restarts the window, and by then a long task has written
+    /// far more than the first read takes: its clock must not be lost, nor
+    /// taken from an older turn than the one in that read.
+    #[test]
+    fn a_long_task_keeps_its_start_when_the_window_restarts() {
+        let dir = std::env::temp_dir().join(format!("agent-office-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let said = |at: &str| {
+            json!({"type":"user","timestamp":at,"message":{"role":"user","content":"做"}})
+                .to_string()
+        };
+        let filler = tool("Read", json!({"file_path": "x".repeat(1000)}));
+        let mut body = format!(
+            "{}\n{}\n",
+            said("2026-11-30T01:00:00.000Z"),
+            said("2026-11-30T02:00:00.000Z")
+        );
+        while body.len() as u64 <= FIRST_READ + 4096 {
+            body.push_str(&filler);
+            body.push('\n');
+        }
+        let start = |body: &str| {
+            let path = dir.join("long.jsonl");
+            std::fs::write(&path, body).unwrap();
+            let mut t = Transcript::default();
+            Tail::new(path).poll(&mut t).unwrap();
+            t.turn_started
+        };
+        assert_eq!(start(&body), parse_timestamp("2026-11-30T02:00:00.000Z"));
+        body.push_str(&said("2026-11-30T09:00:00.000Z"));
+        body.push('\n');
+        assert_eq!(start(&body), parse_timestamp("2026-11-30T09:00:00.000Z"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A long session's first read starts 4 MiB from its end, past the

@@ -11,6 +11,7 @@ use pixtuoid_core::{AgentId, SceneState};
 
 use crate::panel::{self, Wait};
 use crate::tasks::TaskViews;
+use crate::timer::Alarm;
 
 /// A prompt is told once it has waited as long as the office takes to line
 /// it up: one you answer at the terminal within seconds is not news.
@@ -46,11 +47,32 @@ pub struct Notifier {
     /// just opened the office and see it, even when the office only
     /// recognises it later (a question shows once its outcome is read).
     opened: Option<SystemTime>,
+    /// Alarms told. Kept when one stops being due: a task can look done for
+    /// a moment between two of its steps.
+    alarmed: HashSet<(AgentId, String)>,
     /// A banner went out since the window last had focus.
     pub unseen: bool,
 }
 
 impl Notifier {
+    /// Banners for the alarms not told yet, focused or not: no card in the
+    /// window says that a task is over its time.
+    pub fn alarms(&mut self, due: &[Alarm], scene: &SceneState, views: &TaskViews) -> Vec<Alert> {
+        let names = pixtuoid_scene::badge::shown_names(scene.agents.values());
+        due.iter()
+            .filter(|a| self.alarmed.insert((a.agent, a.key.clone())))
+            .map(|a| Alert {
+                agent: a.agent,
+                title: names.get(&a.agent).cloned().unwrap_or_default(),
+                subtitle: crate::i18n::t("任务计时提醒", "Task timer"),
+                body: match views.get(&a.agent).and_then(|v| v.line.as_deref()) {
+                    Some(line) => format!("{}\n{line}", a.text),
+                    None => a.text.clone(),
+                },
+            })
+            .collect()
+    }
+
     /// The scene at `now`. While `focused` the window is in front of you, so
     /// a new wait is noted but not bannered; the badge counts regardless.
     pub fn tick(
@@ -330,6 +352,36 @@ mod tests {
         assert!(t.alerts.is_empty());
         assert_eq!(t.badge, Some(1));
         assert!(primed(&mut n, &scene, &v, 31).alerts.is_empty());
+    }
+
+    /// It stays due for hours and is looked at every second. It can also stop
+    /// being due between two steps of the task, which is not news either.
+    #[test]
+    fn an_alarm_is_bannered_once_with_the_task_it_is_about() {
+        let (scene, ids) = scene_of(&["a"]);
+        let v = views(&[(
+            ids[0],
+            TaskView {
+                line: Some("改造厨房".into()),
+                ..TaskView::default()
+            },
+        )]);
+        let due = |key: &str| {
+            [Alarm {
+                agent: ids[0],
+                key: key.into(),
+                text: "跑了 2 小时".into(),
+            }]
+        };
+        let mut n = Notifier::default();
+        let both = [due("over:1:1"), due("stalled:1")].concat();
+        let told = n.alarms(&both, &scene, &v);
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|a| !a.title.is_empty()), "{told:?}");
+        assert_eq!(told[0].body, "跑了 2 小时\n改造厨房");
+        assert!(n.alarms(&[], &scene, &v).is_empty());
+        assert!(n.alarms(&due("over:1:1"), &scene, &v).is_empty());
+        assert_eq!(n.alarms(&due("over:1:2"), &scene, &v).len(), 1);
     }
 
     /// Opening the office must not fire a banner per session already waiting.

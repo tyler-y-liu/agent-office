@@ -13,7 +13,7 @@ use ratatui::text::{Line, Span};
 
 use crate::fun::{self, Clock, hko::Outlook, stats::Watch};
 use crate::panel::{self, PanelState};
-use crate::{desktop, jump, notify, pipeline, tasks};
+use crate::{desktop, jump, notify, pipeline, tasks, timer};
 
 /// An office that has floors to move between.
 pub trait Floors {
@@ -809,7 +809,8 @@ impl Core {
         self.watch.observe(&scene, &views, now);
         // Here for the same reason, and because `--shot` never reaches this
         // clock. Only left for the other thread, which does all the work.
-        let seen = crate::remote::seen(&live, &scene, &views, &self.ui.seen, now);
+        let alarms = timer::due(&scene, &views, now, tasks::stuck_limits().quiet_long_call);
+        let seen = crate::remote::seen(&live, &scene, &views, &self.ui.seen, &alarms, now);
         self.office
             .get_or_insert_with(crate::remote::Office::start)
             .show(seen);
@@ -820,8 +821,9 @@ impl Core {
             SystemTime::now(),
             focused,
         );
+        let alarms = self.notifier.alarms(&alarms, &scene, &views);
         if self.banners {
-            tick.alerts.iter().for_each(notify::post);
+            tick.alerts.iter().chain(&alarms).for_each(notify::post);
         }
         if let Some(n) = tick.badge {
             notify::set_badge(n);
