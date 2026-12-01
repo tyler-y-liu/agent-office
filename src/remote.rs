@@ -137,6 +137,9 @@ struct Fact {
     asks: Option<String>,
     summarizing: bool,
     alarms: Vec<Alarm>,
+    /// What its alarms are told of it by when it is not on the ledger: only
+    /// a session in a role, as that is a task.
+    stray: Option<LedgerRow>,
 }
 
 /// What the window saw at one moment.
@@ -202,10 +205,15 @@ pub fn seen(
         if slot.parent_id.is_none() && slot.exiting_at.is_none() {
             let live = scene.agents.get(&slot.agent_id).unwrap_or(slot);
             let mut fact = fact(slot, live, views.get(&slot.agent_id), now);
-            // A hang it is already called stuck for is told of as that.
-            let of =
-                |a: &&Alarm| a.agent == slot.agent_id && !(fact.stuck.is_some() && a.is_stall());
+            let of = |a: &&Alarm| a.agent == slot.agent_id;
             fact.alarms = alarms.iter().filter(of).cloned().collect();
+            let view = views.get(&slot.agent_id);
+            fact.stray = view.and_then(|v| v.role).map(|role| {
+                let host = if fact.claude { "claude" } else { &slot.source };
+                let dir = slot.cwd.display().to_string();
+                let task = view.and_then(|v| v.line.as_deref()).unwrap_or_default();
+                LedgerRow::new(&slot.session_id, host, role.post().id, &dir, task)
+            });
             facts.insert(slot.session_id.to_string(), fact);
         }
     }
@@ -236,6 +244,28 @@ fn fact(raw: &AgentSlot, live: &AgentSlot, view: Option<&TaskView>, now: SystemT
             .and_then(|v| v.reply.clone()),
         summarizing: view.is_some_and(|v| v.summarizing),
         alarms: Vec::new(),
+        stray: None,
+    }
+}
+
+/// A task not on the ledger, as one opened on the Mac is not: the page shows
+/// it but may not act on it, and its push has no number to answer by.
+fn stray(row: &LedgerRow, alarms: &[Alarm]) -> Look {
+    let note = crate::i18n::t(
+        "这个任务没有编号，手机上只能看，要处理请回 Mac",
+        "This task has no number: you can only look at it from here. Go back to the Mac to act on it",
+    );
+    let alarms = alarms.iter().map(|a| Alarm {
+        text: format!("{}\n{note}", a.text),
+        ..a.clone()
+    });
+    Look {
+        row: row.clone(),
+        obs: Observation::default(),
+        failures: Vec::new(),
+        alarms: alarms.collect(),
+        stray: true,
+        queued: BTreeMap::new(),
     }
 }
 
@@ -1982,10 +2012,25 @@ impl Desk {
                 row: row.clone(),
                 obs: live.obs.clone(),
                 failures,
-                alarms: fact.map_or_else(Vec::new, |f| f.alarms.clone()),
+                // A hang is told of once, as stuck: but only what is told as
+                // that, as its host may not be there to say what it is doing.
+                alarms: fact.map_or_else(Vec::new, |f| {
+                    let stuck = matches!(live.obs.phase, Phase::Stuck { .. });
+                    let told = |a: &&Alarm| stuck && a.is_stall();
+                    f.alarms.iter().filter(|a| !told(a)).cloned().collect()
+                }),
+                stray: false,
                 queued,
             });
             lives.push((task, live));
+        }
+        let on_ledger: HashSet<&str> = ledger.iter().map(|r| r.session_id.as_str()).collect();
+        for fact in seen.iter().flat_map(|s| s.facts.values()) {
+            if let Some(row) = &fact.stray
+                && !on_ledger.contains(row.session_id.as_str())
+            {
+                looks.push(stray(row, &fact.alarms));
+            }
         }
         self.shared.often.store(often, Ordering::Relaxed);
         self.tell(&looks, now);
@@ -2407,6 +2452,7 @@ mod tests {
             asks: None,
             summarizing: false,
             alarms: Vec::new(),
+            stray: None,
         }
     }
 
@@ -6738,6 +6784,86 @@ echo $!
             let drawn = calibrate(&scene, &lock(&room.desk.shared.cal), room.now);
             assert_eq!(state_of(&drawn, "sid").0, want, "{asked_after}");
         }
+    }
+
+    /// The task that ran all night was opened on the Mac, so it was on no
+    /// ledger, and a banner there reaches nobody who is asleep or out. An
+    /// ordinary chat is left to the banner, or the phone would be muted. The
+    /// window calls all of these stuck, but no stuck event goes out for one
+    /// off the ledger or one whose host cannot be asked: they keep the stall.
+    #[test]
+    fn a_task_opened_on_the_mac_has_its_alarms_told_and_a_chat_does_not() {
+        let now = UNIX_EPOCH + Duration::from_secs(crate::store::now());
+        let busy = || ActivityState::Running { item: None };
+        let sids = ["pm", "chat", "sid"];
+        let raw = scene_at(now, &sids.map(|sid| (sid, None, busy())));
+        let mut views = HashMap::new();
+        let mut alarms = Vec::new();
+        for slot in raw.agents.values() {
+            let role = (&*slot.session_id != "chat").then_some(crate::roles::Role::Pm);
+            let view = TaskView {
+                role,
+                line: Some("改造厨房".into()),
+                stuck: Some(Stuck::Quiet(20)),
+                ..TaskView::default()
+            };
+            views.insert(slot.agent_id, view);
+            alarms.extend(["over:1:1", "stalled:1"].map(|key| Alarm {
+                agent: slot.agent_id,
+                key: key.into(),
+                text: "提醒".into(),
+            }));
+        }
+        let mut room = Room::claude("stray");
+        room.facts = seen(&raw, &raw, &Arc::new(views), &HashMap::new(), &alarms, now).facts;
+        room.run(3);
+        room.restart();
+        room.run(3);
+        let timed = |sid: &str| -> Vec<OfficeEvent> {
+            let of = |e: &OfficeEvent| e.session_id == sid && e.key.starts_with("timer:");
+            room.events().into_iter().filter(of).collect()
+        };
+        let told = timed("pm");
+        assert_eq!(told.len(), 2, "each once, across a restart: {told:?}");
+        for e in &told {
+            assert_eq!((e.task_ref, e.turn), (0, 0), "nothing to answer by");
+            assert_eq!((e.host.as_str(), e.role.as_str()), ("claude", "pm"));
+            assert_eq!(e.task, "改造厨房");
+            assert!(e.text.contains("回 Mac"), "{}", e.text);
+        }
+        assert!(timed("chat").is_empty());
+        let ledger = timed("sid");
+        assert_eq!(ledger.len(), 2, "its host cannot be asked: {ledger:?}");
+        assert!(ledger.iter().all(|e| e.task_ref > 0));
+        assert_eq!(Store::at(&room.dir).ledger().unwrap().len(), 1);
+    }
+
+    /// Two pushes for one hang, worded differently, read as two problems. A
+    /// task that has run too long as well is still told of as that.
+    #[test]
+    fn a_hang_told_as_stuck_is_not_told_again_as_a_stall() {
+        let mut room = Room::new("stall-once");
+        room.dispatched("dsh", "sid", &[]);
+        let log = crate::tasks::task_log(&room.dir.join("dsh"), "sid");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let human = json!({"type":"user","timestamp":"2027-01-15T07:59:00.000Z",
+            "message":{"content":"写接口"}});
+        std::fs::write(&log, format!("{human}\n")).unwrap();
+        let mut fact = hooked(Hook::Running, UNIX_EPOCH);
+        fact.claude = false;
+        fact.stuck = Some(Stuck::Quiet(20));
+        fact.alarms = ["over:1:1", "stalled:1"]
+            .map(|key| Alarm {
+                agent: pixtuoid_core::AgentId::from_parts("dsh", "sid"),
+                key: key.into(),
+                text: "提醒".into(),
+            })
+            .to_vec();
+        room.facts.insert("sid".into(), fact);
+        room.run(20);
+        let mut keys: Vec<String> = room.events().into_iter().map(|e| e.key).collect();
+        keys.sort();
+        assert_eq!(keys, ["quiet", "timer:over:1:1"]);
     }
 
     /// After a restart the hooks have said nothing, and the figure reads idle

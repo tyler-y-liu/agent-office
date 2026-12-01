@@ -1,6 +1,7 @@
 //! What the window tells an owner who is away about each dispatched task: that
-//! it waits for them, is stuck, or ended a turn. One JSON line each in
-//! `events.jsonl`, with what it was decided from in `watch-state.json`.
+//! it waits for them, is stuck, or ended a turn, and the alarms on the time of
+//! any task in a role. One JSON line each in `events.jsonl`, with what it was
+//! decided from in `watch-state.json`.
 //!
 //! The window restarts often, so an event is on disk before the state that
 //! remembers it: a crash between the two reads the event back, and neither
@@ -60,6 +61,8 @@ pub enum Kind {
 
 /// One line of `events.jsonl`. `host`, `role` and `dir` are the ledger's, so
 /// the event names the dispatch even when the figure's own directory differs.
+/// A task that is not on the ledger has its figure's, and no turn (zero): it
+/// cannot be answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfficeEvent {
     pub v: u32,
@@ -753,6 +756,9 @@ pub struct Look {
     pub obs: Observation,
     pub failures: Vec<Failure>,
     pub alarms: Vec<Alarm>,
+    /// Not on the ledger: only its alarms are told, and there is no turn of
+    /// it to answer.
+    pub stray: bool,
     /// Queued messages that have not ended, by operation, and their texts
     /// where they can still be read: the file is gone once they end.
     pub queued: BTreeMap<String, Option<String>>,
@@ -872,7 +878,8 @@ impl Log {
         self.saved.sessions.get(session_id)
     }
 
-    /// Take in one look at every task on the ledger, and write what is new.
+    /// Take in one look at every task on the ledger, and at the alarms of the
+    /// ones off it, and write what is new.
     /// After an error nothing has changed: the next step works it out again.
     pub fn step(&mut self, looks: &[Look], now_ms: u64) -> io::Result<()> {
         let now = now_ms / 1000;
@@ -888,6 +895,12 @@ impl Log {
         let mut fresh = Vec::new();
         let mut open = BTreeSet::new();
         for look in looks {
+            if look.stray {
+                let untracked = Tracked::default();
+                let told = self.alarms(look, &untracked, now);
+                fresh.extend(told.map(|e| OfficeEvent { turn: 0, ..e }));
+                continue;
+            }
             let baseline = Some(next.baseline).filter(|b| *b > 0);
             let tracked = next
                 .sessions
@@ -907,14 +920,7 @@ impl Log {
                 let text = failure.text(message);
                 fresh.push(event(&look.row, tracked, Kind::Stuck, id, &key, text, now));
             }
-            for alarm in &look.alarms {
-                let key = format!("{TIMER}{}", alarm.key);
-                let id = format!("{}:{key}", look.row.session_id);
-                if !self.ids.contains(&id) {
-                    let text = alarm.text.clone();
-                    fresh.push(event(&look.row, tracked, Kind::Stuck, id, &key, text, now));
-                }
-            }
+            fresh.extend(self.alarms(look, tracked, now));
             for (op_id, text) in &look.queued {
                 open.insert(op_id.clone());
                 if let Some(text) = text {
@@ -944,6 +950,22 @@ impl Log {
         }
         self.written_texts = self.saved.queued.keys().cloned().collect();
         Ok(())
+    }
+
+    /// `look`'s alarms that no event has told yet.
+    fn alarms(
+        &self,
+        look: &Look,
+        tracked: &Tracked,
+        now: u64,
+    ) -> impl Iterator<Item = OfficeEvent> {
+        look.alarms.iter().filter_map(move |alarm| {
+            let key = format!("{TIMER}{}", alarm.key);
+            let id = format!("{}:{key}", look.row.session_id);
+            let text = alarm.text.clone();
+            (!self.ids.contains(&id))
+                .then(|| event(&look.row, tracked, Kind::Stuck, id, &key, text, now))
+        })
     }
 
     fn write_state(&mut self) -> io::Result<()> {
@@ -1054,6 +1076,7 @@ mod tests {
                 obs: obs.clone(),
                 failures,
                 alarms: Vec::new(),
+                stray: false,
                 queued,
             };
             self.log.step(&[look], self.now * 1000).unwrap();
@@ -1399,6 +1422,7 @@ mod tests {
             obs: at(1, Phase::done("a", "一")),
             failures: Vec::new(),
             alarms: Vec::new(),
+            stray: false,
             queued: BTreeMap::new(),
         };
         let failed = (0..10).any(|i| {
@@ -1446,6 +1470,7 @@ mod tests {
             obs: at(1, Phase::Working),
             failures: Vec::new(),
             alarms: vec![alarm(key)],
+            stray: false,
             queued: BTreeMap::new(),
         };
         w.log.step(&[look("over:1:1")], T0 * 1000).unwrap();
@@ -1678,6 +1703,7 @@ mod tests {
             obs: at(1, Phase::done("same", "好")),
             failures: Vec::new(),
             alarms: Vec::new(),
+            stray: false,
             queued: BTreeMap::new(),
         };
         for i in 0..10 {
@@ -1954,6 +1980,7 @@ mod tests {
             obs: at(2, Phase::Working),
             failures: Vec::new(),
             alarms: Vec::new(),
+            stray: false,
             queued: BTreeMap::new(),
         };
         assert!(
