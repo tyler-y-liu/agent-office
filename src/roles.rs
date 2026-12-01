@@ -2317,13 +2317,16 @@ mod tests {
                     "{lang:?} design card still says to change only the UI layer:\n{design}"
                 );
                 let pm = card(Role::Pm);
-                let (qa_before, own_run) = match lang {
-                    Lang::Zh => ("审查前要有测试的交回", "实现者自己跑过测试不算"),
-                    Lang::En => ("comes before review", "does not count"),
+                let (qa_and_review, own_run) = match lang {
+                    Lang::Zh => ("测试和审查都要有，并行看同一版", "实现者自己跑过测试不算"),
+                    Lang::En => (
+                        "needs both QA and review, in parallel on the same version",
+                        "does not count",
+                    ),
                 };
                 assert!(
-                    pm.contains(qa_before),
-                    "{lang:?} PM card can send a behaviour change to review with no QA hand-back:\n{pm}"
+                    pm.contains(qa_and_review),
+                    "{lang:?} PM card can finish a behaviour change without both QA and review:\n{pm}"
                 );
                 assert!(
                     pm.contains(own_run),
@@ -2387,6 +2390,7 @@ mod tests {
                         "满 2 小时就停",
                         "逾时停掉",
                         "等需求方同意再继续",
+                        "返工轮数不清零",
                         "上限优先于",
                     ],
                     Lang::En => [
@@ -2398,6 +2402,7 @@ mod tests {
                         "at 2 hours, stop",
                         "then stop them",
                         "continue only once the requester agrees",
+                        "the rework count does not",
                         "These limits override",
                     ],
                 };
@@ -2406,6 +2411,99 @@ mod tests {
                         assert!(
                             text.contains(rule),
                             "{lang:?} PM card lost {rule:?}:\n{text}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// The same night showed that a cap only stops a wrong direction, it does
+    /// not correct it. The PM sent every finding on to be fixed, QA went
+    /// looking for new scenarios each round, and the right fix sat outside a
+    /// limit the PM had set itself, so each patch brought the next bug. Each
+    /// role has to do its part to stop that, in the card every host gets.
+    #[test]
+    fn a_fix_that_does_not_hold_changes_direction_instead_of_adding_patches() {
+        // The PM, QA and the reviewer must sort by the same bar, or a nit one
+        // of them calls a must-fix starts another round.
+        let must_fix = [
+            "「必须修」只限：验收标准不过、主流程坏了、明显退步、丢数据、安全问题；后果严重的，少见也算。",
+            "\"Must fix\" means only: a failed acceptance criterion, a broken main flow, a clear regression, data loss or a security or safety problem; severe ones count even when rare.",
+        ];
+        let rules: [(&[Role], [&str; 2]); 11] = [
+            (&[Role::Pm, Role::Qa, Role::Reviewer], must_fix),
+            (
+                &[Role::Pm],
+                ["其余记为后续，不返工", "become follow-ups, not rework"],
+            ),
+            (
+                &[Role::Pm],
+                [
+                    "挡住正确做法就放开；需求方定的先问",
+                    "blocks the right approach, lift it; if the requester set it, ask first",
+                ],
+            ),
+            (
+                &[Role::Pm],
+                [
+                    "同一处（同一段逻辑或机制）又冒出必须修的问题，就不再打补丁：先派架构查根因",
+                    "the same area (the same logic or mechanism) turns up another must-fix, stop patching: have the architect find the root cause",
+                ],
+            ),
+            (
+                &[Role::Architect],
+                ["不交补丁清单", "not a list of patches"],
+            ),
+            (
+                &[Role::Architect],
+                [
+                    "正确做法超出给定范围就直说",
+                    "If the right approach goes beyond the scope you were given, say so",
+                ],
+            ),
+            (
+                &[Role::Frontend, Role::Backend, Role::Devops],
+                [
+                    "先复现、找到根因再改；只修派给你的",
+                    "find the root cause first; fix only what you were given",
+                ],
+            ),
+            (
+                &[Role::Frontend, Role::Backend, Role::Devops],
+                [
+                    "第二次还不好（前几轮也算），或要不断加特殊情况、状态、重试才能补上，就停手交回",
+                    "If the second fails too (earlier rounds count), or it takes ever more special cases, states or retries, stop and hand back",
+                ],
+            ),
+            (
+                &[Role::Qa],
+                [
+                    "测完这份清单就停，不再一轮轮找新场景",
+                    "Stop when the list is done; don't keep hunting for new scenarios",
+                ],
+            ),
+            (
+                &[Role::Pm, Role::Qa],
+                [
+                    "复测只看修复、受影响的行为和主流程，再跑一次全量",
+                    "retest covers the fix, the behaviour it affects and the main flow, then runs the full suite once",
+                ],
+            ),
+            (
+                &[Role::Reviewer],
+                ["先判断做法对不对", "First judge the approach"],
+            ),
+        ];
+        for (lang, i) in [(Lang::Zh, 0), (Lang::En, 1)] {
+            with(lang, || {
+                for (roles, rule) in rules {
+                    for role in roles {
+                        let c = card(*role);
+                        assert!(
+                            c.contains(rule[i]),
+                            "{role:?} {lang:?} card lost {:?}:\n{c}",
+                            rule[i]
                         );
                     }
                 }
