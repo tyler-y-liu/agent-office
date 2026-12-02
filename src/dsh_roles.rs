@@ -30,13 +30,13 @@ fn dsh_brief(post: &crate::roles::Post) -> Result<String> {
     }
     let out = body
         .replace(
-            "用 Agent 工具派活，subagent_type 写角色名；",
-            "用 subagent 工具派活，agent_preset 写角色名；",
+            "用 Agent 工具派活，subagent_type 写",
+            "用 subagent 工具派活，agent_preset 写",
         )
         .replace("没有 Agent 工具就", "没有 subagent 工具就")
         .replace(
-            "Hand out work with the Agent tool, with the role name as subagent_type;",
-            "Hand out work with the subagent tool, with the role name as agent_preset;",
+            "Hand out work with the Agent tool, with an office-* role name as subagent_type",
+            "Hand out work with the subagent tool, with an office-* role name as agent_preset",
         )
         .replace("Without the Agent tool", "Without the subagent tool");
     anyhow::ensure!(

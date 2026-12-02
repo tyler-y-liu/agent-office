@@ -39,8 +39,8 @@ pub fn refusal(payload: &Value, now: SystemTime) -> Option<String> {
     }
     let hours = TASK_LIMIT.as_secs() / 3600;
     Some(crate::tr!(
-        "需求方已经 {hours} 小时没发话，按 PM 规则第 7 条该停了：不再派活，只让在跑的角色收尾（10 分钟后连消息也发不出），报进度、剩余和预计时间，然后结束本轮，等需求方回复后再继续。",
-        "The requester has not spoken for {hours} hours, so rule 7 says stop: hand out no more work, only tell running roles to wrap up (after 10 minutes not even messages go out), report progress, what is left and an estimate, then end the turn and wait for their reply."
+        "需求方已经 {hours} 小时没发话，按 PM 规则该停了：不再派活，只让在跑的角色收尾（10 分钟后连消息也发不出），报进度、剩余和预计时间，然后结束本轮，等需求方回复后再继续。",
+        "The requester has not spoken for {hours} hours, so the PM rules say stop: hand out no more work, only tell running roles to wrap up (after 10 minutes not even messages go out), report progress, what is left and an estimate, then end the turn and wait for their reply."
     ))
 }
 
