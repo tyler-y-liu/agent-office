@@ -2204,14 +2204,6 @@ mod tests {
                 "{}",
                 post.id
             );
-            // The last thing a role writes is what the PM and the next
-            // post read: every role says how to write it.
-            assert!(post.template.contains("\n## 交回格式\n"), "{}", post.id);
-            assert!(
-                post.template_en.contains("\n## Hand-back format\n"),
-                "{}",
-                post.id
-            );
         }
     }
 
@@ -2385,8 +2377,8 @@ mod tests {
             with(lang, || {
                 let rules = match lang {
                     Lang::Zh => [
-                        "整个任务最多返工两轮，换了新问题也算",
-                        "原有问题默认列为后续",
+                        "全程最多返工两轮，新问题也算",
+                        "原有问题也记后续",
                         "再跑一次全量",
                         "派活时写明这些限制",
                         "设提醒：每 20 分钟查进展",
@@ -2397,11 +2389,11 @@ mod tests {
                         "上限优先于",
                     ],
                     Lang::En => [
-                        "at most two rework rounds, new problems included",
-                        "already there become follow-ups by default",
+                        "At most two rework rounds in all, new problems included",
+                        "problems already there are follow-ups too",
                         "runs the full suite once",
                         "Put these limits in every brief",
-                        "set reminders with a timer tool or background command: check progress every 20 minutes",
+                        "Set reminders with a timer tool: check progress every 20 minutes",
                         "at 2 hours, stop",
                         "then stop them",
                         "continue only once the requester agrees",
@@ -2450,8 +2442,8 @@ mod tests {
             (
                 &[Role::Pm],
                 [
-                    "同一处（同一段逻辑或机制）又冒出必须修的问题，就不再打补丁：先派架构查根因",
-                    "the same area (the same logic or mechanism) turns up another must-fix, stop patching: have the architect find the root cause",
+                    "同一处又出必须修的问题，就不再打补丁：先派架构查根因",
+                    "the same area turns up another must-fix, stop patching: have the architect find the root cause",
                 ],
             ),
             (

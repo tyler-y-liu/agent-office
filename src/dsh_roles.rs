@@ -30,20 +30,15 @@ fn dsh_brief(post: &crate::roles::Post) -> Result<String> {
     }
     let out = body
         .replace(
-            "用 Agent 工具派活，subagent_type 写角色名。",
-            "用 subagent 工具派活，agent_preset 写角色名。",
+            "用 Agent 工具派活，subagent_type 写角色名；",
+            "用 subagent 工具派活，agent_preset 写角色名；",
         )
-        .replace("你手上没有 Agent 工具时", "你手上没有 subagent 工具时")
+        .replace("没有 Agent 工具就", "没有 subagent 工具就")
         .replace(
-            "（TodoWrite、TaskCreate、update_plan，有哪个用哪个）",
-            "（todo_write）",
+            "Hand out work with the Agent tool, with the role name as subagent_type;",
+            "Hand out work with the subagent tool, with the role name as agent_preset;",
         )
-        .replace(
-            "Hand out work with the Agent tool, with the role name as subagent_type.",
-            "Hand out work with the subagent tool, with the role name as agent_preset.",
-        )
-        .replace("Without the Agent tool", "Without the subagent tool")
-        .replace("(TodoWrite, TaskCreate, update_plan)", "(todo_write)");
+        .replace("Without the Agent tool", "Without the subagent tool");
     anyhow::ensure!(
         !out.contains("subagent_type")
             && !out.contains("Agent tool")
