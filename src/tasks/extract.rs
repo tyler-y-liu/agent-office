@@ -1103,6 +1103,11 @@ fn head_identity(f: &mut File) -> Option<(Option<Role>, Option<String>)> {
     Some((t.role, t.agent_type))
 }
 
+/// The role a transcript's head gives its session, if any.
+pub(crate) fn role_at(path: &Path) -> Option<Role> {
+    head_identity(&mut File::open(path).ok()?)?.0
+}
+
 /// When the last turn to begin in the first `end` bytes of `path` did, with
 /// the line across that point. Read through once, a line at a time.
 fn turn_start_before(path: &Path, end: u64) -> std::io::Result<Option<SystemTime>> {

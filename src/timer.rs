@@ -10,7 +10,7 @@ use crate::panel;
 use crate::tasks::{TaskView, TaskViews};
 
 /// The PM role's own limit; told again each time as long has passed.
-const TASK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const TASK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Work killed with its host never says it ended: nothing written for this
 /// long is left alone, or it would be told of for ever.
 const GIVEN_UP: Duration = Duration::from_secs(4 * 60 * 60);

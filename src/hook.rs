@@ -77,7 +77,8 @@ pub fn prepare_socket_dir(socket: &std::path::Path) -> Result<()> {
 }
 
 /// `agent-office hook`. Claude Code waits on every hook, so this never fails,
-/// never prints and gives up quickly: with no office running the event is
+/// prints only the answers a CLI reads (Cursor's go-ahead, a PM's refusal in
+/// [`crate::gate`]) and gives up quickly: with no office running the event is
 /// simply not seen.
 ///
 /// `source` is the CLI a non-Claude caller speaks for (`--source dsh`): the
@@ -106,7 +107,27 @@ pub fn forward(source: Option<&str>) {
             return;
         }
     }
+    if source.is_none()
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(reason) = crate::gate::refusal(&v, std::time::SystemTime::now())
+    {
+        println!("{}", deny(&reason));
+        // The call never runs, so the office must not draw it starting.
+        return;
+    }
     send(&raw, source, &socket_path());
+}
+
+/// Claude Code's answer that refuses a tool call, with the reason the model
+/// reads in place of the tool's result.
+fn deny(reason: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
 }
 
 fn send(raw: &str, source: Option<&str>, socket: &std::path::Path) -> Option<()> {

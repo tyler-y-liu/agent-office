@@ -16,6 +16,7 @@ mod dsh_roles;
 mod events;
 mod floating;
 mod fun;
+mod gate;
 mod hook;
 mod i18n;
 mod jump;
