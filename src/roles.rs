@@ -1463,6 +1463,29 @@ impl From<String> for StartError {
     }
 }
 
+/// The CLI refuses a directory nobody accepted the trust prompt in, before it
+/// starts anything. Matched on its English text: a reworded message falls
+/// back to the generic failure.
+fn untrusted(stdout: &str, stderr: &str) -> bool {
+    [stdout, stderr]
+        .iter()
+        .any(|s| s.contains("Workspace not trusted"))
+}
+
+/// Nothing ran, so the page can say "not dispatched" instead of sending the
+/// owner to look for a session that never started; and the fix only works at
+/// the Mac.
+fn untrusted_error(dir: &Path) -> StartError {
+    StartError {
+        code: Code::HostDown,
+        error: format!(
+            "没有派出去：Claude 还没信任这个目录。在 Mac 终端里进 {} 运行一次 claude，接受信任提示后再派",
+            dir.display()
+        ),
+        unsent: true,
+    }
+}
+
 /// Run `claude <args>` in `dir` as a background session and return its full
 /// session id.
 fn start_bg(bin: &Path, dir: &Path, args: &[String]) -> Result<String, StartError> {
@@ -1482,6 +1505,7 @@ fn start_bg(bin: &Path, dir: &Path, args: &[String]) -> Result<String, StartErro
                 "claude 超时没有返回，不确定会话有没有开工。别重派：在 Mac 上用 claude agents 看看",
             ));
         }
+        (None, Some(_)) if untrusted(&stdout, &stderr) => return Err(untrusted_error(dir)),
         (_, Some(status)) => {
             let err = last_line(&stderr);
             let code = status
@@ -3749,6 +3773,30 @@ mod tests {
         drop(file);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode is {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An untrusted directory started nothing. Called "unsure", the page sent
+    /// its owner to look for a session that never existed, with the CLI's
+    /// English as the only hint; it has to say "not dispatched" and the fix.
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_directory_is_a_sure_refusal_that_says_how_to_fix_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("untrusted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"Workspace not trusted. Run \\`claude\\` in $PWD once and accept the trust prompt, then retry.\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = start_bg(&bin, &dir, &["--bg".into()]).unwrap_err();
+        assert!(e.unsent, "nothing ran");
+        assert!(e.error.contains("信任") && e.error.contains(&dir.display().to_string()), "{}", e.error);
+        let v = submit_failure("claude", "pm", "/d", e, Some("op"));
+        assert_eq!(v["retry"], "new_op");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
