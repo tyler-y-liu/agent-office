@@ -49,7 +49,7 @@ async function clean() {
 afterEach(clean);
 after(async () => { await clean(); rmSync(HOME, { recursive: true, force: true }); });
 
-const { checkDispatch, checkTask, allowedDir, readLedger, parseArchived, recentRows, pickSnapshot, stateMessage, STATE_BYTES, respond, startBridge, Refusal, hideOther, noResend, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, once, within, transcriptReply, readTranscript, transcriptStats, handle, transcriptRev, TRANSCRIPT_FORMAT } = await import('./bridge.mjs');
+const { cliPlain, checkDispatch, checkTask, allowedDir, readLedger, parseArchived, recentRows, pickSnapshot, stateMessage, STATE_BYTES, respond, startBridge, Refusal, hideOther, noResend, listDirs, parseTranscript, parseWorktrees, findTranscript, loadConfig, parseLedger, once, within, transcriptReply, readTranscript, transcriptStats, handle, transcriptRev, TRANSCRIPT_FORMAT } = await import('./bridge.mjs');
 
 const dirs = [{ path: '/code/app', name: 'app' }];
 
@@ -64,6 +64,24 @@ test('dispatch goes only to a repository the Mac offered', () => {
   assert.match(checkDispatch({ ...ok, role: 'root' }, dirs), /角色/);
   assert.match(checkDispatch({ ...ok, task: '  ' }, dirs), /空/);
   assert.equal(checkDispatch({ ...ok, role: 'qa', host: 'cursor' }, dirs), null);
+});
+
+test('plain is a role only when the CLI takes it, and only on Claude', () => {
+  // An older CLI reads `--plain` as a word of the task. cursor-agent would run
+  // the task as its own option or subcommand (`- x`, `--version`, `logout`).
+  const plain = { host: 'claude', role: 'plain', dir: '/code/app', task: '看看' };
+  assert.match(checkDispatch(plain, dirs), /还不支持直接对话/);
+  assert.equal(checkDispatch(plain, dirs, true), null);
+  assert.equal(checkDispatch({ ...plain, host: 'cursor' }, dirs, true), '直接对话目前只支持 Claude');
+  assert.equal(checkDispatch({ ...plain, host: 'dsh' }, dirs, true), '直接对话目前只支持 Claude');
+  assert.match(checkDispatch({ ...plain, task: ' ' }, dirs, true), /空/);
+});
+
+test('ended plain sessions stay on the list; only copies leave it', () => {
+  // `plain` is a role on the wire: an empty one is what marks a copy.
+  const row = (id, role) => ({ session_id: id, host: 'claude', role, dir: '/code/app', task: 't' });
+  const shown = recentRows([row('p', 'plain'), row('c', ''), row('q', 'qa')]).map((r) => r.session_id);
+  assert.deepEqual(shown, ['p', 'q']);
 });
 
 // ── acting on tasks, with a stand-in for the agent-office binary ───────────
@@ -86,6 +104,13 @@ if (args.join(' ') === 'say --task') {
   if (plan.version === 2) console.log(JSON.stringify({ ok: false, op: 'say', code: 'bad_request', error: 'x', retry: 'never' }));
   else console.error(plan.version === 1 ? 'Error: 用法：agent-office say --host claude|cursor --session <id> --dir <目录> -- <消息>' : 'boom');
   process.exit(2);
+}
+if (args[0] === 'dispatch' && args.includes('--plain') && args.at(-1) === '--') {
+  // The plain question, answered as the CLI with \`--plain\` and as one before it.
+  fs.appendFileSync(at('probes'), args.join(' ') + '\\n');
+  const error = plan.plain ? '--submit 要带任务' : '用法：agent-office dispatch (--role <角色> | --auto) [任务…]';
+  console.log(JSON.stringify({ ok: false, op: 'dispatch', op_id: '', code: 'bad_request', retry: 'never', host: '', role: '', dir: '', error }));
+  process.exit(1);
 }
 fs.appendFileSync(at('calls.jsonl'), JSON.stringify(args) + '\\n');
 fs.writeFileSync(at('pid'), String(process.pid));
@@ -185,6 +210,42 @@ test('a dispatch carries its id to the CLI', async () => {
   const r = await o.ask('dispatch', { host: 'claude', role: 'auto', dir: o.at('root/app'), task: '--op-id x', client_id: OP1 });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.deepEqual(o.calls(), [['dispatch', '--submit', '--op-id', OP1, '--agent', 'claude', '--auto', '--dir', o.at('root/app'), '--', '--op-id x']]);
+});
+
+test('the plain probe tells the new CLI from the old, and the page hears it in caps', async () => {
+  // Offered to an older CLI, a plain dispatch would start a role-less parse
+  // error at best; offered nowhere, the page could never start one.
+  const nu = office({ plain: true });
+  const old = office();
+  assert.equal(await cliPlain(nu.cfg), true);
+  assert.equal(await cliPlain(nu.cfg), true);
+  assert.equal(readFileSync(nu.at('bin/probes'), 'utf8'), 'dispatch --submit --plain --op-id f1a1e000-0000-4000-8000-000000000000 --\n', 'asked once while the binary stays');
+  assert.equal(await cliPlain(old.cfg), false);
+  assert.deepEqual([...nu.calls(), ...old.calls()], [], 'the probe starts nothing');
+  const caps = (plain) => JSON.parse(stateMessage({ agents: [], tasks: [] }, { cfg: nu.cfg, cli: 2, plain })).state.caps.ops;
+  assert.ok(caps(true).includes('plain'));
+  assert.ok(!caps(false).includes('plain'));
+  assert.equal(JSON.parse(stateMessage({ agents: [], tasks: [] }, { cfg: nu.cfg, cli: 1, plain: true })).state.caps, undefined);
+});
+
+test('a plain dispatch reaches the CLI as --plain with no role, and only where it is taken', async () => {
+  const o = office({ plain: true });
+  const r = await o.ask('dispatch', { host: 'claude', role: 'plain', dir: o.at('root/app'), task: '--role qa', client_id: OP1 });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(o.calls(), [['dispatch', '--submit', '--op-id', OP1, '--agent', 'claude', '--plain', '--dir', o.at('root/app'), '--', '--role qa']]);
+  const old = office();
+  const no = await old.ask('dispatch', { host: 'claude', role: 'plain', dir: old.at('root/app'), task: 'x', client_id: OP1 });
+  assert.equal(no.detail.code, 'bad_request');
+  assert.match(no.error, /还不支持直接对话/);
+  assert.deepEqual(old.calls(), []);
+  // Not on Cursor: cursor-agent would run the task as an option or a
+  // subcommand. Refused before the CLI, so nothing is started.
+  for (const [host, task] of [['cursor', '- 看看日志'], ['cursor', 'logout'], ['dsh', 'x']]) {
+    const no = await o.ask('dispatch', { host, role: 'plain', dir: o.at('root/app'), task, client_id: randomUUID() });
+    assert.equal(no.detail.code, 'bad_request');
+    assert.equal(no.error, '直接对话目前只支持 Claude');
+  }
+  assert.equal(o.calls().length, 1);
 });
 
 test('a task older than the 30 the page lists can still be acted on', async () => {

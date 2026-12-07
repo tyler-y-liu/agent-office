@@ -2333,6 +2333,36 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A plain session is recorded as `plain`, never with no role: an empty
+    /// role is how a copy is told, and a copy drops off the page's lists.
+    /// Both a row written now and one imported keep it, as `plain`.
+    #[test]
+    fn a_plain_row_is_its_own_task_and_never_a_copy() {
+        let root = scratch("plain");
+        let store = upgrading(&root);
+        append(
+            &root.join("old/dispatched.jsonl"),
+            &old_line("imported", "claude", "plain"),
+        );
+        store
+            .migrate_with(|_| Lineage {
+                ids: Vec::new(),
+                source: None,
+                sure: true,
+            })
+            .unwrap();
+        let fresh = LedgerRow::new("fresh", "claude", crate::roles::PLAIN, "/abs", "只回复 ok");
+        store.append_ledger(fresh).unwrap();
+        let rows = store.ledger().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.copy_of, None, "{}", row.session_id);
+            let task = Task::from_files(&store, row, &rows, &[]);
+            assert_eq!((task.role.as_str(), task.copy_of), ("plain", None));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The ledger is what a remote page may control. One another user left in
     /// the shared `/tmp` would let them add to it.
     #[test]

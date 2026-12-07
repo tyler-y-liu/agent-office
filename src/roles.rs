@@ -223,6 +223,10 @@ pub const ROSTER: &[Post] = &[
 /// never read as one of ours.
 const PREFIX: &str = "office-";
 
+/// What the ledger, events and receipts record for a session started with no
+/// role. Never left empty: an empty role marks a copy, which drops off lists.
+pub const PLAIN: &str = "plain";
+
 impl Role {
     pub fn post(self) -> &'static Post {
         ROSTER
@@ -865,7 +869,8 @@ pub fn repo_root(dir: &Path) -> PathBuf {
 /// What `agent-office dispatch` was asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dispatch {
-    pub role: Role,
+    /// `None` is `--plain`: no role card, the task is the whole prompt.
+    pub role: Option<Role>,
     pub backend: Backend,
     pub dir: Option<PathBuf>,
     pub task: String,
@@ -876,11 +881,25 @@ pub struct Dispatch {
     pub op_id: Option<String>,
 }
 
+/// What `--submit` with no task says. The bridge tells a CLI that knows
+/// `--plain` by this answer to an empty plain dispatch.
+pub(crate) const SUBMIT_NEEDS_TASK: &str = "--submit 要带任务";
+
+/// Only Claude takes a plain task: cursor-agent reads its prompt from the
+/// arguments, so a task like `- x`, `--version` or `logout` would run as an
+/// option or a subcommand instead.
+const PLAIN_CLAUDE_ONLY: &str = "直接对话目前只支持 Claude";
+
+/// The role a receipt and the ledger record.
+fn role_wire(role: Option<Role>) -> &'static str {
+    role.map_or(PLAIN, |r| r.post().id)
+}
+
 fn roster_ids() -> String {
     ROSTER.iter().map(|p| p.id).collect::<Vec<_>>().join("、")
 }
 
-const DISPATCH_USAGE: &str = "用法：agent-office dispatch (--role <角色> | --auto) [--agent claude|dsh|cursor] [--dir <目录>] [--terminal | --submit [--op-id <UUID>]] [任务…]";
+const DISPATCH_USAGE: &str = "用法：agent-office dispatch (--role <角色> | --auto | --plain) [--agent claude|dsh|cursor] [--dir <目录>] [--terminal | --submit [--op-id <UUID>]] [任务…]";
 
 /// `dispatch`'s arguments: a role or `--auto` (the PM), and the words left
 /// over are the task.
@@ -892,6 +911,8 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
     let (mut role, mut dir, mut terminal, mut submit, mut words) =
         (None, None, false, false, task_tail);
     let mut op_id = None;
+    let mut plain = false;
+    let one = "--role、--auto 和 --plain 只能选一个";
     let mut it = args.iter();
     while let Some(&a) = it.next() {
         match a {
@@ -899,12 +920,16 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
                 let id = it.next().context(DISPATCH_USAGE)?;
                 let r = Role::of_id(id)
                     .with_context(|| format!("没有 {id} 这个角色，可选：{}", roster_ids()))?;
-                anyhow::ensure!(role.is_none(), "--role 和 --auto 只能选一个");
+                anyhow::ensure!(role.is_none() && !plain, one);
                 role = Some(r);
             }
             "--auto" => {
-                anyhow::ensure!(role.is_none(), "--role 和 --auto 只能选一个");
+                anyhow::ensure!(role.is_none() && !plain, one);
                 role = Some(Role::Pm);
+            }
+            "--plain" => {
+                anyhow::ensure!(role.is_none() && !plain, one);
+                plain = true;
             }
             "--dir" => dir = Some(PathBuf::from(it.next().context(DISPATCH_USAGE)?)),
             "--terminal" => {
@@ -925,12 +950,26 @@ pub fn parse_dispatch(args: &[&str]) -> Result<Dispatch> {
         }
     }
     anyhow::ensure!(submit || op_id.is_none(), "--op-id 只能和 --submit 一起用");
-    let role = role.with_context(|| format!("{DISPATCH_USAGE}\n角色：{}", roster_ids()))?;
+    // Only the page starts a plain session, and only through `--submit`.
+    anyhow::ensure!(submit || !plain, "--plain 只能和 --submit 一起用");
+    if !plain {
+        role = Some(role.with_context(|| format!("{DISPATCH_USAGE}\n角色：{}", roster_ids()))?);
+    }
     let task = words.join(" ");
     // An empty `--submit` would start a host with nothing to do, and the
     // receipt could not say what was started. The prefill path still may.
+    // The bridge's plain probe relies on this text: keep it as it is.
     if submit && task.trim().is_empty() {
-        anyhow::bail!("--submit 要带任务");
+        anyhow::bail!(SUBMIT_NEEDS_TASK);
+    }
+    if plain {
+        // A plain prompt is sent as typed: one opening with a marker would be
+        // read as that role, a PM's included, and held by its gate.
+        anyhow::ensure!(
+            !task.trim_start().starts_with("[office:"),
+            "直接对话的任务不能以 [office: 开头"
+        );
+        anyhow::ensure!(backend == Backend::Claude, PLAIN_CLAUDE_ONLY);
     }
     Ok(Dispatch {
         role,
@@ -1393,21 +1432,31 @@ fn receipt_json(
 /// Arguments for `claude --bg`. The agent file brings the card, so the prompt
 /// is the marker and the task. No desktop link, no `--bare`, no `--print`.
 /// No `--session-id` either: `--bg` picks the id itself and ignores one given.
-pub(crate) fn claude_submit_args(role: Role, task: &str) -> Vec<String> {
-    vec![
-        "--bg".into(),
-        "--agent".into(),
-        role.agent_name(),
+/// A plain one (`role` `None`) gets neither agent nor marker: its prompt is
+/// the task as typed.
+pub(crate) fn claude_submit_args(role: Option<Role>, task: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--bg".into()];
+    if let Some(role) = role {
+        args.extend(["--agent".into(), role.agent_name()]);
+    }
+    args.extend([
         "-n".into(),
-        session_name(role, task),
+        role.map_or_else(
+            || crate::text::truncate_cells(task.trim(), 24),
+            |r| session_name(r, task),
+        ),
         "--permission-mode".into(),
         "bypassPermissions".into(),
         // It takes several values, so it needs the `=`, and the prompt the
         // `--`. A wake keeps it.
         "--disallowedTools=AskUserQuestion".into(),
         "--".into(),
-        remote_prompt(&prompt(role, task, false)),
-    ]
+        role.map_or_else(
+            || task.to_owned(),
+            |r| remote_prompt(&prompt(r, task, false)),
+        ),
+    ]);
+    args
 }
 
 /// A background session started while the CLI is signed out sits blocked on
@@ -1730,19 +1779,21 @@ fn submit_dsh(role: Role, dir: &Path, task: &str) -> Result<String, StartError> 
 /// has its id with it: without one, nobody could look at it or stop it.
 fn submit(
     backend: Backend,
-    role: Role,
+    role: Option<Role>,
     dir: &Path,
     task: &str,
     bin: Option<&Path>,
     begun: Option<&mut Begun>,
 ) -> Result<crate::store::LedgerRow, (StartError, Option<String>)> {
-    let started = match (backend, bin) {
-        (Backend::Claude, Some(bin)) => start_bg(bin, dir, &claude_submit_args(role, task)),
-        (Backend::Cursor, Some(bin)) => submit_cursor(bin, role, dir, task, begun),
-        _ => submit_dsh(role, dir, task),
+    let started = match (backend, bin, role) {
+        (Backend::Claude, Some(bin), _) => start_bg(bin, dir, &claude_submit_args(role, task)),
+        (Backend::Cursor, Some(bin), Some(role)) => submit_cursor(bin, role, dir, task, begun),
+        (_, _, Some(role)) => submit_dsh(role, dir, task),
+        // `parse_dispatch` already refuses this; nothing is started.
+        (_, _, None) => Err(StartError::from(PLAIN_CLAUDE_ONLY.to_owned())),
     };
     let id = started.map_err(|e| (e, None))?;
-    let (host, role) = (host_wire(backend), role.post().id);
+    let (host, role) = (host_wire(backend), role_wire(role));
     let row = crate::store::LedgerRow::new(&id, host, role, &dir.display().to_string(), task);
     crate::store::Store::from_env()
         .append_ledger(row)
@@ -1754,13 +1805,13 @@ fn submit(
 
 fn dispatch_submit(
     backend: Backend,
-    role: Role,
+    role: Option<Role>,
     dir: &Path,
     task: &str,
     op_id: Option<&str>,
 ) -> Result<String> {
     use crate::store::{OpKind, OpStart, Store};
-    let (host, role_id) = (host_wire(backend), role.post().id);
+    let (host, role_id) = (host_wire(backend), role_wire(role));
     let dir_text = dir.display().to_string();
     let receipt = |done: Result<crate::store::LedgerRow, (StartError, Option<String>)>| match done {
         Ok(row) => {
@@ -1940,7 +1991,7 @@ pub fn dispatch(
     submit: bool,
 ) -> Result<String> {
     if submit {
-        return dispatch_submit(backend, role, dir, task, None);
+        return dispatch_submit(backend, Some(role), dir, task, None);
     }
     folder_ready(dir)?;
     if let Some(why) = not_ready(backend, role, terminal) {
@@ -2128,7 +2179,7 @@ pub fn dispatch_cli(args: &[&str]) -> Result<()> {
         let dir = match resolve_dir(d.dir.as_deref()) {
             Ok(dir) => dir,
             Err(error) => {
-                let (host, role) = (host_wire(d.backend), d.role.post().id);
+                let (host, role) = (host_wire(d.backend), role_wire(d.role));
                 let op_id = d.op_id.as_deref();
                 let line = unclaimed(host, role, &label, Code::BadRequest, error, op_id);
                 exit_submit(line.to_string())
@@ -2146,6 +2197,7 @@ pub fn dispatch_cli(args: &[&str]) -> Result<()> {
     }
     // A directory named is taken as it is, a worktree included; run from
     // inside a worktree, the session goes to its repository instead.
+    let role = d.role.context("--plain 只能和 --submit 一起用")?;
     let dir = match d.dir {
         Some(p) => p
             .canonicalize()
@@ -2154,7 +2206,7 @@ pub fn dispatch_cli(args: &[&str]) -> Result<()> {
     };
     println!(
         "{}",
-        dispatch(d.backend, d.role, &dir, &d.task, d.terminal, false)?
+        dispatch(d.backend, role, &dir, &d.task, d.terminal, false)?
     );
     Ok(())
 }
@@ -2994,7 +3046,7 @@ mod tests {
         assert_eq!(
             d,
             Dispatch {
-                role: Role::Qa,
+                role: Some(Role::Qa),
                 backend: Backend::Claude,
                 dir: Some("/x".into()),
                 task: "跑 测试".into(),
@@ -3004,11 +3056,11 @@ mod tests {
             }
         );
         let auto = parse_dispatch(&["--auto", "--terminal", "做个功能"]).unwrap();
-        assert_eq!((auto.role, auto.terminal), (Role::Pm, true));
+        assert_eq!((auto.role, auto.terminal), (Some(Role::Pm), true));
         let dsh = parse_dispatch(&["--role", "reviewer", "--agent", "dsh", "审查"]).unwrap();
         assert_eq!(
             (dsh.role, dsh.backend, dsh.task.as_str()),
-            (Role::Reviewer, Backend::Dsh, "审查")
+            (Some(Role::Reviewer), Backend::Dsh, "审查")
         );
         assert!(parse_dispatch(&["--role", "qa", "--agent"]).is_err());
         assert!(parse_dispatch(&["--role", "qa", "--agent", "other"]).is_err());
@@ -3488,7 +3540,7 @@ mod tests {
         assert_eq!(
             (d.role, d.backend, d.task.as_str(), d.dir.as_deref()),
             (
-                Role::Backend,
+                Some(Role::Backend),
                 Backend::Claude,
                 "写接口",
                 Some(Path::new("/tmp/x"))
@@ -3586,7 +3638,7 @@ mod tests {
     /// would only prefill.
     #[test]
     fn claude_submit_backgrounds_a_session_and_does_not_open_a_link() {
-        let args = claude_submit_args(Role::Backend, "写接口");
+        let args = claude_submit_args(Some(Role::Backend), "写接口");
         assert_eq!(args[0], "--bg");
         // `--bg` ignores a given id and warns on stderr; the id is read back instead.
         assert!(!args.iter().any(|a| a == "--session-id"));
@@ -3656,6 +3708,127 @@ mod tests {
         assert_eq!(
             parse_marker(prompt).map(|(role, _)| role),
             Some(Role::Backend)
+        );
+    }
+
+    /// The page's "direct chat" is one plain session the owner talks to as
+    /// is. Mixed with a role it would be neither; without `--submit` there is
+    /// no page waiting for its receipt; a task opening with a marker would be
+    /// read as that role (a PM's gate included); only Claude takes one.
+    #[test]
+    fn plain_is_submit_only_alone_unmarked_and_claude_only() {
+        let d = parse_dispatch(&[
+            "--submit",
+            "--plain",
+            "--dir",
+            "/tmp/x",
+            "--",
+            "看看这个仓库",
+        ])
+        .unwrap();
+        assert_eq!(
+            (d.role, d.backend, d.task.as_str(), d.submit),
+            (None, Backend::Claude, "看看这个仓库", true)
+        );
+        for mixed in [
+            &["--submit", "--plain", "--role", "qa", "--", "x"][..],
+            &["--submit", "--role", "qa", "--plain", "--", "x"],
+            &["--submit", "--plain", "--auto", "--", "x"],
+            &["--submit", "--auto", "--plain", "--", "x"],
+            &["--submit", "--plain", "--plain", "--", "x"],
+        ] {
+            let e = parse_dispatch(mixed).unwrap_err().to_string();
+            assert!(e.contains("只能选一个"), "{mixed:?}: {e}");
+        }
+        let e = parse_dispatch(&["--plain", "--", "x"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--submit"), "{e}");
+        assert!(parse_dispatch(&["--plain", "--terminal", "--", "x"]).is_err());
+        for marked in [
+            "[office:pm] 派活",
+            "  [office:qa] 跑测试",
+            "[office:nobody] x",
+        ] {
+            assert!(
+                parse_dispatch(&["--submit", "--plain", "--", marked]).is_err(),
+                "{marked}"
+            );
+        }
+        // Quoted mid-text it is only text.
+        assert!(parse_dispatch(&["--submit", "--plain", "--", "解释 [office:pm] 标记"]).is_ok());
+        // Refused while parsing, so nothing is started. cursor-agent takes
+        // its prompt as an argument: these would run as an option or a
+        // subcommand (`--version` would even "succeed" with an empty session).
+        for task in ["- 看看日志", "--version", "logout", "x"] {
+            for agent in ["cursor", "dsh"] {
+                let e = parse_dispatch(&["--submit", "--plain", "--agent", agent, "--", task])
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(e, "直接对话目前只支持 Claude", "{agent} {task}");
+            }
+        }
+        // After `--` it is the task's own word, as before.
+        let literal = parse_dispatch(&["--submit", "--role", "qa", "--", "--plain"]).unwrap();
+        assert_eq!(
+            (literal.role, literal.task.as_str()),
+            (Some(Role::Qa), "--plain")
+        );
+    }
+
+    /// The bridge offers "direct chat" only when the CLI answers an empty
+    /// plain dispatch with exactly this, which no CLI before `--plain` says
+    /// (it stops at the missing role, reading `--plain` as a task word).
+    /// Neither answer starts anything.
+    #[test]
+    fn an_empty_plain_dispatch_answers_with_the_text_the_bridge_probes_for() {
+        let id = "8a7d0c4e-5b2f-4e61-9d3a-0c1b2a3f4e5d";
+        let e = parse_dispatch(&["--submit", "--plain", "--op-id", id, "--"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "--submit 要带任务");
+        assert_eq!(e, SUBMIT_NEEDS_TASK);
+        // What a CLI without `--plain` made of the same words.
+        let old = parse_dispatch(&["--submit", "--op-id", id, "--"])
+            .unwrap_err()
+            .to_string();
+        assert_ne!(old, SUBMIT_NEEDS_TASK);
+    }
+
+    /// `plain` is what the ledger records instead of a role, so no role may
+    /// ever have that id, or a plain session would be read as one.
+    #[test]
+    fn plain_is_no_role_on_the_roster() {
+        assert!(ROSTER.iter().all(|p| p.id != PLAIN));
+        assert_eq!(Role::of_id(PLAIN), None);
+        assert_eq!(role_wire(None), "plain");
+        assert_eq!(role_wire(Some(Role::Qa)), "qa");
+    }
+
+    /// A plain session is what the owner would get typing in a terminal: no
+    /// agent, no marker, no card, no remote rule, the task as its whole first
+    /// prompt. Nobody is at the Mac, so the native question tool stays off.
+    #[test]
+    fn plain_submit_sends_the_task_as_typed_with_no_agent() {
+        let task = "只回复 ok\n第二行";
+        let args = claude_submit_args(None, task);
+        assert_eq!(args[0], "--bg");
+        assert!(!args.iter().any(|a| a == "--agent"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "bypassPermissions"])
+        );
+        let n = args.len();
+        assert_eq!(
+            &args[n - 3..],
+            ["--disallowedTools=AskUserQuestion", "--", task]
+        );
+        let name = &args[args.iter().position(|a| a == "-n").unwrap() + 1];
+        assert!(task.starts_with(name.trim_end_matches('…')), "{name}");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("[office:") || a.contains(remote_rule()))
         );
     }
 

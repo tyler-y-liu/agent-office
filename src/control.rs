@@ -2057,30 +2057,37 @@ fn message(job: &Job, plan: &ClaudePlan) -> Result<(Vec<String>, String), Refusa
     };
     let mut args: Vec<String> = ["--bg", "--resume", sid].map(str::to_owned).into();
     if plan.at == At::Absent {
-        let role = role_of(job).ok_or_else(|| {
-            Refusal::new(
-                Code::Unsupported,
-                "这个会话不在 claude agents 列表里，又不知道它的角色，续聊会改变它的身份，没有发送",
-            )
-        })?;
+        // A plain session was started with no agent, so it resumes with none.
+        let agent = match role_of(job) {
+            Some(crate::roles::PLAIN) => None,
+            role => Some(role.and_then(Role::of_id).ok_or_else(|| {
+                Refusal::new(
+                    Code::Unsupported,
+                    "这个会话不在 claude agents 列表里，又不知道它的角色，续聊会改变它的身份，没有发送",
+                )
+            })?),
+        };
         args.extend(
             [
                 "--permission-mode",
                 "bypassPermissions",
                 "--disallowedTools=AskUserQuestion",
-                "--agent",
-                &role.agent_name(),
             ]
             .map(str::to_owned),
         );
+        if let Some(role) = agent {
+            args.extend(["--agent".to_owned(), role.agent_name()]);
+        }
     }
     // A message is text: `- 列表` or `--add-dir=/` must not parse as a flag.
     args.extend(["--".to_owned(), text.clone()]);
     Ok((args, text))
 }
 
-/// A copy was recorded without its role, so its source's is used.
-fn role_of(job: &Job) -> Option<Role> {
+/// The role it was recorded with: a role's id, [`crate::roles::PLAIN`], or
+/// anything else an unknown one. A copy was recorded without its role, so its
+/// source's is used.
+fn role_of<'a>(job: &Job<'a>) -> Option<&'a str> {
     let row = job.row;
     let sources = row.copy_of.iter().chain(row.lineage.iter().rev());
     let known = sources.filter_map(|id| job.rows.iter().find(|r| r.session_id == *id));
@@ -2088,7 +2095,6 @@ fn role_of(job: &Job) -> Option<Role> {
         .chain(known)
         .map(|r| r.role.as_str())
         .find(|role| !role.is_empty())
-        .and_then(Role::of_id)
 }
 
 /// Put in front of a message that may wake old subagents. Naming them keeps
@@ -3866,6 +3872,70 @@ mod tests {
             assert_eq!(descendants(&fake, group), None, "{group}");
             assert!(!Real.exists(group) || group == 1, "{group}");
             assert!(Real.start(group).is_none() || group == 1, "{group}");
+        }
+    }
+
+    /// A session off the `claude agents` list is resumed with what it was
+    /// started as. A plain one had no agent: refusing it would leave the
+    /// page's direct chat unable to reply, and giving it one would change who
+    /// it is. A role it cannot name is still refused.
+    #[test]
+    fn a_plain_session_off_the_list_resumes_with_no_agent() {
+        let dir = std::env::temp_dir().join(format!("ao-ctl-plain-{}", std::process::id()));
+        let _ = std::fs::create_dir(&dir);
+        let store = Store::at(&dir);
+        let plan = ClaudePlan {
+            bin: PathBuf::from("claude"),
+            at: At::Absent,
+            was: None,
+            turn: Turn::default(),
+            before: None,
+            left: Vec::new(),
+            left_known: true,
+            send: None,
+        };
+        let sent = Cell::new(None);
+        let resume = |rows: &[LedgerRow]| {
+            let job = Job {
+                store: &store,
+                op: "say",
+                op_id: RUN,
+                kind: OpKind::Say,
+                row: &rows[0],
+                rows,
+                text: "继续",
+                allow_resume: false,
+                expect_turn: None,
+                delivering: false,
+                sent: &sent,
+                started: Instant::now(),
+            };
+            message(&job, &plan)
+                .map(|(args, _)| args)
+                .map_err(|e| e.code)
+        };
+        let row = |sid: &str, role: &str| LedgerRow::new(sid, "claude", role, "/r", "t");
+        let plain = resume(&[row(RUN, "plain")]).unwrap();
+        assert!(!plain.iter().any(|a| a == "--agent"), "{plain:?}");
+        assert!(
+            plain
+                .iter()
+                .any(|a| a == "--disallowedTools=AskUserQuestion")
+        );
+        assert_eq!(&plain[plain.len() - 2..], ["--", "继续"]);
+        let role = resume(&[row(RUN, "qa")]).unwrap();
+        assert!(
+            role.windows(2).any(|w| w == ["--agent", "office-qa"]),
+            "{role:?}"
+        );
+        // A copy of a plain session is plain too.
+        let mut copy = row(RUN, "");
+        copy.copy_of = Some("source".into());
+        let copied = resume(&[copy, row("source", "plain")]).unwrap();
+        assert!(!copied.iter().any(|a| a == "--agent"), "{copied:?}");
+        for unknown in ["tester", ""] {
+            let e = resume(&[row(RUN, unknown)]).unwrap_err();
+            assert_eq!(e, Code::Unsupported, "{unknown:?}");
         }
     }
 

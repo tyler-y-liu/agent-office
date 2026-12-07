@@ -141,10 +141,17 @@ export function parseWorktrees(text) {
 }
 
 // ── checks: the page asks, the Mac decides ─────────────────────────────────
-export function checkDispatch(args, dirs) {
+// `plain` (a session with no role) only once the CLI is known to take it: an
+// older one reads `--plain` as a word of the task.
+export function checkDispatch(args, dirs, plain = false) {
   const { host, role, dir, task } = args || {};
   if (!HOSTS.includes(host)) return `不认识的宿主：${host}`;
-  if (role !== 'auto' && !ROLES.includes(role)) return `不认识的角色：${role}`;
+  if (role === 'plain') {
+    if (!plain) return 'Mac 上的 agent-office 还不支持直接对话，先更新它';
+    // cursor-agent takes the prompt as an argument: a task like `- x` or
+    // `logout` would run as an option or a subcommand.
+    if (host !== 'claude') return '直接对话目前只支持 Claude';
+  } else if (role !== 'auto' && !ROLES.includes(role)) return `不认识的角色：${role}`;
   if (!dirs.some((d) => d.path === dir)) return '这个目录不在可派活的仓库里';
   return badText(task, '任务');
 }
@@ -272,6 +279,7 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TASK_OPS = ['say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel'];
 const WITH_TEXT = new Set(['say', 'redirect']);
 const CAPS = { v: 2, ops: ['dispatch', ...TASK_OPS, 'op', 'queue', 'allow_resume', 'expect_turn'] };
+const PLAIN_CAPS = { ...CAPS, ops: [...CAPS.ops, 'plain'] };
 
 // A refusal in the shape of the CLI's failure receipt (the page reads
 // `detail`; a relay from before it passes only the message). `retry` says
@@ -888,6 +896,27 @@ export function cliVersion(cfg) {
   return mine.p;
 }
 
+// Whether the installed CLI takes `dispatch --plain`: true, false, or null
+// when it would not say. Asked with an empty plain dispatch, which no version
+// gets past parsing: one that knows `--plain` stops at the missing task with
+// exactly this text, an older one at the missing role (its `--plain` is a word
+// of the task). Neither starts a session. Asked again when the binary changes.
+const PLAIN_PROBE = ['dispatch', '--submit', '--plain', '--op-id', 'f1a1e000-0000-4000-8000-000000000000', '--'];
+let plainProbed = null;
+export function cliPlain(cfg) {
+  let key = cfg.bin;
+  try { const st = statSync(cfg.bin); key = `${cfg.bin}:${st.ino}:${st.size}:${st.mtimeMs}`; } catch {}
+  if (plainProbed?.key === key && (plainProbed.v !== null || Date.now() - plainProbed.at < 30_000)) return plainProbed.p;
+  const mine = (plainProbed = { key, at: Date.now(), v: undefined });
+  mine.p = runCli(cfg, PLAIN_PROBE, { waitMs: 5000, kill: true }).then(({ code, stdout }) => {
+    const r = lastJson(stdout);
+    mine.v = r?.op === 'dispatch' && r.ok === false && r.error === '--submit 要带任务' ? true : code ? false : null;
+    if (mine.v === null) mine.at = Date.now();
+    return mine.v;
+  });
+  return mine.p;
+}
+
 // The CLI answers with its ids in lower case, whatever case it was given.
 const sameId = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const RETRIES = new Set(['new_op', 'same_op', 'check', 'never']);
@@ -1052,7 +1081,8 @@ async function mutate(op, args, ctx) {
     if (op === 'cancel' && !(typeof args.target === 'string' && UUID.test(args.target))) no('bad_request', '要取消的消息编号不对');
     let dir, row;
     if (op === 'dispatch') {
-      const bad = checkDispatch(args, await listDirs(cfg.roots, 'git', cfg.exclude));
+      const plain = args.role === 'plain' && (await cliVersion(cfg)) === 2 && (await cliPlain(cfg)) === true;
+      const bad = checkDispatch(args, await listDirs(cfg.roots, 'git', cfg.exclude), plain);
       if (bad) no('bad_request', bad);
       dir = realPath(args.dir); // the directory checked below is the one used
     } else {
@@ -1074,7 +1104,7 @@ async function mutate(op, args, ctx) {
 
     const opId = v === 2 && id ? ['--op-id', id] : [];
     const argv = op === 'dispatch'
-      ? ['dispatch', '--submit', ...opId, '--agent', args.host, ...(args.role === 'auto' ? ['--auto'] : ['--role', args.role]), '--dir', dir, '--', args.task]
+      ? ['dispatch', '--submit', ...opId, '--agent', args.host, ...(args.role === 'auto' ? ['--auto'] : args.role === 'plain' ? ['--plain'] : ['--role', args.role]), '--dir', dir, '--', args.task]
       : [op, ...(v === 2 ? ['--task', row.session_id] : ['--host', row.host, '--session', row.session_id, '--dir', dir]), ...opId,
         ...(op === 'cancel' ? ['--target', args.target] : []), ...(queue ? ['--queue'] : []), ...(resume ? ['--allow-resume'] : []),
         ...(turn ? ['--expect-turn', String(turn)] : []), ...(WITH_TEXT.has(op) ? ['--', args.text] : [])];
@@ -1234,7 +1264,7 @@ function shortAsk(ask, n) {
 // The `state` message as sent, or a throw when what must stay does not fit
 // and the relay should keep the last one. `can` is only the page's hint of
 // what to offer, checked again on every request.
-export function stateMessage(state, { ledger = [], archived = new Map(), cfg, cli = null, max = STATE_BYTES, at = Date.now() }) {
+export function stateMessage(state, { ledger = [], archived = new Map(), cfg, cli = null, plain = false, max = STATE_BYTES, at = Date.now() }) {
   const wrap = (s) => JSON.stringify({ type: 'state', state: s, at });
   if (!state) return wrap(null);
   const { caps, recent, truncated, ...rest } = state;
@@ -1260,7 +1290,7 @@ export function stateMessage(state, { ledger = [], archived = new Map(), cfg, cl
   const agents = all.map((a) => { if (a.ask === undefined || mayShowFigure(a)) return a; const { ask, ...b } = a; return b; });
   const shownRow = (r) => (reachable(r.dir) ? r : { session_id: r.session_id, host: r.host, role: r.role, dir: r.dir, task: r.task });
   const s = { ...rest, agents, recent: recentRows(ledger, Array.isArray(state.tasks) ? state.tasks : [], archived).map(shownRow) };
-  if (cli === 2) s.caps = CAPS;
+  if (cli === 2) s.caps = plain ? PLAIN_CAPS : CAPS;
   const cut = { agents: 0, ended: 0, archived: 0, ...truncated };
   const older = (a, b) => (a.since || a.at || 0) - (b.since || b.at || 0);
   if (Array.isArray(state.tasks)) {
@@ -1319,6 +1349,7 @@ export function startBridge(cfg) {
   let ledger = [];
   let archived = new Map();
   let cli = null;
+  let plain = false;
   let ws = null;
   let backoff = 1000;
   let stale = null;
@@ -1363,13 +1394,14 @@ export function startBridge(cfg) {
   const pushState = () => {
     dirty = false;
     // Too big to send: the relay keeps showing the last one that fit.
-    try { send(stateMessage(state, { ledger, archived, cfg, cli })); } catch (e) { report('state not sent', e); }
+    try { send(stateMessage(state, { ledger, archived, cfg, cli, plain })); } catch (e) { report('state not sent', e); }
   };
   // Asked again whenever the binary changes, so an upgrade or a rollback
   // shows up without a restart.
   const checkCli = async () => {
     const v = await cliVersion(cfg);
-    if (v !== cli && !stopped) { cli = v; pushState(); }
+    const p = v === 2 && (await cliPlain(cfg)) === true;
+    if ((v !== cli || p !== plain) && !stopped) { cli = v; plain = p; pushState(); }
   };
   const ctx = { cfg, state: () => (readState(), state), ledger: () => readLedger(cfg.stateDirs) };
 

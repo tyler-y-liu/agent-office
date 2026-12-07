@@ -131,6 +131,18 @@ mod tests {
         assert!(refusal(&call(&f, "Bash"), at("09:00:00")).is_none());
     }
 
+    /// A plain session from the page starts with the task as typed, no
+    /// marker: however long its owner is away, it is no PM and is never held.
+    #[test]
+    fn a_plain_session_is_never_held() {
+        let plain = r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-01T01:00:00Z","message":{"role":"user","content":"只回复 ok，不要做任何改动"}}"#;
+        let f = transcript(&[plain]);
+        assert_eq!(extract::role_at(&f), None);
+        for tool in ["Agent", "Task", "SendMessage"] {
+            assert!(refusal(&call(&f, tool), at("09:00:00")).is_none(), "{tool}");
+        }
+    }
+
     /// Only a PM is held: any other long session, a helper's own calls, and
     /// a transcript it cannot read go on as before.
     #[test]
