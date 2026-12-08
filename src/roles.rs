@@ -2446,9 +2446,10 @@ mod tests {
     /// something new, so a cap per item never tripped, and the only cap sat
     /// in the checklist, which a desktop or Cursor session never gets. A PM
     /// waiting on subagents has no turn to look at the clock in, so the
-    /// reminder is as much the rule as the 2 hours.
+    /// reminder is as much the rule as the cap. Time is not the cap: a stop
+    /// at 2 hours cut real work short; repeated retesting was the waste.
     #[test]
-    fn the_pm_card_caps_rework_and_time_on_every_host() {
+    fn the_pm_card_caps_rework_not_time_on_every_host() {
         for lang in LANGS {
             with(lang, || {
                 let rules = match lang {
@@ -2458,8 +2459,8 @@ mod tests {
                         "再跑一次全量",
                         "派活时写明这些限制",
                         "设提醒：每 20 分钟查进展",
-                        "满 2 小时就停",
-                        "逾时停掉",
+                        "不按时长停",
+                        "已验证 4 轮",
                         "等需求方同意再继续",
                         "返工轮数不清零",
                         "上限优先于",
@@ -2470,8 +2471,8 @@ mod tests {
                         "runs the full suite once",
                         "Put these limits in every brief",
                         "Set reminders with a timer tool: check progress every 20 minutes",
-                        "at 2 hours, stop",
-                        "then stop them",
+                        "Do not stop for time",
+                        "4 verification rounds",
                         "continue only once the requester agrees",
                         "the rework count does not",
                         "These limits override",

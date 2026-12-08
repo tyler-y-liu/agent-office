@@ -9,12 +9,12 @@ use pixtuoid_core::{ActivityState, AgentId, AgentSlot, SceneState};
 use crate::panel;
 use crate::tasks::{TaskView, TaskViews};
 
-/// The PM role's own limit.
+/// How often a long task is told of. Only told: long work is not stopped.
 pub(crate) const TASK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// The multiples of [`TASK_LIMIT`] that are told. A long task that is fine
 /// was told of every two hours, up to thirteen times a day, and its owner
-/// learnt to skip them; past the last one the gate and the stall alarm still
-/// stand.
+/// learnt to skip them; past the last one the stall alarm still
+/// stands.
 const TOLD_AT: [u64; 3] = [1, 2, 4];
 /// Work killed with its host never says it ended: nothing written for this
 /// long is left alone, or it would be told of for ever.
@@ -215,9 +215,9 @@ mod tests {
             .collect()
     }
 
-    /// However much gets done, two hours is when the owner decides whether it
-    /// goes on: once, missed, lost a whole night. Told every two hours for
-    /// ever, the twelfth was skipped like the rest, so it backs off and stops.
+    /// A long task is worth telling its owner of, though it goes on: told
+    /// every two hours for ever, the twelfth was skipped like the rest, so it
+    /// backs off and stops.
     #[test]
     fn a_busy_task_is_told_of_at_two_four_and_eight_hours_only() {
         let (mut scene, lead, helper) = office();
