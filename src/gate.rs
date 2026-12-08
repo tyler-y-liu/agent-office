@@ -143,6 +143,11 @@ fn since_owner(path: &Path, current: Option<&str>) -> Option<Since> {
             }
             continue;
         }
+        // Only the PM's own calls: the request copies Claude Code writes
+        // carry the same calls again and would count each twice.
+        if v["type"] != "assistant" {
+            continue;
+        }
         let Some(blocks) = v["message"]["content"].as_array() else {
             continue;
         };
@@ -330,6 +335,21 @@ mod tests {
         lines.push(message("06:00", "ab"));
         let f = transcript(&lines);
         assert!(send(&f, "ab", "07:00").is_none(), "the owner restarts the count");
+    }
+
+    /// Claude Code also writes each request it sends, the PM's calls in it:
+    /// counted, two real continuations looked like four and the third was
+    /// refused in a real session.
+    #[test]
+    fn request_copies_are_not_the_pm_calling() {
+        let mut lines = spawn("01:00", "office-backend", "ab", None).to_vec();
+        for hm in ["02:00", "03:00"] {
+            let sent = message(hm, "ab");
+            lines.push(sent.replace(r#""type":"assistant""#, r#""type":"api-request-blob""#));
+            lines.push(sent);
+        }
+        let f = transcript(&lines);
+        assert!(send(&f, "ab", "04:00").is_none(), "the third continuation");
     }
 
     /// A helper may be continued by the name the PM gave it as well as by
