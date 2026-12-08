@@ -1021,6 +1021,33 @@ fn activity_in(path: &Path, from: u64) -> Option<Activity> {
     seen.filter(|_| !cut)
 }
 
+/// Whether a person's message with these words was written after the first
+/// `from` bytes. Only a new line counts: an older one with the same words
+/// says nothing of this one.
+pub fn told_since(session_id: &str, from: u64, text: &str) -> bool {
+    let Some(path) = crate::claude_cli::transcript(session_id) else {
+        return false;
+    };
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return false;
+    }
+    let mut told = false;
+    let _ = whole_lines(file, |line| {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        told |= v["type"] == "user"
+            && v["isSidechain"] != true
+            && v["isMeta"] != true
+            && v["origin"]["kind"].as_str().is_none_or(|k| k == "human")
+            && user_text(&v).is_some_and(|said| said.trim() == text.trim());
+    });
+    told
+}
+
 impl Activity {
     fn add(&mut self, v: &Value) {
         if v["isSidechain"] == true {
@@ -1181,6 +1208,14 @@ pub fn phase(s: &Session, t: &Turn, no_pid_for: Option<Duration>) -> Phase {
     }
 }
 
+/// Whether a reply is typed into its running process: its turn is over, the
+/// CLI says so too, and something it started may run on. Stopped and resumed
+/// instead, that would be killed.
+pub fn types_in(s: &Session, t: &Turn) -> bool {
+    let over = matches!(&s.state, Field::Is(state) if matches!(state.as_str(), "done" | "blocked"));
+    s.id.is_some() && over && takes(s, t) == Takes::Background
+}
+
 /// Whether a background session can take a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Takes {
@@ -1248,15 +1283,6 @@ pub fn unfinished_agents(s: Option<&Session>, t: &Turn) -> Known {
     } else {
         t.agents
     }
-}
-
-/// Whether it started or was told something so lately that nothing can be
-/// said yet of what runs beside it.
-pub fn just_began(t: &Turn) -> bool {
-    let told = t.turn_key.as_ref().and_then(|at| at.parse::<u64>().ok());
-    let now = millis(SystemTime::now());
-    told.zip(now)
-        .is_some_and(|(told, now)| told <= now && now < told + SETTLE.as_millis() as u64)
 }
 
 /// Whether waking the session would, or might, start old subagents again, and

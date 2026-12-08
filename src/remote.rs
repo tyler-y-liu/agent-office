@@ -673,7 +673,10 @@ fn claude_live(look: &ClaudeLook) -> Live {
     let free = match claude_state::takes(session, turn) {
         _ if !background_kind || contradicted => Free::Later,
         Takes::Now => Free::Yes,
-        Takes::Busy | Takes::Background | Takes::Waiting => Free::Later,
+        // Typed into its running process, which is left as it is.
+        Takes::Background if claude_state::types_in(session, turn) => Free::Yes,
+        Takes::Background => Free::Later,
+        Takes::Busy | Takes::Waiting => Free::Later,
     };
     let asleep = session.pid == Field::Missing && is(&session.state, "blocked");
     let run = match (&look.phase, &session.pid) {
@@ -2516,9 +2519,10 @@ mod tests {
     }
 
     /// An agent asks while its subagents still run. Filed as working, the
-    /// question would go unanswered; a reply sent outright would cut them off.
+    /// question would go unanswered. Once the CLI too says its turn is over, a
+    /// reply is typed into its running process: at once, cutting none off.
     #[test]
-    fn a_question_with_subagents_running_waits_and_only_takes_a_queued_reply() {
+    fn a_question_with_subagents_running_waits_and_takes_a_reply_once_over() {
         let mut room = Room::claude("helpers");
         let asking = |q: &str| Turn {
             agents: Known::Yes,
@@ -2547,6 +2551,21 @@ mod tests {
                 Action::Finish
             ]
         );
+        room.cli(
+            "sid",
+            cli(r#"{"status":"busy","state":"blocked","pid":10}"#),
+        );
+        room.run(1);
+        assert_eq!(
+            room.task("sid").can,
+            [
+                Action::Say,
+                Action::Stop,
+                Action::Redirect,
+                Action::Finish
+            ]
+        );
+        room.cli("sid", cli(BUSY));
         // A subagent reports, and the question is put again word for word.
         let reporting = Turn {
             agents: Known::Yes,
@@ -2576,10 +2595,12 @@ mod tests {
         assert_eq!(room.ids().len(), 2);
     }
 
-    /// What a session left running after its turn is not a finished task, and
-    /// not knowing whether anything runs is no reason to cut it off.
+    /// What a session left running after its turn is not a finished task. A
+    /// reply is typed in beside it, so not knowing whether anything runs does
+    /// not hold the reply back: a dev server left running would hold it for
+    /// good.
     #[test]
-    fn background_work_is_working_and_not_knowing_does_not_offer_a_say() {
+    fn background_work_is_working_and_not_knowing_does_not_hold_a_reply() {
         let mut room = Room::claude("shells");
         room.cli("sid", cli(r#"{"status":"busy","state":"done","pid":10}"#));
         let shell = Turn {
@@ -2602,7 +2623,7 @@ mod tests {
             room.run(1);
             let can = room.task("sid").can;
             assert!(
-                can.contains(&Action::Queue) && !can.contains(&Action::Say),
+                can.contains(&Action::Say) && !can.contains(&Action::Queue),
                 "{unsure}"
             );
         }
@@ -2638,10 +2659,11 @@ mod tests {
                 room.run(1);
                 let task = room.task("sid");
                 assert_eq!(task.background, background, "{running:?}");
-                assert!(task.can.contains(&Action::Queue), "{running:?}");
-                assert!(!task.can.contains(&Action::Say), "{running:?}");
+                // Typed into the running process, a reply wakes nothing.
+                assert!(task.can.contains(&Action::Say), "{running:?}");
+                assert!(!task.can.contains(&Action::Queue), "{running:?}");
             }
-            // A command still at work would be cut off, whatever else.
+            // Nor does it cut off a command still at work.
             let shell = Turn {
                 shells: Known::Yes,
                 ..left(Known::No)
@@ -2649,7 +2671,7 @@ mod tests {
             room.turn("sid", shell);
             room.run(1);
             let task = room.task("sid");
-            assert!(task.background && !task.can.contains(&Action::Say));
+            assert!(task.background && task.can.contains(&Action::Say));
             // Down, it has nothing a reply could cut off, whatever its records
             // say: they may never hear of a command's end.
             room.cli("sid", cli(r#"{"state":"stopped"}"#));
@@ -2716,11 +2738,10 @@ mod tests {
         let clock = Arc::new(Mutex::new(room.now));
         let now = Arc::clone(&clock);
         room.desk.outside.inspect = Box::new(move |_, _, _| Turn {
-            agents: Known::Yes,
-            agents_running: if *lock(&now) < quiet_at {
+            ended: if *lock(&now) < quiet_at {
                 Known::Unsure
             } else {
-                Known::No
+                Known::Yes
             },
             ..turn(100, "改好了")
         });
@@ -2733,6 +2754,8 @@ mod tests {
         };
         assert!(!can_say(&mut room, 30));
         assert!(can_say(&mut room, 2));
+        // The turn now over is told first: before that nothing is sent.
+        room.run(10);
 
         // Nor does a look that stays the same end the tries.
         room.queue(OP, "sid", "选蓝色");
@@ -3053,7 +3076,10 @@ mod tests {
                                     });
                                     let offered = can(&live, false, false, false, false);
                                     let what = format!("{row} {i}{j}{k} {asks} {takes:?}");
-                                    let takes_now = matches!(takes, Takes::Now);
+                                    // A background one is typed into, which
+                                    // cuts nothing off.
+                                    let takes_now = takes == Takes::Now
+                                        || claude_state::types_in(&session, &turn);
                                     assert_eq!(offered.contains(&Action::Say), takes_now, "{what}");
                                     assert_eq!(
                                         offered.contains(&Action::Queue),

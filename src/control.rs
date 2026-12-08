@@ -1773,6 +1773,9 @@ struct ClaudePlan {
     left_known: bool,
     /// The arguments that send the message, and the message.
     send: Option<(Vec<String>, String)>,
+    /// The message is typed into the running session rather than sent by
+    /// stopping and resuming it, which would kill what it left running.
+    live: bool,
 }
 
 fn word(field: &Field<String>) -> Option<&str> {
@@ -1958,6 +1961,7 @@ fn plan_claude(job: &Job, ops: &[OpRow]) -> Result<ClaudePlan, Refusal> {
         at,
         was,
         turn,
+        live: false,
     };
     let refuse = |plan: &ClaudePlan, code, error: String| Refusal {
         now: Some(claude_final(
@@ -1984,7 +1988,7 @@ fn plan_claude(job: &Job, ops: &[OpRow]) -> Result<ClaudePlan, Refusal> {
         }
         busy_sibling(job, &first)?;
         if job.kind == OpKind::Say {
-            can_take(&plan, &plan.turn)
+            plan.live = can_take(&plan, &plan.turn)
                 .map_err(|(code, error)| refuse(&plan, code, error.into()))?;
         } else if !plan.left.is_empty() {
             let error = format!("上次停下后还有命令在跑：{}，没有发送", named(&plan.left));
@@ -1992,7 +1996,11 @@ fn plan_claude(job: &Job, ops: &[OpRow]) -> Result<ClaudePlan, Refusal> {
         }
         // After the above: agreeing to old ones coming back is no leave to cut
         // off any that are at work.
-        if !job.allow_resume && claude_state::resumes_agents(&seen, plan.was.as_ref(), &plan.turn) {
+        // Typed in, nothing is woken, so nothing old comes back.
+        if !plan.live
+            && !job.allow_resume
+            && claude_state::resumes_agents(&seen, plan.was.as_ref(), &plan.turn)
+        {
             let error = "再次续聊会恢复之前的子代理（或者不能确认它们都已结束），可能重复执行命令，需要你确认。什么都没做";
             return Err(refuse(&plan, Code::ResumesAgents, error.into()));
         }
@@ -2002,34 +2010,29 @@ fn plan_claude(job: &Job, ops: &[OpRow]) -> Result<ClaudePlan, Refusal> {
         }
         plan.send = Some(message(job, &plan)?);
     }
-    if matches!(at, At::Live(_) | At::NoProcess) {
+    if matches!(at, At::Live(_) | At::NoProcess) && !plan.live {
         plan.before = Some(snapshot(job, &plan)?);
     }
     Ok(plan)
 }
 
 /// Whether the session can take a message now, by the rule the window also
-/// waits for before it tries a queued one.
-fn can_take(plan: &ClaudePlan, turn: &Turn) -> Result<(), (Code, &'static str)> {
+/// waits for before it tries a queued one. `Ok(true)`: only by typing it into
+/// the running session, as its turn is over but what it started runs on.
+fn can_take(plan: &ClaudePlan, turn: &Turn) -> Result<bool, (Code, &'static str)> {
     // Off the list, it has no process.
     let Some(was) = &plan.was else {
-        return Ok(());
+        return Ok(false);
     };
     match claude_state::takes(was, turn) {
-        Takes::Now => Ok(()),
+        Takes::Now => Ok(false),
         Takes::Waiting => Err((
             Code::Waiting,
             "它在 Mac 上等你选择或授权，没有发送。到 Mac 上处理，或者停下改方向",
         )),
-        Takes::Background
-            if turn.agents_running != Known::Yes
-                && turn.shells != Known::Yes
-                && claude_state::just_began(turn) =>
-        {
-            Err((
-                Code::Background,
-                "它刚启动或刚收到消息，还不能确认后台有没有任务，没有发送。过几秒再试",
-            ))
+        // Typed in, it cuts nothing off, so not knowing what runs is no bar.
+        Takes::Background if matches!(plan.at, At::Live(_)) && claude_state::types_in(was, turn) => {
+            Ok(true)
         }
         Takes::Background => Err((
             Code::Background,
@@ -2138,7 +2141,10 @@ fn snapshot(job: &Job, plan: &ClaudePlan) -> Result<StopSnapshot, Refusal> {
         }
         let short = was.and_then(|s| s.id.as_deref());
         let turn = claude_state::inspect(&job.row.session_id, short);
-        can_take(plan, &turn).map_err(|(code, error)| Refusal::new(code, error))?;
+        // One that now could only be typed into is not to be stopped.
+        if can_take(plan, &turn).map_err(|(code, error)| Refusal::new(code, error))? {
+            return Err(changed());
+        }
     }
     let (pid, start, below) = match at {
         At::Live(pid) => {
@@ -2436,6 +2442,9 @@ fn look(bin: &Path, sid: &str) -> Option<Session> {
 }
 
 fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<String>) -> Receipt {
+    if plan.live {
+        return type_claude(job, ops, plan);
+    }
     let sid = job.row.session_id.as_str();
     let mut left = plan.left.clone();
     let mut left_known = plan.left_known;
@@ -2634,6 +2643,81 @@ fn run_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan, copies: &mut Vec<Stri
             receipt
         }
         Some((code, error)) => with(job.fail(code, error), interrupted, dropped, now),
+    }
+}
+
+/// Send a reply by typing it into the running session. Its process and what
+/// it left running stay as they are.
+fn type_claude(job: &Job, ops: &[OpRow], plan: &ClaudePlan) -> Receipt {
+    let sid = job.row.session_id.as_str();
+    let archived = archived(job.row, ops);
+    let now = |s: Option<&Session>| Final {
+        archived,
+        ..claude_final(s, Vec::new(), None, false)
+    };
+    let fail = |code, error: String, s: Option<&Session>| Receipt {
+        final_state: Some(now(s)),
+        ..job.fail(code, error)
+    };
+    let unsent = |code, error: String, s: Option<&Session>| Receipt {
+        retry: Some(Retry::NewOp),
+        ..fail(code, format!("{error}，没有发送"), s)
+    };
+    let Some(short) = plan.was.as_ref().and_then(|s| s.id.as_deref()) else {
+        return unsent(Code::Unknown, "不知道它的短编号".into(), plan.was.as_ref());
+    };
+    // Last look before typing: the same process, and nobody spoke meanwhile.
+    let known = match claude_cli::list(&plan.bin, LIST_RUN) {
+        Ok(known) => known,
+        Err(e) => return unsent(Code::Unknown, e, plan.was.as_ref()),
+    };
+    let up = find_session(&known, sid).ok();
+    let looked = up.as_ref().and_then(|(_, s)| s.as_ref());
+    let from = plan.turn.transcript_at.unwrap_or_default();
+    // What it began meanwhile, a turn or a prompt, would take the keys.
+    let still = || match claude_state::activity_since(sid, from) {
+        None => Err("读不到它的对话记录，不能确认有没有新消息"),
+        Some(seen) if seen.human => Err("期间有人给它发了新消息"),
+        Some(seen) if seen.main => Err("期间它又开始干活了"),
+        Some(_) => Ok(()),
+    };
+    let fresh = claude_state::inspect(sid, Some(short));
+    let moved = match (&up, looked) {
+        (Some((at, _)), Some(s)) if *at == plan.at => {
+            let takes = claude_state::takes(s, &fresh);
+            if takes == Takes::Now || claude_state::types_in(s, &fresh) {
+                still().err()
+            } else {
+                Some("它的状态变了")
+            }
+        }
+        _ => Some("它的进程变了"),
+    };
+    if let Some(why) = moved {
+        return unsent(Code::Raced, format!("{why}。先看它现在的状态"), looked);
+    }
+    let text = job.text;
+    let landed = |typed: &str| claude_state::told_since(sid, from, typed);
+    job.sent.set(None);
+    let typed = claude_cli::type_into(&plan.bin, short, text, still, landed);
+    let after = look(&plan.bin, sid);
+    match typed {
+        claude_cli::Typed::Landed => {
+            job.sent.set(Some(true));
+            job.success(false, now(after.as_ref()))
+        }
+        claude_cli::Typed::Unconfirmed => {
+            let error = "打进了正在运行的会话，但没在对话记录里看到这条消息，不能确认送到：先看任务，别重发";
+            fail(Code::Unknown, error.into(), after.as_ref())
+        }
+        claude_cli::Typed::NotSent(why) => {
+            job.sent.set(Some(false));
+            unsent(Code::WakeFailed, why, after.as_ref())
+        }
+        claude_cli::Typed::Moved(why) => {
+            job.sent.set(Some(false));
+            unsent(Code::Raced, format!("{why}。先看它现在的状态"), after.as_ref())
+        }
     }
 }
 
@@ -3893,6 +3977,7 @@ mod tests {
             left: Vec::new(),
             left_known: true,
             send: None,
+            live: false,
         };
         let sent = Cell::new(None);
         let resume = |rows: &[LedgerRow]| {

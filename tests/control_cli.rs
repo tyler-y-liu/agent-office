@@ -123,6 +123,26 @@ daemon)
     woken "$STUB_SHORT"
     exit 0
     ;;
+attach)
+    # Draws, takes one pasted line as typed at its prompt, and stays until
+    # it is sent away. The session's own process is not touched.
+    echo "attach $2" >> "$STUB/calls"
+    [ -f "$STUB/on_attach" ] && . "$STUB/on_attach"
+    echo attached
+    IFS= read -r line || exit 0
+    esc=$(printf '\033')
+    text=${line#"$esc[200~"}
+    text=${text%"$esc[201~"}
+    printf '%s\n' "$text" >> "$STUB/typed"
+    [ -f "$STUB/on_typed" ] && . "$STUB/on_typed"
+    say "$STUB_SID" "$text"
+    n=0
+    while [ -d "$STUB/rows" ] && [ $n -lt 600 ]; do
+        n=$((n + 1))
+        sleep 0.1
+    done
+    exit 0
+    ;;
 esac
 echo "other $*" >> "$STUB/calls"
 exit 9
@@ -442,7 +462,8 @@ impl Office {
     fn started(&self) -> usize {
         let calls = self.calls();
         let sends = |call: &&String| call.starts_with("wake") || *call == "run";
-        calls.iter().filter(sends).count()
+        // An attach that took nothing typed sent nothing.
+        calls.iter().filter(sends).count() + self.read("stub/typed").lines().count()
     }
 
     /// The operations that have begun by now.
@@ -511,6 +532,26 @@ impl Office {
         let queued = self.say(&["--queue", "--op-id", &id, "--", text]);
         assert_eq!(queued["queued"], true, "{queued}");
         id
+    }
+
+    /// Typed into its running process by `claude attach`, which nothing else
+    /// was asked of: what runs beside its turn goes on. The calls and the
+    /// transcript are put back as they were.
+    fn typed_in(&self, line: &Value, text: &str, why: &str) {
+        assert_eq!((&line["ok"], &line["sent"]), (&true.into(), &true.into()), "{why}: {line}");
+        assert_eq!(self.calls(), [format!("attach {SHORT}")], "{why}");
+        assert_eq!(self.read("stub/typed"), format!("{text}\n"), "{why}");
+        let _ = std::fs::remove_file(self.path("stub/calls"));
+        let _ = std::fs::remove_file(self.path("stub/typed"));
+    }
+
+    /// Asks with `args`, which end in `text`, and checks that it was typed
+    /// in. The transcript is put back as it was.
+    fn ask_typed(&self, args: &[&str], why: &str) {
+        let was = std::fs::read(self.transcript_path(SID)).unwrap();
+        let line = self.ask(args);
+        self.typed_in(&line, args.last().unwrap(), why);
+        std::fs::write(self.transcript_path(SID), was).unwrap();
     }
 
     /// Nothing was asked of any session.
@@ -912,7 +953,8 @@ fn what_cannot_be_told_apart_from_someone_elses_work_is_never_stopped() {
 }
 
 /// A reply must not take the place of work still going on. "Not sure" counts
-/// as going on, in each of the things it depends on.
+/// as going on, in each of the things it depends on. Beside what runs after
+/// its turn, it is typed into the running process, which stops nothing.
 #[test]
 fn a_reply_never_stops_a_session_that_may_be_at_work() {
     let office = Office::new("busy");
@@ -920,6 +962,12 @@ fn a_reply_never_stops_a_session_that_may_be_at_work() {
         let line = office.say(&["--", "继续"]);
         assert_eq!(code(&line), (want, "new_op"), "{why}: {line}");
         assert!(line["final"].is_object(), "{line}");
+    };
+    let typed = |why: &str| {
+        let was = std::fs::read(office.transcript_path(SID)).unwrap();
+        let line = office.say(&["--", "继续"]);
+        office.typed_in(&line, "继续", why);
+        std::fs::write(office.transcript_path(SID), was).unwrap();
     };
     let pid = office.live("busy", "working");
     check("busy", "busy");
@@ -936,17 +984,18 @@ fn a_reply_never_stops_a_session_that_may_be_at_work() {
     let flight = |kinds: &[&str]| json!({"tasks":kinds.len(),"kinds":kinds});
     office.live_as(pid, "busy", "done");
     office.job(flight(&["local_bash"]));
-    check("background", "a background command");
+    typed("a background command");
+    assert!(alive(pid));
     office.live_as(pid, "idle", "done");
     for kinds in [&["local_agent"][..], &["new"]] {
         office.job(flight(kinds));
-        check("background", "a subagent, or who knows what");
+        typed("a subagent, or who knows what");
     }
     office.job(Value::Null);
-    check("background", "no word on subagents");
+    typed("no word on subagents");
     office.job(flight(&[]));
     office.append(SID, &[launched("a1"), says("已派出"), over()]);
-    check("background", "a subagent only the transcript shows");
+    typed("a subagent only the transcript shows");
     std::fs::write(office.transcript_path(SID), &before).unwrap();
 
     // Woken five seconds ago, it has not listed yet what came back with it.
@@ -964,9 +1013,9 @@ fn a_reply_never_stops_a_session_that_may_be_at_work() {
     let failed = json!({"type":"user","origin":{"kind":"task-notification"},
         "message":{"content":note}});
     office.append(SID, &[woken, says("好"), over()]);
-    check("background", "just woken");
+    typed("just woken");
     office.append(SID, &[launched("a1"), failed, says("好"), over()]);
-    check("background", "just woken, with a subagent that failed");
+    typed("just woken, with a subagent that failed");
     std::fs::write(office.transcript_path(SID), &before).unwrap();
 
     // Without a process it may be about to restart, and then run beside ours.
@@ -978,6 +1027,42 @@ fn a_reply_never_stops_a_session_that_may_be_at_work() {
     office.row(SHORT, json!({"state":"blocked","status":"idle"}));
     check("busy", "a status with no process to have it");
     office.untouched("a session at work was touched");
+}
+
+/// Typed in, a reply counts as sent only once the conversation shows it. One
+/// that could not be typed was not sent and may go again; one typed but not
+/// seen may have gone in, and is never said to have arrived.
+#[test]
+fn a_reply_typed_in_is_sent_only_when_the_conversation_shows_it() {
+    let office = Office::new("typed");
+    let pid = office.live("busy", "done");
+    office.job(json!({"tasks":1,"kinds":["local_bash"]}));
+    office.stub("on_attach", "echo 'no such session' >&2; exit 1");
+    let line = office.say(&["--", "继续"]);
+    assert_eq!(code(&line), ("wake_failed", "new_op"), "{line}");
+    assert_eq!(line["sent"], false, "{line}");
+    office.unstub("on_attach");
+    office.stub("on_typed", "exit 0");
+    let line = office.say(&["--", "继续"]);
+    assert_eq!(line["ok"], false, "{line}");
+    assert_eq!(line["sent"], Value::Null, "{line}");
+    assert_ne!(line["retry"], "new_op", "it may have gone in: {line}");
+    assert!(alive(pid), "nothing was stopped");
+    let calls = office.calls();
+    assert!(calls.iter().all(|c| c.starts_with("attach ")), "{calls:?}");
+    office.unstub("on_typed");
+
+    // It went on by itself while the screen was drawn: the keys would land
+    // in whatever it does now, a prompt to allow a command say.
+    let _ = std::fs::remove_file(office.path("stub/typed"));
+    office.stub(
+        "on_attach",
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"接着做\"}]}}' >> \"$CLAUDE_CONFIG_DIR/projects/p/$STUB_SID.jsonl\"",
+    );
+    let line = office.say(&["--", "继续"]);
+    assert_eq!(code(&line), ("raced", "new_op"), "{line}");
+    assert_eq!(line["sent"], false, "{line}");
+    assert_eq!(office.read("stub/typed"), "", "nothing was typed");
 }
 
 /// A command whose end was never written would otherwise block its session
@@ -1021,9 +1106,9 @@ fn an_old_command_does_not_block_a_reply_and_an_old_subagent_does() {
 /// A subagent that failed is not at work, so waiting for it would never end:
 /// a queued message would stay there for good, and nobody would be asked. It
 /// may still come back with a wake, which only a person can agree to. That is
-/// no leave to cut off one that is at work.
+/// no leave to cut off one that is at work: beside that, a reply is typed in.
 #[test]
-fn a_failed_subagent_asks_for_consent_and_a_running_one_still_waits() {
+fn a_failed_subagent_asks_for_consent_and_a_running_one_is_typed_beside() {
     let ended = |status: &str| {
         let note = format!(
             "<task-notification>\n<task-id>a1</task-id>\n<status>{status}</status>\n</task-notification>"
@@ -1045,20 +1130,21 @@ fn a_failed_subagent_asks_for_consent_and_a_running_one_still_waits() {
         let office = Office::new(&format!("sub-{status}"));
         let pid = office.live("idle", "done");
         office.append(SID, &ended(status));
-        // At work, or not known not to be: as before, agreed to or not.
+        // At work, or not known not to be: typed in, agreed to or not.
         office.job(flight(&["local_agent"]));
         for args in sends {
-            let line = office.ask(&[args, &["--", "继续"]].concat());
-            assert_eq!(code(&line), ("background", "new_op"), "{line}");
+            office.ask_typed(&[args, &["--", "继续"]].concat(), "at work");
         }
         for unknown in [Value::Null, flight(&["new"])] {
             office.job(unknown);
             for args in sends {
-                let line = office.ask(&[args, &["--", "继续"]].concat());
-                assert_eq!(code(&line), ("background", "new_op"), "{line}");
+                office.ask_typed(&[args, &["--", "继续"]].concat(), "not known");
             }
         }
+        // Queued while it waited for a click on the Mac.
+        office.live_as(pid, "waiting", "blocked");
         let queued = office.queue("排着的");
+        office.live_as(pid, "idle", "done");
         office.untouched("a running subagent was cut off");
 
         office.job(flight(&[]));
@@ -1095,7 +1181,7 @@ fn a_failed_subagent_asks_for_consent_and_a_running_one_still_waits() {
 /// session could never be replied to again and a queued message never sent.
 /// It takes a job file that lists none and a conversation gone quiet.
 #[test]
-fn a_subagent_with_no_end_on_record_waits_only_while_it_may_be_running() {
+fn a_subagent_with_no_end_on_record_is_typed_beside_while_it_may_be_running() {
     let office = Office::new("sub-lost");
     let pid = office.live("idle", "done");
     office.append(SID, &[launched("a1"), says("已派出"), over()]);
@@ -1107,10 +1193,10 @@ fn a_subagent_with_no_end_on_record_waits_only_while_it_may_be_running() {
         let at = if seconds < 0 { now + ago } else { now - ago };
         file.set_modified(at).unwrap();
     };
+    // Typed into the running process, it neither waits nor wakes anything.
     let waits = |why: &str| {
         for more in [&["--"][..], &["--allow-resume", "--"]] {
-            let line = office.say(&[more, &["继续"]].concat());
-            assert_eq!(code(&line), ("background", "new_op"), "{why}: {line}");
+            office.ask_typed(&[&["say", "--task", "17"], more, &["继续"]].concat(), why);
         }
     };
     let none = || office.job(json!({"tasks":0,"kinds":[]}));
@@ -1131,12 +1217,15 @@ fn a_subagent_with_no_end_on_record_waits_only_while_it_may_be_running() {
     }
     std::fs::remove_file(office.path("claude/jobs").join(SHORT).join("state.json")).unwrap();
     waits("no job file");
-    let queued = office.queue("排着的");
-    let still = office.ask(&["say", "--deliver", "--op-id", &queued]);
-    assert_eq!(still["blocked_by"], "background", "{still}");
-    office.untouched("it may have been running");
-
     none();
+    // Queued while it waited for a click on the Mac.
+    office.live_as(pid, "waiting", "blocked");
+    let queued = office.queue("排着的");
+    office.live_as(pid, "idle", "done");
+    office.untouched("it may have been running");
+    // Gone quiet, nothing runs: the wake that delivers it is asked about.
+    written(60);
+
     let line = office.ask(&["say", "--deliver", "--op-id", &queued]);
     assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
     assert_eq!(office.state(&queued), "done");
@@ -1189,9 +1278,9 @@ fn without_a_usable_job_file_a_person_can_still_stop_and_go_on() {
             Some(job) => std::fs::write(&path, job).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
         }
+        // Running, it is typed into: nothing comes back that way.
         for more in [&["--"][..], &["--allow-resume", "--"]] {
-            let line = office.say(&[more, &["继续"]].concat());
-            assert_eq!(code(&line), ("background", "new_op"), "{name}: {line}");
+            office.ask_typed(&[&["say", "--task", "17"], more, &["继续"]].concat(), name);
         }
         office.untouched(name);
         assert!(alive(pid));
@@ -1234,8 +1323,9 @@ fn a_subagent_that_starts_before_the_stop_is_not_cut_off() {
                 "[ $(wc -l < \"$STUB/agents\") -eq 2 ] && echo \"{job}\" > \"$CLAUDE_CONFIG_DIR/jobs/$STUB_SHORT/state.json\""
             ),
         );
+        // Seen at the second look, which then neither stops nor types.
         let line = office.say(&[more, &["--", "继续"]].concat());
-        assert_eq!(code(&line), ("background", "new_op"), "{line}");
+        assert_eq!(code(&line), ("busy", "new_op"), "{line}");
         office.untouched("it was cut off");
     }
 }
@@ -1745,21 +1835,17 @@ fn an_answer_the_next_morning_reaches_the_session_that_asked() {
         let (office, finished) = dispatched(if queued { "night-queue" } else { "night" });
         let id = op_id();
         let args = ["say", "--task", "1", "--op-id", &id, "--queue", "--", "蓝"];
+        let pid = office.read(&format!("stub/pid.{SHORT}")).trim().parse().unwrap();
         if queued {
+            // Beside its subagent it would be typed in; waiting for a click
+            // on the Mac, it is queued.
+            office.live_as(pid, "waiting", "blocked");
             let line = office.ask(&args);
-            assert_eq!(line["blocked_by"], "background", "{line}");
+            assert_eq!(line["blocked_by"], "waiting", "{line}");
         }
         office.append(SID, &finished);
         office.job(json!({"tasks":0,"kinds":[]}));
-        office.live_as(
-            office
-                .read(&format!("stub/pid.{SHORT}"))
-                .trim()
-                .parse()
-                .unwrap(),
-            "idle",
-            "blocked",
-        );
+        office.live_as(pid, "idle", "blocked");
         office.leaves();
         office.stub("on_stop", "row \"$2\" \"$STUB_SID\" '' stopped ''; exit 0");
         let dispatch = office.calls().len();
@@ -2325,6 +2411,7 @@ fn a_subagent_waiting_for_its_own_command_comes_back_only_if_agreed_to() {
         let office = beside_a_command(name, &[launched("a1"), first.clone(), dequeued()]);
         let line = office.do_it("redirect");
         assert_eq!(code(&line), ("resumes_agents", "new_op"), "{line}");
+        // The CLI still calls it working, so nothing is typed in either.
         for more in [&["--", "改"][..], &["--allow-resume", "--", "改"]] {
             let line = office.say(more);
             assert_eq!(code(&line), ("background", "new_op"), "{line}");
@@ -3211,34 +3298,26 @@ fn a_session_stopped_at_once_warns_only_if_it_ever_had_subagents() {
     assert_eq!(code(&line), ("resumes_agents", "new_op"), "old: {line}");
 }
 
-/// Just woken, it has nothing running that anyone has seen. Told that a task
-/// has not ended, the owner would go and look for one.
+/// Just woken, it has nothing running that anyone has seen yet, which is no
+/// reason to hold a reply: typed in, it cuts nothing off and claims nothing.
 #[test]
-fn a_session_that_only_just_began_is_not_said_to_have_tasks() {
+fn a_session_that_only_just_began_takes_a_reply_typed_in() {
     let office = Office::new("just");
-    let said = |wrote: &[Value], job: Value| {
-        office.transcript(SID, wrote);
-        office.job(job);
-        let line = office.do_it("say");
-        assert_eq!(code(&line), ("background", "new_op"), "{line}");
-        line["error"].as_str().unwrap().to_owned()
-    };
     let none = || json!({"tasks":0,"kinds":[]});
     let now = [human_now(), says("好"), over()];
-    let error = said(&now, none());
-    assert!(error.contains("刚启动或刚收到消息"), "{error}");
     let command = json!({"tasks":1,"kinds":["local_bash"]});
     let agent = [human_now(), launched("a1"), says("好"), over()];
     let old = [human(60, "做"), says("好"), over()];
     for (wrote, job) in [
+        (&now[..], none()),
         (&now[..], command),
         (&agent, none()),
         (&old, json!({"tasks":1,"kinds":["new"]})),
     ] {
-        let error = said(wrote, job.clone());
-        assert!(error.contains("还没结束"), "{job}: {error}");
+        office.transcript(SID, wrote);
+        office.job(job.clone());
+        office.ask_typed(&["say", "--task", "17", "--", "改一下"], &job.to_string());
     }
-    office.untouched("it was too soon");
 }
 
 /// Woken, the session starts its old subagents again, and they run their
@@ -3977,21 +4056,20 @@ fn a_task_is_archived_only_once_it_is_stopped_and_a_reply_brings_it_back() {
 /// "Queued" is a promise: not now, once, and without stopping anything for
 /// it. The sender is told only what is true at each point.
 #[test]
-fn a_queued_message_waits_for_background_work_and_arrives_once() {
+fn a_queued_message_waits_its_turn_and_arrives_once() {
     let office = Office::new("queue");
-    let pid = office.live("busy", "done");
+    let pid = office.live("waiting", "blocked");
     let flight = |kinds: &[&str]| office.job(json!({"tasks":kinds.len(),"kinds":kinds}));
-    flight(&["local_agent"]);
     let id = op_id();
     let args = ["--queue", "--op-id", &id, "--", "跑完再说"];
     let queued = office.say(&args);
     assert_eq!(
         (&queued["ok"], &queued["queued"], &queued["blocked_by"]),
-        (&true.into(), &true.into(), &"background".into()),
+        (&true.into(), &true.into(), &"waiting".into()),
         "{queued}"
     );
     assert_eq!(queued.get("other"), Some(&Value::Null));
-    assert_eq!(queued["final"]["run"], "running");
+    assert_eq!(queued["final"]["run"], "waiting");
     assert_eq!(office.say(&args)["replayed"], true);
     let body = office.path(&format!("state/queue/{id}.json"));
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -4003,10 +4081,7 @@ fn a_queued_message_waits_for_background_work_and_arrives_once() {
     }
     let deliver = || office.ask(&["say", "--deliver", "--op-id", &id]);
     let still = json!({"ok":true,"op":"deliver","op_id":id,"queued":true,
-        "blocked_by":"background","other":null});
-    assert_eq!(deliver(), still);
-    // Word that an agent ended is not enough while something else runs.
-    flight(&["local_bash"]);
+        "blocked_by":"waiting","other":null});
     assert_eq!(deliver(), still);
     for hook in [
         ("on_agents", "exit 1"),
@@ -4020,8 +4095,9 @@ fn a_queued_message_waits_for_background_work_and_arrives_once() {
     office.untouched("stopped for a queued message");
     assert!(alive(pid) && body.exists());
 
-    flight(&[]);
-    office.live_as(pid, "idle", "done");
+    // Its turn over with a command still running: typed in beside it.
+    flight(&["local_bash"]);
+    office.live_as(pid, "busy", "done");
     let line = deliver();
     assert_eq!(
         (&line["ok"], &line["op"], &line["queued"]),
@@ -4029,10 +4105,12 @@ fn a_queued_message_waits_for_background_work_and_arrives_once() {
         "{line}"
     );
     assert_eq!(line["session_id"], SID);
-    assert_eq!(office.wakes()[0][4], "跑完再说");
+    assert_eq!(office.calls(), [format!("attach {SHORT}")]);
+    assert_eq!(office.read("stub/typed"), "跑完再说\n");
+    assert!(alive(pid), "nothing was stopped for it");
     let done = json!({"ok":true,"op":"deliver","op_id":id,"queued":false,"state":"done"});
     assert_eq!(deliver(), done);
-    assert_eq!(office.wakes().len(), 1);
+    assert_eq!(office.calls().len(), 1, "it arrived once");
     assert!(!body.exists(), "its text is kept only while it waits");
     assert_eq!(office.say(&args)["queued"], false, "the final answer");
     let late = office.ask(&["cancel", "--task", "17", "--target", &id]);
@@ -4147,9 +4225,9 @@ fn an_old_answer_is_never_given_to_a_new_question() {
     let asked = |question: &str| [says(&format!("好。\n\n{question}")), over()];
     let office = |name: &str| {
         let office = Office::new(name);
-        office.live("busy", "blocked");
+        // Queued while it waited for a click on the Mac.
+        office.live("waiting", "blocked");
         office.append(SID, &asked("问：红还是蓝？"));
-        office.job(json!({"tasks":1,"kinds":["local_agent"]}));
         let id = office.queue("蓝");
         office.job(json!({"tasks":0,"kinds":[]}));
         office.live_as(

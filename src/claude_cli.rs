@@ -240,6 +240,224 @@ pub fn start_daemon(bin: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How typing into a running session went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    /// `landed` saw it in the conversation.
+    Landed,
+    /// Typed, but `landed` never said so: it may or may not have gone in.
+    Unconfirmed,
+    /// Nothing was typed.
+    NotSent(String),
+    /// Nothing was typed: `still` said it had moved on.
+    Moved(&'static str),
+}
+
+const ATTACH_READY: Duration = Duration::from_secs(10);
+/// Output this long quiet: the attached screen is drawn and takes keys.
+const ATTACH_QUIET: Duration = Duration::from_millis(800);
+/// A spinner never goes quiet; this long after the first drawing will do.
+const ATTACH_DRAWN: Duration = Duration::from_secs(3);
+const ATTACH_LANDS: Duration = Duration::from_secs(20);
+
+/// The words as they are pasted. A control character would be a key, and
+/// `ESC[201~` would end the paste early. A leading `!` would switch the prompt
+/// to running it as a shell command; a space ahead of it does not.
+pub(crate) fn pasted(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    if text.starts_with('!') {
+        format!(" {text}")
+    } else {
+        text
+    }
+}
+
+/// The last line of what a terminal showed, without its escape sequences.
+fn shown(raw: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' if chars.peek() == Some(&'[') => {
+                chars.next();
+                // Up to and with the final byte of a CSI sequence.
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            '\x1b' => {
+                chars.next();
+            }
+            '\r' => out.push('\n'),
+            c if c.is_control() && c != '\n' => {}
+            c => out.push(c),
+        }
+    }
+    crate::roles::last_line(&out)
+}
+
+/// Type `text` into the running background session `short` the way a person
+/// at `claude attach` would, and leave it running. Stopping and resuming it
+/// instead would kill the commands it left running, a dev server say, so a
+/// reply to such a session could otherwise never be sent.
+/// `still` is asked right before the keys go in, `landed` with the words as
+/// they were pasted.
+pub fn type_into(
+    bin: &Path,
+    short: &str,
+    text: &str,
+    still: impl Fn() -> Result<(), &'static str>,
+    landed: impl Fn(&str) -> bool,
+) -> Typed {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::os::unix::process::CommandExt as _;
+
+    let opened = (|| -> io::Result<_> {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        grantpt(&master)?;
+        unlockpt(&master)?;
+        let name = ptsname(&master, Vec::new())?;
+        // Without NOCTTY it would become this process's terminal.
+        let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let slave = rustix::fs::open(name.as_c_str(), flags, Mode::empty())?;
+        let size = rustix::termios::Winsize {
+            ws_row: 50,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&master, size)?;
+        Ok((std::fs::File::from(master), std::fs::File::from(slave)))
+    })();
+    let (master, slave) = match opened {
+        Ok(pair) => pair,
+        Err(e) => return Typed::NotSent(format!("开不了终端：{e}")),
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["attach", short])
+        .env_remove(crate::control::TOLD)
+        .env("TERM", "xterm-256color");
+    let stdio = || slave.try_clone().map(Stdio::from);
+    match (stdio(), stdio(), stdio()) {
+        (Ok(i), Ok(o), Ok(e)) => {
+            cmd.stdin(i).stdout(o).stderr(e);
+        }
+        _ => return Typed::NotSent("开不了终端".to_owned()),
+    }
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return Typed::NotSent(format!("claude attach 启动失败：{e}")),
+    };
+    drop(slave);
+    // Drained all along: a full terminal would stop it drawing, and reading.
+    // What it showed last, when it last showed anything, and when first.
+    let seen = Arc::new(Mutex::new((Vec::<u8>::new(), Instant::now(), None)));
+    {
+        let seen = seen.clone();
+        let mut from = match master.try_clone() {
+            Ok(from) => from,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Typed::NotSent(format!("开不了终端：{e}"));
+            }
+        };
+        std::thread::spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                let drop = seen.0.len().saturating_sub(4096);
+                seen.0.drain(..drop);
+                seen.0.extend_from_slice(&buf[..n]);
+                seen.1 = Instant::now();
+                seen.2.get_or_insert_with(Instant::now);
+            }
+        });
+    }
+    let end = |mut child: std::process::Child| {
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let said = shown(&seen.0);
+            return Typed::NotSent(format!("claude attach 退出了（{status}）：{said}"));
+        }
+        let ready = {
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.2.is_some_and(|first: Instant| {
+                seen.1.elapsed() >= ATTACH_QUIET || first.elapsed() >= ATTACH_DRAWN
+            })
+        };
+        if ready {
+            break;
+        }
+        if start.elapsed() >= ATTACH_READY {
+            end(child);
+            return Typed::NotSent("claude attach 没有准备好".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Err(why) = still() {
+        end(child);
+        return Typed::Moved(why);
+    }
+    // Pasted, so that a line break is part of the message and does not send
+    // it early.
+    let mut to = &master;
+    let text = pasted(text);
+    let keys = format!("\x1b[200~{text}\x1b[201~");
+    if let Err(e) = io::Write::write_all(&mut to, keys.as_bytes()) {
+        end(child);
+        return Typed::NotSent(format!("写不进 claude attach：{e}"));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // Left in the box, it was not sent.
+    if let Err(e) = io::Write::write_all(&mut to, b"\r") {
+        end(child);
+        return Typed::NotSent(format!("写不进 claude attach：{e}"));
+    }
+    let start = Instant::now();
+    let mut typed = Typed::Unconfirmed;
+    while start.elapsed() < ATTACH_LANDS {
+        if landed(&text) {
+            typed = Typed::Landed;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    end(child);
+    typed
+}
+
 /// Every session `claude` knows. A failed or unreadable answer is an error,
 /// never an empty list: that would say a running session is gone.
 pub fn list(bin: &Path, timeout: Duration) -> Result<Vec<Session>, String> {
@@ -721,6 +939,20 @@ fn has_conversation(path: &Path) -> io::Result<Option<bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply is typed at a live prompt. Whatever in it would act there, a
+    /// key or the shell escape, must reach the session as words instead.
+    #[test]
+    fn a_pasted_reply_carries_no_keys_and_runs_nothing() {
+        assert_eq!(pasted("!rm -rf x"), " !rm -rf x", "the prompt's shell escape");
+        assert_eq!(pasted("看看 !这个"), "看看 !这个");
+        assert_eq!(pasted("a\x1b[201~b\x03c"), "a[201~bc", "ends the paste, interrupts");
+        assert_eq!(pasted("一\r\n二\r三\n\t四"), "一\n二\n三\n\t四");
+        assert_eq!(
+            shown(b"\x1b[2K\x1b[1G\x1b[38;2;1;2;3mno such session\x1b[39m\r\n"),
+            "no such session"
+        );
+    }
 
     /// The id `--bg` prints is the short one; the office, the ledger and
     /// `--resume` all key on the full session id behind it.
