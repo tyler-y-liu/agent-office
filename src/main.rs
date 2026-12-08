@@ -24,6 +24,7 @@ mod notify;
 mod panel;
 mod pipeline;
 mod remote;
+mod report;
 mod roles;
 mod store;
 mod tasks;
@@ -77,6 +78,7 @@ fn main() -> Result<()> {
             };
         }
         Some(&"doctor") => return doctor::run(),
+        Some(&"stats") => return report::cli(&args[1..]),
         Some(&"roles") => return roles::cli(&args[1..]),
         Some(&"dispatch") => return roles::dispatch_cli(&args[1..]),
         Some(

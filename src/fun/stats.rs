@@ -12,7 +12,27 @@ use pixtuoid_core::{AgentId, AgentSlot, SceneState};
 use serde::{Deserialize, Serialize};
 
 use super::Clock;
-use crate::tasks::{TaskViews, stuck_at_work};
+use crate::tasks::{Stuck, TaskViews, stuck_at_work};
+
+/// One edge of a stuck spell, a line of `stuck.jsonl`. The day's count says
+/// how often; these say who, why and for how long, which is what it takes to
+/// check afterwards whether the verdict was right (`agent-office stats`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckMark {
+    /// Unix seconds.
+    pub at: u64,
+    pub session_id: String,
+    pub source: String,
+    pub repo: Option<String>,
+    /// `start`, or `end` once it is no longer stuck or has left the office.
+    pub edge: String,
+    /// On a start: `failing` or `quiet`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Failures in a row, or quiet minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+}
 
 /// What has been done, today and ever.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +139,10 @@ pub struct Watch {
     /// When you last let a waiting agent go on.
     pub approved_at: Option<SystemTime>,
     path: Option<PathBuf>,
+    /// Stuck edges not yet appended to `stuck.jsonl`.
+    marks: Vec<StuckMark>,
+    /// The session of each agent in a logged spell, to end it once gone.
+    spells: HashMap<AgentId, (String, String)>,
     unsaved: bool,
     saved_at: Option<Instant>,
 }
@@ -167,11 +191,18 @@ impl Watch {
             self.unsaved = true;
         }
         for (id, slot) in &scene.agents {
+            let verdict = stuck_at_work(slot, views.get(id));
             let now_seen = Seen {
                 state: Doing::of(&slot.state),
-                stuck: stuck_at_work(slot, views.get(id)).is_some(),
+                stuck: verdict.is_some(),
                 tokens: slot.tokens_used,
             };
+            // Before the day's reset below, which splits a spell for the
+            // counts but is still one spell.
+            let was_stuck = self.seen.get(id).is_some_and(|s| s.stuck);
+            if was_stuck != now_seen.stuck && self.seen.contains_key(id) {
+                self.mark(slot, verdict, now);
+            }
             if let Some(mut was) = self.seen.insert(*id, now_seen) {
                 if new_day && was.stuck && now_seen.stuck {
                     // Today's segment starts at its first observation: the
@@ -182,9 +213,52 @@ impl Watch {
                 self.count(slot, was, now_seen, now);
             }
         }
+        let gone: Vec<AgentId> = self
+            .spells
+            .keys()
+            .filter(|id| !scene.agents.contains_key(id))
+            .copied()
+            .collect();
+        for id in gone {
+            let (session_id, source) = self.spells.remove(&id).unwrap_or_default();
+            self.marks.push(StuckMark {
+                at: secs(now),
+                session_id,
+                source,
+                repo: None,
+                edge: "end".into(),
+                why: None,
+                n: None,
+            });
+            self.unsaved = true;
+        }
         self.seen.retain(|id, _| scene.agents.contains_key(id));
         self.stuck_since
             .retain(|id, _| self.seen.get(id).is_some_and(|s| s.stuck));
+    }
+
+    fn mark(&mut self, slot: &AgentSlot, verdict: Option<Stuck>, now: SystemTime) {
+        let (why, n) = match verdict {
+            Some(Stuck::Failing(n)) => (Some("failing"), Some(u64::from(n))),
+            Some(Stuck::Quiet(m)) => (Some("quiet"), Some(m)),
+            None => (None, None),
+        };
+        if verdict.is_some() {
+            let who = (slot.session_id.to_string(), slot.source.to_string());
+            self.spells.insert(slot.agent_id, who);
+        } else {
+            self.spells.remove(&slot.agent_id);
+        }
+        self.marks.push(StuckMark {
+            at: secs(now),
+            session_id: slot.session_id.to_string(),
+            source: slot.source.to_string(),
+            repo: repo_of(slot),
+            edge: if verdict.is_some() { "start" } else { "end" }.into(),
+            why: why.map(Into::into),
+            n,
+        });
+        self.unsaved = true;
     }
 
     // Marks `unsaved` at each change rather than comparing a copy of the
@@ -245,10 +319,19 @@ impl Watch {
     fn save_using(&mut self, mut write: impl FnMut(&Path, &Path, &[u8]) -> std::io::Result<()>) {
         self.saved_at = Some(Instant::now());
         let Some(path) = self.path.clone() else {
+            self.marks.clear();
             self.pending.clear();
             self.unsaved = false;
             return;
         };
+        if !self.marks.is_empty() {
+            let log = path.with_file_name("stuck.jsonl");
+            match crate::store::append_jsonl(&log, &self.marks, false) {
+                Ok(()) => self.marks.clear(),
+                // Kept for the next write; a lost edge only blurs a length.
+                Err(e) => eprintln!("agent-office: saving stuck marks failed: {e}"),
+            }
+        }
         while self.unsaved || !self.pending.is_empty() {
             let is_pending = !self.pending.is_empty();
             let stats = if is_pending {
@@ -302,6 +385,11 @@ impl Watch {
         let ago = now.duration_since(self.approved_at?).ok()?;
         (ago < BOSS_FOR).then_some(ago)
     }
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Tokens as the wall board shows them: `950`, `12k`, `3.4M`.
@@ -750,6 +838,55 @@ mod tests {
             (1, Some(&300)),
             "00:10 extends only today's segment, without counting it again"
         );
+    }
+
+    /// A spell is logged as one start and one end with why it began, so it
+    /// can later be checked against what the session did next; midnight, which
+    /// splits the day's counts, must not log a second start, and a session
+    /// that leaves while stuck still ends its spell.
+    #[test]
+    fn a_stuck_spell_is_logged_once_with_its_reason_and_its_end() {
+        use crate::tasks::{Stuck, TaskView};
+        let (mut scene, ids) = scene_with(&[("a", "/src/shop")]);
+        scene.agents.get_mut(&ids[0]).unwrap().state = ActivityState::Running { item: None };
+        let t = |m: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(23 * 3600 + m * 60);
+        let mut w = watch();
+        let ok = TaskViews::default();
+        let stuck: TaskViews = Arc::new(HashMap::from([(
+            ids[0],
+            TaskView {
+                stuck: Some(Stuck::Quiet(5)),
+                ..TaskView::default()
+            },
+        )]));
+        w.observe_on("2026-11-05", &scene, &ok, t(0));
+        w.observe_on("2026-11-05", &scene, &stuck, t(50));
+        w.observe_on("2026-11-06", &scene, &stuck, t(70));
+        w.observe_on("2026-11-06", &scene, &ok, t(80));
+        let edges: Vec<_> = w
+            .marks
+            .iter()
+            .map(|m| (m.edge.as_str(), m.why.as_deref(), m.n, m.at / 60))
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("start", Some("quiet"), Some(5), 23 * 60 + 50),
+                ("end", None, None, 23 * 60 + 80)
+            ],
+            "one spell across midnight"
+        );
+        assert_eq!(w.marks[0].repo.as_deref(), Some("shop"));
+
+        w.observe_on("2026-11-06", &scene, &stuck, t(90));
+        scene.agents.clear();
+        w.observe_on("2026-11-06", &scene, &ok, t(95));
+        let last = w.marks.last().unwrap();
+        assert_eq!(
+            (last.edge.as_str(), last.session_id.as_str()),
+            ("end", w.marks[0].session_id.as_str())
+        );
+        assert!(w.spells.is_empty());
     }
 
     /// The replay's honours come from today's own record: who finished most,

@@ -878,7 +878,7 @@ pub(crate) fn line_time(v: &Value) -> Option<SystemTime> {
 
 /// An RFC 3339 time as transcripts write it (`2026-11-05T09:30:15.937Z`, or
 /// with a `+08:00` offset); `None` for anything else.
-fn parse_timestamp(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_timestamp(s: &str) -> Option<SystemTime> {
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
         let part = s.get(r)?;
         if !part.bytes().all(|b| b.is_ascii_digit()) {
