@@ -1,0 +1,448 @@
+/* 我的办公室：以一个个对话为中心。手机一屏一页（列表 / 对话 / 新对话），桌面左栏列表 + 右侧对话。
+   类名一律 oc- 前缀：site.css 里有全局的 .go / .chip / .sub / .note。轮询换内容时不闪。 */
+:root { --oc-side: 320px; --oc-col: 760px; --oc-bar: 56px; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+/* 外壳 token（/_public/shell.css，随时段）映射到这一页原来的变量名。唯一强调色暖黄；红色只留给卡住 / 出错 */
+body.oc-page {
+  --fg: var(--text); --dim: var(--text2); --card: var(--surface); --soft: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --grape: var(--amber-star); --coral: #E5484D; --shadow: none;
+  --st-wait: var(--amber); --st-stuck: var(--coral); --st-done: var(--text2); --st-work: var(--icon); --st-idle: color-mix(in srgb, var(--text2) 70%, transparent);
+  --oc-you: color-mix(in srgb, var(--amber) 14%, var(--surface));
+  --oc-sel: color-mix(in srgb, var(--amber) 14%, var(--bg));
+  --oc-code-bg: #0B0D20; --oc-code-fg: #E6E8F7;
+}
+html[data-tod="day"] body.oc-page, html[data-tod="morning"] body.oc-page {
+  --oc-code-bg: #1C1B26; --shadow: 0 1px 2px rgba(60, 50, 30, .06), 0 8px 24px -16px rgba(60, 50, 30, .25);
+}
+.md .pre { border: 1px solid var(--line); }
+@media (min-width: 1200px) { :root { --oc-side: 340px; } }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { overflow: hidden; }
+.oc-page button, .oc-page input, .oc-page textarea { font-family: inherit; color: inherit; }
+.oc-page h1, .oc-page h2, .oc-page h3 { margin: 0; }
+.oc-app { height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); }
+.oc-list, .oc-chat, .oc-new { min-height: 0; height: 100dvh; }
+@media (max-width: 899px) {
+  body:not([data-view="list"]) .oc-list { display: none; }
+  body:not([data-view="chat"]) .oc-chat { display: none; }
+  body:not([data-view="new"]) .oc-new { display: none; }
+  .oc-desk { display: none !important; }
+}
+/* 桌面：右侧是对话，否则就是新对话（和 Claude 一样默认停在新对话） */
+@media (min-width: 900px) {
+  .oc-app { grid-template-columns: var(--oc-side) minmax(0, 1fr); }
+  body:not([data-view="chat"]) .oc-chat { display: none; }
+  body[data-view="chat"] .oc-new { display: none; }
+  .oc-list { border-right: 1px solid var(--line); }
+  .oc-mob { display: none !important; }
+}
+
+/* ── 列表 ── */
+.oc-list { display: flex; flex-direction: column; background: var(--bg); min-width: 0; }
+.oc-brand { flex: none; --gutter: 16px; }
+@media (min-width: 900px) { .oc-brand { --gutter: 20px; } .oc-brand .x-title { font-size: 28px; line-height: 36px; } }
+.oc-net { display: inline-flex; align-items: center; gap: 8px; }
+.oc-net::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--st-idle); }
+.oc-net[data-on="yes"]::before { background: var(--amber); }
+.oc-net[data-on="no"]::before { background: var(--coral); }
+.oc-newbtn { margin-top: 16px; height: 48px; font-size: 16px; }
+.oc-newbtn svg, .oc-fab svg { width: 18px; height: 18px; fill: currentColor; }
+.oc-scroll { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 8px 8px 96px; }
+@media (min-width: 900px) { .oc-scroll { padding-bottom: 16px; } }
+.oc-search { display: flex; align-items: center; gap: 8px; margin: 4px 8px 6px; padding: 0 12px; height: 38px; border-radius: 10px; background: var(--soft); color: var(--dim); }
+.oc-search svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
+.oc-search input { flex: 1; min-width: 0; border: 0; background: none; font: 16px var(--body); color: var(--fg); outline: none; }
+@media (min-width: 900px) { .oc-search input { font-size: 14px; } }
+.oc-search:focus-within { box-shadow: 0 0 0 2px color-mix(in srgb, var(--grape) 50%, transparent); }
+.oc-banner { margin: 8px 8px 4px; padding: 10px 12px; border-radius: 12px; font-size: 14px; line-height: 1.5; background: color-mix(in srgb, var(--coral) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--coral) 32%, transparent); }
+.oc-banner.warn { background: color-mix(in srgb, var(--amber) 16%, var(--card)); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+.oc-gh { display: flex; align-items: center; gap: 8px; margin: 16px 8px 4px; font: 400 14px var(--body); color: var(--dim); }
+.oc-gh b { font-weight: 500; padding: 0 7px; border-radius: 999px; background: var(--soft); }
+.oc-gh.need { color: var(--grape); }
+h3.oc-gh { margin-inline: 8px; }   /* .oc-page h3 { margin: 0 } 比 .oc-gh 优先，标题会比「闲着」按钮往左缩 8px */
+button.oc-gh { width: calc(100% - 16px); border: 0; background: none; padding: 6px 0; cursor: pointer; text-align: left; }
+.oc-gh .tog { margin-left: auto; font-weight: 500; }
+.oc-row { position: relative; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; column-gap: 8px; align-items: baseline; width: 100%; text-align: left; border: 0; background: none; padding: 9px 10px; border-radius: 12px; cursor: pointer; min-height: 56px; }
+.oc-row:hover { background: var(--soft); }
+.oc-row:focus-visible, .oc-ghost:focus-visible, .oc-pk:focus-visible, .oc-send:focus-visible, .oc-ib:focus-visible { outline: 2px solid var(--grape); outline-offset: 1px; }
+@media (min-width: 900px) {
+  .oc-row[aria-current="page"] { background: var(--oc-sel); }
+  .oc-row[aria-current="page"]::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 2px; background: var(--grape); }
+}
+.oc-row .t1 { font-weight: 500; font-size: 15px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-row time { font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.oc-row .meta, .oc-row .pv { grid-column: 2 / -1; font-size: 14px; line-height: 1.45; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-row .pv { color: color-mix(in srgb, var(--fg) 82%, var(--dim)); white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 1px; overflow-wrap: anywhere; }
+.oc-row .pv .lead { font-weight: 500; }
+.oc-row .pv.stuck .lead { color: var(--coral); } .oc-row .pv.wait .lead { color: var(--grape); } .oc-row .pv.done .lead { color: var(--fg); }
+.oc-row.dimmed .t1 { font-weight: 500; color: color-mix(in srgb, var(--fg) 75%, var(--dim)); }
+.oc-more { display: block; margin: 4px 8px; padding: 8px 10px; border: 0; background: none; color: var(--grape); font-size: 14px; font-weight: 500; cursor: pointer; border-radius: 10px; }
+.oc-more:hover { background: var(--soft); }
+/* 状态点 */
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--st-idle); align-self: center; justify-self: center; grid-row: 1; }
+.dot.wait { background: var(--st-wait); box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-wait) 25%, transparent); }
+.dot.stuck { background: var(--st-stuck); box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-stuck) 25%, transparent); }
+.dot.done { background: var(--st-done); }
+.dot.work { background: var(--st-work); }
+.dot.idle { background: transparent; border: 1.5px solid var(--st-idle); }
+.dot.ended { background: transparent; border: 1.5px dashed var(--st-idle); }
+@media (prefers-reduced-motion: no-preference) { .dot.work { animation: oc-beat 1.6s ease-in-out infinite; } @keyframes oc-beat { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-work) 30%, transparent); } } }
+.oc-fab { position: fixed; right: 16px; bottom: max(16px, env(safe-area-inset-bottom)); z-index: 5; display: inline-flex; align-items: center; gap: 8px; height: 56px; padding: 0 20px 0 16px; border-radius: var(--r-btn); border: 0; background: var(--amber); color: var(--amber-ink); font: 700 17px var(--body); cursor: pointer; box-shadow: 0 12px 28px -12px rgba(0, 0, 0, .5); }
+
+/* ── 对话 ── */
+.oc-chat, .oc-new { display: flex; flex-direction: column; background: var(--bg); min-width: 0; }
+.oc-bar { flex: none; display: flex; align-items: center; gap: 6px; min-height: var(--oc-bar); padding: max(6px, env(safe-area-inset-top)) 8px 6px; background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--line); }
+@media (min-width: 900px) { .oc-bar { background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--line); padding: 10px 20px; min-height: 64px; } }
+.oc-ib { flex: none; width: 44px; height: 44px; border: 0; background: none; border-radius: 12px; display: grid; place-items: center; cursor: pointer; color: inherit; }
+.oc-ib:hover { background: rgba(127,127,160,.14); }
+.oc-ib svg { width: 22px; height: 22px; fill: currentColor; }
+.oc-tt { min-width: 0; flex: 1; }
+.oc-tt h2 { font: 500 16px/1.3 var(--body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-tt p { margin: 1px 0 0; font-size: 14px; line-height: 1.4; display: flex; align-items: center; gap: 6px; color: var(--dim); overflow: hidden; white-space: nowrap; }
+.oc-tt p:empty { display: none; }
+.oc-tt p > span { overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 900px) { .oc-tt h2 { font-size: 17px; } .oc-tt p { color: var(--dim); font-size: 14px; } }
+.oc-tt p .st { font-weight: 500; flex: none; }
+.oc-tt p code { font: 14px var(--mono); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.oc-ghost { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font-size: 14px; cursor: pointer; }
+.oc-ghost svg { width: 16px; height: 16px; fill: currentColor; }
+.oc-ghost.solid { background: var(--amber); color: var(--amber-ink); border-color: var(--amber); }
+
+.oc-stream { flex: 1; overflow: auto; overscroll-behavior: contain; overflow-anchor: none; } /* 位置由 app.js 自己补，免得 Chrome 再补一次 */
+.oc-col { max-width: var(--oc-col); margin: 0 auto; padding: 16px 16px 24px; display: flex; flex-direction: column; --gap: 18px; gap: var(--gap); }
+.oc-log, .oc-tail { display: flex; flex-direction: column; gap: var(--gap); }
+.oc-tail:empty { display: none; }
+@media (min-width: 900px) { .oc-col { padding: 28px 32px 32px; --gap: 22px; } }
+.oc-trunc { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--dim); }
+.oc-trunc::before, .oc-trunc::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.oc-you { align-self: flex-end; max-width: 85%; padding: 10px 14px; border-radius: 18px 18px 6px 18px; background: var(--oc-you); font-size: 15px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.oc-you.pending { opacity: .6; }
+.oc-you-st { align-self: flex-end; margin-top: calc(10px - var(--gap)); font-size: 14px; color: var(--dim); }
+/* agent 一段：头像 + 角色名一行，下面的工具组和回复缩进到头像右边 */
+.oc-head { display: flex; align-items: center; gap: 10px; }
+.oc-in { margin: calc(10px - var(--gap)) 0 0 38px; min-width: 0; }
+.oc-av { flex: none; width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center; font: 500 14px var(--round); color: var(--amber-ink); background: var(--amber); }
+.oc-who { font-size: 14px; color: var(--dim); }
+.oc-who b { color: var(--fg); margin-right: 6px; }
+/* markdown 排版 */
+.md { font-size: 15px; line-height: 1.7; word-break: break-word; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p { margin: 0 0 .75em; }
+.md h3, .md h4, .md h5 { font-family: var(--round); font-weight: 500; margin: 1.2em 0 .5em; line-height: 1.35; }
+.md h3 { font-size: 18px; } .md h4 { font-size: 16.5px; } .md h5 { font-size: 15px; }
+.md ul, .md ol { margin: 0 0 .75em; padding-left: 1.4em; } .md li { margin: .2em 0; } .md li::marker { color: var(--dim); }
+.md li > ul, .md li > ol { margin: .2em 0 0; }
+.md code { font: 14px var(--mono); padding: 1px 5px; border-radius: 6px; background: var(--soft); }
+.md a { color: var(--grape); text-underline-offset: 3px; overflow-wrap: anywhere; }
+.md blockquote { margin: 0 0 .75em; padding: 2px 0 2px 12px; border-left: 3px solid var(--line); color: var(--dim); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md .pre { position: relative; margin: 0 0 .9em; border-radius: 12px; background: var(--oc-code-bg); color: var(--oc-code-fg); overflow: hidden; }
+.md .pre header { display: flex; justify-content: space-between; align-items: center; padding: 4px 6px 4px 14px; font: 14px var(--mono); color: rgba(230,232,247,.55); border-bottom: 1px solid rgba(255,255,255,.07); }
+.md .pre header button { border: 0; background: none; color: inherit; font: 14px var(--body); padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+.md .pre header button:hover { background: rgba(255,255,255,.08); color: #fff; }
+.md pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 14px/1.6 var(--mono); }
+.md pre code { padding: 0; background: none; font: inherit; color: inherit; white-space: pre; }
+.md .tbl { overflow-x: auto; margin: 0 0 .9em; border: 1px solid var(--line); border-radius: 10px; }
+.md table { border-collapse: collapse; font-size: 14px; min-width: 100%; }
+.md th, .md td { padding: 7px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.md th { background: var(--soft); font-weight: 500; font-size: 14px; }
+.md tr:last-child td { border-bottom: 0; }
+/* 工具步骤组 */
+.oc-tools { border: 1px solid var(--line); border-radius: 12px; background: var(--card); font-size: 14px; color: var(--dim); overflow: hidden; }
+.oc-tools summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; min-height: 40px; }
+.oc-tools summary::-webkit-details-marker { display: none; }
+.oc-tools summary svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
+.oc-tools summary .chev { margin-left: auto; }
+@media (prefers-reduced-motion: no-preference) { .oc-tools summary .chev { transition: transform .15s; } }
+.oc-tools[open] summary .chev { transform: rotate(90deg); }
+.oc-tools summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.oc-tools summary b { color: var(--fg); font-weight: 500; }
+.oc-tools ol { list-style: none; margin: 0; padding: 4px 12px 10px 36px; border-top: 1px solid var(--line); }
+.oc-tools li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; padding: 5px 0; align-items: baseline; }
+.oc-tools li code { font: 14px var(--mono); color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
+.oc-tools li span { overflow-wrap: anywhere; }
+/* 工作中 / 卡住 */
+.oc-working { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 14px; color: var(--dim); }
+.oc-dots { display: inline-flex; gap: 4px; } .oc-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--st-work); }
+@media (prefers-reduced-motion: no-preference) { .oc-dots i { animation: oc-hop 1.2s ease-in-out infinite; } .oc-dots i:nth-child(2) { animation-delay: .15s; } .oc-dots i:nth-child(3) { animation-delay: .3s; } @keyframes oc-hop { 30% { transform: translateY(-4px); opacity: .5; } } }
+.oc-bar2 { display: inline-flex; gap: 3px; } .oc-bar2 i { width: 14px; height: 4px; border-radius: 2px; background: var(--line); } .oc-bar2 i.on { background: var(--st-work); }
+.oc-callout { padding: 10px 12px; border-radius: 12px; font-size: 14px; line-height: 1.55; border: 1px solid; }
+.oc-callout.stuck { background: color-mix(in srgb, var(--coral) 10%, var(--card)); border-color: color-mix(in srgb, var(--coral) 35%, transparent); }
+.oc-callout b { display: block; font-size: 14px; color: var(--coral); }
+/* 空 / 读不到 / 读取中 */
+.oc-center { margin: 12vh auto 0; max-width: 320px; text-align: center; color: var(--dim); font-size: 14px; line-height: 1.6; }
+.oc-center h3 { font: 500 17px var(--body); color: var(--fg); margin-bottom: 6px; }
+.oc-center .oc-ghost { margin-top: 14px; }
+.oc-sk { display: flex; flex-direction: column; gap: 18px; }
+.oc-sk .row { display: flex; gap: 10px; } .oc-sk .lines { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+.sk { border-radius: 8px; background: color-mix(in srgb, var(--line) 80%, var(--soft)); height: 12px; }
+@media (prefers-reduced-motion: no-preference) { .sk { animation: oc-sk 1.4s ease-in-out infinite; } @keyframes oc-sk { 50% { opacity: .5; } } }
+.oc-vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ── 输入框 ── */
+.oc-dock { flex: none; position: relative; padding: 0 12px max(12px, env(safe-area-inset-bottom)); background: linear-gradient(transparent, var(--bg) 14px); }
+.oc-dock .inner { max-width: var(--oc-col); margin: 0 auto; }
+@media (min-width: 900px) { .oc-dock { padding: 0 32px 20px; } }
+.oc-newmsg { position: absolute; left: 50%; top: -42px; transform: translateX(-50%); height: 32px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font-size: 14px; font-weight: 500; box-shadow: var(--shadow); cursor: pointer; white-space: nowrap; }
+.oc-err { margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 14px; line-height: 1.5; background: color-mix(in srgb, var(--coral) 12%, var(--card)); overflow-wrap: anywhere; }
+.oc-hero .oc-err { margin: 10px 0 0; }
+.oc-comp { border: 1px solid var(--line); border-radius: 20px; background: var(--card); box-shadow: var(--shadow); padding: 4px 6px 6px 4px; }
+.oc-comp:focus-within { border-color: color-mix(in srgb, var(--grape) 60%, var(--line)); }
+.oc-comp.wait { border-color: color-mix(in srgb, var(--grape) 55%, var(--line)); box-shadow: 0 0 0 4px color-mix(in srgb, var(--grape) 12%, transparent), var(--shadow); }
+.oc-comp textarea { display: block; width: 100%; border: 0; background: none; resize: none; font: 16px/1.5 var(--body); color: var(--fg); padding: 10px 12px 4px; min-height: 44px; max-height: 40vh; outline: none; }
+.oc-comp textarea::placeholder { color: var(--dim); }
+.oc-comp textarea:disabled { opacity: .6; }
+.oc-crow { display: flex; align-items: center; gap: 6px; padding-left: 8px; }
+.oc-hint { font-size: 14px; color: var(--dim); }
+.oc-send { margin-left: auto; flex: none; width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--amber); color: var(--amber-ink); display: grid; place-items: center; cursor: pointer; }
+.oc-send svg { width: 20px; height: 20px; fill: currentColor; }
+.oc-send:disabled { background: var(--line); color: var(--dim); cursor: not-allowed; }
+@media (max-width: 899px) {
+  .oc-chat .oc-comp { position: relative; }
+  .oc-chat .oc-comp textarea { padding-right: 52px; }
+  .oc-chat .oc-comp .oc-crow { position: absolute; right: 6px; bottom: 6px; }
+}
+
+/* ── 新对话 ── */
+.oc-newbody { flex: 1; overflow: auto; display: flex; flex-direction: column; }
+.oc-hero { max-width: 680px; width: 100%; margin: 6vh auto auto; padding: 24px 16px; }
+@media (min-width: 900px) { .oc-hero { margin: auto; } }
+.oc-hero h2 { font-size: 26px; line-height: 1.25; margin-bottom: 4px; }
+.oc-hero > p:not([class]) { margin: 0 0 18px; color: var(--dim); font-size: 14px; }
+@media (min-width: 900px) { .oc-hero h2 { font-size: 30px; } }
+.oc-pk { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font-size: 14px; cursor: pointer; white-space: nowrap; max-width: 100%; min-width: 0; }
+.oc-pk .k { color: var(--dim); }
+.oc-pk .v { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.oc-pk svg { width: 14px; height: 14px; fill: var(--dim); flex: none; }
+.oc-pk.need { border-color: color-mix(in srgb, var(--grape) 60%, var(--line)); color: var(--grape); font-weight: 500; }
+.oc-pk:disabled { opacity: .6; cursor: default; }
+.oc-pks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px 2px; }
+.oc-recent { margin-top: 18px; }
+.oc-recent h4 { margin: 0 0 8px; font: 400 14px var(--body); color: var(--dim); }
+.oc-recent .list { display: flex; flex-wrap: wrap; gap: 8px; }
+.oc-recent button { display: inline-flex; flex-direction: column; align-items: flex-start; padding: 8px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); cursor: pointer; text-align: left; font-size: 14px; font-weight: 500; line-height: 1.4; max-width: 100%; }
+.oc-recent button[aria-pressed="true"] { border-color: color-mix(in srgb, var(--grape) 60%, var(--line)); background: var(--oc-sel); }
+.oc-recent button span { font-size: 14px; font-weight: 400; color: var(--dim); }
+.oc-warnline { margin: 10px 4px 0; font-size: 14px; color: var(--dim); display: flex; align-items: flex-start; gap: 6px; }
+.oc-warnline svg { width: 14px; height: 14px; fill: currentColor; flex: none; margin-top: 3px; }
+.oc-warnline .oc-dots { margin-top: 7px; }
+
+/* ── 抽屉（手机）/ 弹层（桌面）：目录、角色、宿主、更多 ── */
+.oc-scrim { position: fixed; inset: 0; z-index: 29; background: rgba(5,6,20,.45); }
+.oc-sheet { position: fixed; inset: auto 0 0 0; z-index: 30; max-height: 72dvh; display: flex; flex-direction: column; background: var(--card); color: var(--fg); border-radius: 20px 20px 0 0; box-shadow: 0 -20px 60px -20px rgba(0,0,0,.5); padding-bottom: env(safe-area-inset-bottom); }
+.oc-sheet .grab { width: 36px; height: 4px; border-radius: 2px; background: var(--line); margin: 8px auto 4px; flex: none; }
+.oc-sheet h3 { font: 500 16px var(--body); padding: 6px 16px 10px; flex: none; }
+.oc-sheet .oc-search { margin: 0 16px 10px; flex: none; }
+.oc-sheet .opts { overflow: auto; overscroll-behavior: contain; flex: 1; min-height: 0; }
+.oc-opt { display: flex; align-items: baseline; gap: 10px; width: 100%; min-height: 48px; padding: 12px 16px; border: 0; border-top: 1px solid var(--line); background: none; text-align: left; font-size: 15px; cursor: pointer; }
+.oc-opt:hover { background: var(--soft); }
+.oc-opt.wt { padding-left: 34px; } .oc-opt .br { margin-left: auto; font-size: 14px; color: var(--dim); white-space: nowrap; }
+.oc-opt[aria-selected="true"] { background: var(--oc-sel); font-weight: 500; }
+.oc-opt:disabled { color: var(--dim); background: none; cursor: not-allowed; }
+.oc-opt .nm { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.oc-sheet .msg { margin: 0; padding: 12px 16px; color: var(--dim); font-size: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.oc-sheet .path { margin: 0 16px 12px; padding: 10px 12px; border-radius: 10px; background: var(--soft); font: 14px/1.5 var(--mono); overflow-wrap: anywhere; display: flex; gap: 8px; align-items: flex-start; }
+.oc-sheet .path span { flex: 1; min-width: 0; }
+@media (min-width: 900px) {
+  .oc-scrim { background: transparent; }
+  .oc-sheet { inset: auto; width: 260px; max-height: 360px; border-radius: 12px; border: 1px solid var(--line); box-shadow: var(--shadow), 0 20px 50px -20px rgba(0,0,0,.35); padding: 6px 0; }
+  .oc-sheet.wide { width: 420px; }
+  .oc-sheet .grab, .oc-sheet h3 { display: none; }
+  .oc-sheet .oc-search { margin: 4px 8px 6px; }
+  .oc-opt { min-height: 40px; padding: 9px 14px; font-size: 14px; }
+  .oc-opt.wt { padding-left: 30px; }
+  .oc-opt:first-child { border-top: 0; }
+}
+
+/* ── 操作和收尾：停止、改方向、排队、归档 ──
+   小字、实心按钮的颜色单独定：原色当字色或白字底色时对比度不够 */
+:root { --st-stop: var(--text2); --sab: env(safe-area-inset-bottom, 0px); }
+body.oc-page { --tx-wait: var(--hl); --tx-bad: #FF9A90; --tx-ok: var(--text); --fill-go: var(--amber); --fill-bad: #C2333A; }
+html[data-tod="day"] body.oc-page, html[data-tod="morning"] body.oc-page { --tx-bad: #B3322B; }
+
+/* ── 键盘：iOS 弹键盘时 100dvh 不变，由 JS 把 visualViewport 写进 --vvh / --vvt ── */
+.oc-app, .oc-list, .oc-chat, .oc-new { height: var(--vvh, 100dvh); }
+.oc-app { transform: translateY(var(--vvt, 0)); }
+@media (max-width: 899px) {
+  .oc-dock { padding-bottom: max(12px, var(--sab)); }
+  body[data-kb] .oc-dock { padding-bottom: 8px; }
+  body[data-kb] .oc-comp textarea { max-height: 120px; }
+}
+
+/* ── 状态点：颜色之外再靠形状区分 ── */
+.dot.native { background: transparent; border: 2px solid var(--st-wait); }
+.dot.stopped { background: var(--st-stop); border-radius: 2px; }
+.dot.crashed { background: var(--st-stuck); border-radius: 1px; transform: rotate(45deg); }
+.dot.archived { background: transparent; border: 1.5px solid var(--st-idle); border-radius: 2px; }
+/* 顶栏状态字按状态上色（原来一律紫色，「卡住」也是紫的） */
+.oc-tt p .st { color: var(--tx-wait); }
+.oc-tt p .st[data-s="stuck"], .oc-tt p .st[data-s="crashed"] { color: var(--tx-bad); }
+.oc-tt p .st[data-s="done"] { color: var(--tx-ok); }
+.oc-tt p .st[data-s="working"], .oc-tt p .st[data-s="stopped"], .oc-tt p .st[data-s="archived"], .oc-tt p .st[data-s="offline"] { color: var(--fg); }
+.oc-row .pv.wait .lead { color: var(--tx-wait); } .oc-row .pv.stuck .lead { color: var(--tx-bad); } .oc-row .pv.done .lead { color: var(--tx-ok); }
+.oc-gh.need { color: var(--tx-wait); }
+button.oc-gh { min-height: 44px; margin-block: 4px 0; }
+.oc-dots i { background: var(--st-work); }
+
+/* ── 按钮：高 44。一组里最多一个实心 ── */
+.oc-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 8px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: 500 15px/1.3 var(--body); cursor: pointer; text-decoration: none; }
+.oc-btn svg { width: 18px; height: 18px; fill: currentColor; flex: none; }
+.oc-btn:hover { background: var(--soft); }
+.oc-btn.pri { background: var(--fill-go); border-color: transparent; color: var(--amber-ink); font-weight: 700; } /* 不叫 .go / .err：site.css 有同名全局类 */
+.oc-btn.bad { background: var(--fill-bad); border-color: transparent; color: #fff; }
+.oc-btn.pri:hover, .oc-btn.bad:hover { filter: brightness(1.08); }
+.oc-btn.stop svg { fill: var(--tx-bad); }
+.oc-btn[aria-disabled="true"] { background: var(--soft); border-color: var(--line); color: var(--dim); cursor: not-allowed; filter: none; }
+.oc-btn:focus-visible, .oc-dk-t:focus-visible, .oc-link:focus-visible { outline: 2px solid var(--tx-wait); outline-offset: 2px; }
+.oc-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.oc-link { display: inline-flex; align-items: center; min-height: 44px; border: 0; background: none; padding: 0 4px; color: var(--tx-wait); font: 500 14px var(--body); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+/* 发送键视觉还是 36，热区扩到 44 */
+.oc-send, .oc-ghost { position: relative; }
+.oc-send::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; }
+.oc-ghost::after { content: ""; position: absolute; inset: -4px 0; }
+
+/* ── 底部操作区：和输入框同一个壳（.oc-comp），同一位置换内容，壳不跳 ── */
+.oc-dk { padding: 12px; border-radius: 20px; }
+.oc-dk-t { margin: 0; font: 500 15px/1.45 var(--body); outline-offset: 2px; border-radius: 4px; display: flex; gap: 8px; align-items: flex-start; }
+.oc-dk-t svg { width: 18px; height: 18px; fill: var(--dim); flex: none; margin-top: 2px; }
+.oc-dk-t .clock { margin-left: auto; font-weight: 400; font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 22px; }
+.oc-dk-p { margin: 2px 0 0; font-size: 14px; line-height: 1.5; color: var(--dim); overflow-wrap: anywhere; }
+.oc-dk-t:has(svg) + .oc-dk-p { margin-left: 26px; }
+.oc-dk .oc-btns { margin-top: 12px; }
+.oc-dk .oc-btns .oc-btn { flex: 1 1 130px; white-space: nowrap; padding-inline: 12px; }
+.oc-dk.off { background: var(--soft); box-shadow: none; }
+@media (min-width: 900px) {
+  .oc-dk { padding: 14px 16px; }
+  .oc-dk.run { display: flex; align-items: center; gap: 16px; } .oc-dk.run .txt { flex: 1; min-width: 0; }
+  .oc-dk.run .oc-btns { margin: 0; }
+  .oc-dk .oc-btns .oc-btn { flex: 0 0 auto; padding-inline: 16px; }
+  .oc-dk:not(.run) .oc-btns { justify-content: flex-end; }
+}
+/* 改方向：输入框变形。要打字所以不做成弹窗，键盘才不会盖住它 */
+.oc-redir { padding: 4px 8px 8px; border-color: color-mix(in srgb, var(--grape) 55%, var(--line)); box-shadow: 0 0 0 4px color-mix(in srgb, var(--grape) 12%, transparent), var(--shadow); }
+.oc-redir header { display: flex; align-items: center; padding-left: 8px; }
+.oc-redir header .oc-dk-t { flex: 1; font-weight: 500; }
+.oc-redir textarea, .oc-chat .oc-redir textarea { padding: 4px 8px; min-height: 76px; }
+.oc-redir .ft { display: flex; align-items: center; gap: 12px; padding: 4px 0 0 8px; }
+.oc-redir .ft p { flex: 1; margin: 0; font-size: 14px; line-height: 1.5; color: var(--dim); }
+.oc-redir .ft .oc-btn { white-space: nowrap; }
+/* 分步回执 */
+.oc-steps { list-style: none; margin: 10px 0 0; padding: 0; font-size: 14px; line-height: 1.5; }
+.oc-steps li { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 10px; padding: 5px 0; color: var(--dim); }
+.oc-steps li + li::before { content: ""; position: absolute; left: 9.5px; top: -6px; height: 11px; width: 1px; background: var(--line); }
+.oc-steps .mk { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--st-idle); display: grid; place-items: center; margin-top: .5px; }
+.oc-steps .mk svg { width: 14px; height: 14px; fill: #fff; }
+.oc-steps .mk b { font: 500 14px/1 var(--body); color: var(--tx-bad); }
+.oc-steps [data-st="ok"], .oc-steps [data-st="fail"], .oc-steps [data-st="unknown"] { color: var(--fg); }
+.oc-steps [data-st="ok"] .mk { background: var(--text2); border-color: transparent; }
+.oc-steps [data-st="ok"] .mk svg { fill: var(--bg); }
+.oc-steps [data-st="fail"] .mk { background: var(--fill-bad); border-color: transparent; }
+.oc-steps [data-st="unknown"] .mk { border: 1.5px dashed var(--tx-bad); }
+.oc-steps .r { font-size: 14px; color: var(--dim); }
+.oc-dk.warn { border-color: color-mix(in srgb, var(--coral) 45%, var(--line)); }
+
+/* ── 等你的文字问题：最后一条回复挂一条紫边 ── */
+.oc-ask { border-left: 3px solid var(--grape); padding-left: 12px; margin-left: 35px; }
+.oc-ask .tag { display: block; margin-bottom: 4px; font: 500 14px/1.5 var(--body); color: var(--tx-wait); }
+/* ── 原生选择题：只读，不画单选框，也不做成一张张卡片，免得像能点 ── */
+.oc-q { border: 1px solid var(--line); border-radius: 12px; background: var(--card); overflow: hidden; }
+.oc-q > header { display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--soft); font: 500 14px/1.4 var(--body); }
+.oc-q > header svg { width: 16px; height: 16px; fill: var(--dim); flex: none; }
+.oc-q > header span { margin-left: auto; font-weight: 400; color: var(--dim); white-space: nowrap; }
+.oc-q section { padding: 12px; } .oc-q section + section { border-top: 1px solid var(--line); }
+.oc-q h4 { margin: 0; font: 500 15px/1.5 var(--body); overflow-wrap: anywhere; }
+.oc-q .kind { margin: 0 0 2px; font-size: 14px; color: var(--dim); }
+.oc-q ol { list-style: none; margin: 8px 0 0; padding: 0; }
+.oc-q li { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 6px; padding: 5px 0; font-size: 14.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.oc-q li > i { font: 500 14px/22px var(--mono); color: var(--dim); }
+.oc-q li small { display: block; font-size: 14px; color: var(--dim); }
+.oc-q li.picked { font-weight: 500; } .oc-q li.picked > i { color: var(--tx-ok); } .oc-q li.picked small { font-weight: 400; }
+.oc-q > footer { padding: 10px 12px; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.5; color: var(--dim); }
+
+/* ── 收尾条：做完 / 已停止 / 异常退出。图标、标题、颜色三样都不同 ── */
+.oc-end { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 0 10px; padding: 12px 0 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.55; }
+.oc-end .mk { width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center; background: var(--soft); }
+.oc-end .mk svg { width: 18px; height: 18px; fill: var(--fg); }
+.oc-end b { font-size: 15px; line-height: 28px; } .oc-end time { float: right; font-size: 14px; line-height: 28px; color: var(--dim); }
+.oc-end p { margin: 0; color: var(--dim); overflow-wrap: anywhere; }
+.oc-end .oc-btns { margin-top: 10px; }
+.oc-end.done .mk { background: var(--soft); } .oc-end.done .mk svg { fill: var(--tx-ok); } .oc-end.done b { color: var(--tx-ok); }
+.oc-end.crashed .mk { background: color-mix(in srgb, var(--coral) 14%, var(--card)); } .oc-end.crashed .mk svg { fill: var(--tx-bad); } .oc-end.crashed b { color: var(--tx-bad); }
+.oc-callout b { color: var(--tx-bad); }
+
+/* ── 副本 ── */
+.oc-tag { flex: none; display: inline-block; margin-right: 6px; padding: 0 6px; border: 1px solid var(--st-idle); border-radius: 6px; font: 500 12px/18px var(--body); color: var(--dim); vertical-align: 1px; }
+.oc-tail > .oc-banner { margin: 0; }
+.oc-banner.info { background: var(--soft); border-color: var(--line); }
+.oc-banner .oc-link { margin: 2px 0 -8px -4px; }
+
+/* ── 确认框：原生 <dialog> + showModal()，自带焦点圈定、背景失活和 Esc ── */
+.oc-dlg { width: 100%; max-width: 100%; margin: auto 0 0; padding: 20px 16px max(16px, var(--sab)); border: 0; border-radius: 20px 20px 0 0; background: var(--card); color: var(--fg); max-height: 85dvh; overflow: auto; }
+.oc-dlg::backdrop { background: rgba(5,6,20,.55); }
+.oc-dlg .who { display: flex; gap: 12px; align-items: center; }
+.oc-dlg .oc-av { width: 40px; height: 40px; border-radius: 12px; font-size: 18px; }
+.oc-dlg h3 { font: 500 18px/1.35 var(--body); overflow-wrap: anywhere; }
+.oc-dlg .who p { margin: 2px 0 0; font-size: 14px; line-height: 1.45; color: var(--dim); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.oc-dlg ul { list-style: none; margin: 16px 0 20px; padding: 0; font-size: 15px; line-height: 1.55; }
+.oc-dlg li { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.oc-dlg li > span { color: var(--dim); font-size: 14px; line-height: 23px; }
+.oc-dlg .oc-btns { gap: 12px; } .oc-dlg .oc-btns .oc-btn { flex: 1 1 130px; min-height: 48px; }
+@media (min-width: 900px) {
+  .oc-dlg { width: 440px; margin: auto; padding: 24px; border-radius: 16px; border: 1px solid var(--line); }
+  .oc-dlg .oc-btns { justify-content: flex-end; } .oc-dlg .oc-btns .oc-btn { flex: 0 0 auto; min-height: 44px; }
+}
+/* 菜单：标记不可用的原因行 */
+.oc-sheet .note { margin: 0 16px 12px; padding: 0; font-size: 14px; line-height: 1.5; color: var(--dim); }
+.oc-opt svg { width: 18px; height: 18px; fill: var(--dim); flex: none; align-self: center; }
+.oc-opt { min-height: 48px; }
+.oc-sheet { padding-bottom: max(8px, var(--sab)); }
+@media (min-width: 900px) { .oc-sheet { padding-bottom: 6px; } }
+.oc-fab { bottom: max(16px, var(--sab)); }
+/* 「刷新失败 / 离线」分隔线不叫 .err：site.css 有同名全局类，会变成粉色方框 */
+.oc-trunc.bad, .oc-you-st.fail { color: var(--tx-bad); }
+/* 结果不确定时，「在干活」不再跳动 */
+.oc-lastseen { font-size: 14px; line-height: 1.5; color: var(--dim); }
+.oc-last { max-width: 420px; margin: 24px auto 0; text-align: left; }
+
+/* ── 能排队：输入框和「停止 / 改方向」放在同一个壳里 ── */
+.oc-dk-note { margin: 0 4px 8px; font-size: 14px; line-height: 1.5; color: var(--dim); }
+.oc-dk-note.warn { margin-inline: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--coral) 45%, var(--line)); background: var(--card); color: var(--fg); overflow-wrap: anywhere; }
+#sayOk { margin: 0 0 8px; }
+.oc-you.queued { border: 1px dashed color-mix(in srgb, var(--grape) 55%, var(--line)); background: none; }
+#card:not([hidden]) + #say { margin-top: 8px; }
+.oc-comp.queue .oc-dk-p { margin: 0; padding: 0 12px 6px; }
+.oc-comp.queue .oc-crow { flex-wrap: wrap; gap: 8px; padding: 2px 4px 4px; }
+.oc-comp.queue .oc-btn { padding-inline: 14px; white-space: nowrap; }
+.oc-comp.queue #sayQ { margin-left: auto; }
+@media (max-width: 899px) {
+  .oc-chat .oc-comp.queue textarea { padding-right: 12px; }
+  .oc-chat .oc-comp.queue .oc-crow { position: static; }
+  .oc-dk.inq .oc-btns .oc-btn { flex-basis: 90px; }
+  /* 键盘弹出时地方只够打字：说明、停止、改方向和选择题卡片先收起来，排队键放到输入框右边 */
+  body[data-kb] .oc-comp.queue .oc-dk-p, body[data-kb] .oc-comp.queue .oc-crow .oc-btn:not(#sayQ), body[data-kb] #card:has(+ .queue:not([hidden])) { display: none; }
+  body[data-kb] .oc-chat .oc-comp.queue:not([hidden]) { display: flex; align-items: flex-end; }
+  body[data-kb] .oc-comp.queue textarea { flex: 1; min-width: 0; }
+}
+@media (max-width: 899px) and (max-height: 520px) {
+  .oc-comp.queue:focus-within .oc-dk-p { display: none; }
+}
+.oc-q .own { margin: 8px 0 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.oc-q > footer { white-space: pre-wrap; overflow-wrap: anywhere; }
+.oc-dlg .say { margin: 14px 0 20px; line-height: 1.55; }
+#newOp { margin-top: 10px; }
+.oc-steps [data-st="skip"] .mk { border-style: dotted; }
+
+/* ── 列表：旧副本收在源头下面 ── */
+button.oc-gh.kid { margin-left: 30px; width: calc(100% - 38px); font-weight: 500; }
+.oc-row.kid { margin-left: 20px; width: calc(100% - 20px); }
+.oc-gnote { margin: 4px 10px 12px; font-size: 14px; line-height: 1.5; color: var(--dim); }
+
+/* ── 老控件的点按区域也补到 44px ── */
+.oc-brand .pill, .oc-newbtn, .oc-more, .oc-search, .oc-pk, .oc-newmsg, .oc-tools summary, .oc-recent button { min-height: 44px; }
+.oc-brand .pill, .oc-newmsg { display: inline-flex; align-items: center; }
+.oc-newmsg { top: -54px; }
+.oc-center .oc-ghost, .oc-sheet .oc-ghost { height: 44px; }
+.oc-center .oc-btn { margin-top: 14px; }
+.md .pre header button { min-height: 44px; min-width: 44px; }
+.oc-ghost:disabled, .oc-btn:disabled { color: var(--dim); background: var(--soft); cursor: not-allowed; }
+.oc-tt h2:focus { outline: none; } /* 标题只是让读屏知道换了会话，不是能按的东西 */

@@ -8,6 +8,7 @@
 
 - `src/`：agent-office 自己的代码。窗口和渲染接线在 `floating/`，任务摘要和卡点检测在 `tasks/`，hooks（`connect` / `hook`）在 `hook.rs`，事件管线在 `pipeline.rs`，跳回会话在 `jump.rs`。
 - `vendor/pixtuoid-core`、`vendor/pixtuoid-scene`：pixtuoid 0.21.0（MIT），通过 `Cargo.toml` 的 `[patch.crates-io]` 接入，已经改成本项目的样子，改过的地方都标了 `agent-office`。改 vendor 前先读该 crate 的 `AGENTS.md`，新改动同样要标 `agent-office`。
+- `web/`：网页版（Cloudflare Worker：页面 + 中转 Durable Object + 登录），Mac 端是 `remote/bridge.mjs`。改完在 `web/` 里跑 `npm test`；部署 `WRANGLER_WRITE_LOGS=false npx wrangler@4.167.0 deploy`。
 - `tools/*.py`：美术脚本。读的是 cargo registry 里的上游原版 sprite，写进 `vendor/pixtuoid-scene/sprites/default`。
 
 ## 验证

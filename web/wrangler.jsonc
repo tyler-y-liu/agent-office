@@ -1,0 +1,25 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  // agent-office on the web: the page at /office/, its API at /api/office/*,
+  // and /office-bridge, where the Mac's bridge (../remote/bridge.mjs) dials in.
+  //
+  // Secrets (wrangler secret put …):
+  //   OFFICE_BRIDGE_TOKEN     what the bridge sends as AGENT_OFFICE_REMOTE_TOKEN
+  //   and one of
+  //   OFFICE_PASSWORD         its own sign-in at /login; add a route below
+  //   OFFICE_UPSTREAM_SECRET  only reached through another Worker's service binding,
+  //                           which signs people in and adds the X-Office-Upstream header
+  // With neither, the page stays shut (503).
+  "name": "agent-office-web",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-20",
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
+  "workers_dev": false,
+  "preview_urls": false,
+  // To serve it on your own domain with OFFICE_PASSWORD, add for example:
+  // "routes": [{ "pattern": "office.example.com", "custom_domain": true }],
+  "durable_objects": { "bindings": [{ "name": "OFFICE_RELAY", "class_name": "OfficeRelay" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OfficeRelay"] }],
+  // Failed sign-ins and bridge tokens: 10 a minute per IP.
+  "ratelimits": [{ "name": "OFFICE_LIMIT", "namespace_id": "1103", "simple": { "limit": 10, "period": 60 } }]
+}

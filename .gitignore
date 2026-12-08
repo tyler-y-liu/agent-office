@@ -3,3 +3,5 @@
 .DS_Store
 .env*
 /previews/
+/web/.wrangler/
+/web/node_modules/
