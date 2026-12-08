@@ -9,8 +9,13 @@ use pixtuoid_core::{ActivityState, AgentId, AgentSlot, SceneState};
 use crate::panel;
 use crate::tasks::{TaskView, TaskViews};
 
-/// The PM role's own limit; told again each time as long has passed.
+/// The PM role's own limit.
 pub(crate) const TASK_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// The multiples of [`TASK_LIMIT`] that are told. A long task that is fine
+/// was told of every two hours, up to thirteen times a day, and its owner
+/// learnt to skip them; past the last one the gate and the stall alarm still
+/// stand.
+const TOLD_AT: [u64; 3] = [1, 2, 4];
 /// Work killed with its host never says it ended: nothing written for this
 /// long is left alone, or it would be told of for ever.
 const GIVEN_UP: Duration = Duration::from_secs(4 * 60 * 60);
@@ -78,7 +83,7 @@ pub fn due(
         if let Some(started) = view.turn_started {
             let took = now.duration_since(started).unwrap_or_default();
             let times = took.as_secs() / TASK_LIMIT.as_secs();
-            if times > 0 {
+            if TOLD_AT.contains(&times) {
                 let hours = times * TASK_LIMIT.as_secs() / 3600;
                 tell(
                     format!("over:{}:{times}", secs(started)),
@@ -211,9 +216,10 @@ mod tests {
     }
 
     /// However much gets done, two hours is when the owner decides whether it
-    /// goes on, and again every two after: once, missed, lost a whole night.
+    /// goes on: once, missed, lost a whole night. Told every two hours for
+    /// ever, the twelfth was skipped like the rest, so it backs off and stops.
     #[test]
-    fn a_busy_task_is_told_of_every_two_hours() {
+    fn a_busy_task_is_told_of_at_two_four_and_eight_hours_only() {
         let (mut scene, lead, helper) = office();
         scene.agents.get_mut(&lead).unwrap().state = running(Some(panel::ON_HELPERS));
         scene.agents.get_mut(&helper).unwrap().state = running(None);
@@ -222,6 +228,10 @@ mod tests {
         assert_eq!(told(120), ["over1"]);
         assert_eq!(told(239), ["over1"], "the same news");
         assert_eq!(told(240), ["over2"]);
+        assert!(told(360).is_empty(), "six hours is not told");
+        assert_eq!(told(480), ["over4"]);
+        assert!(told(600).is_empty(), "nor anything after eight");
+        assert!(told(960).is_empty());
     }
 
     /// The night the kitchen task hung, its PM was idle behind a subagent that
