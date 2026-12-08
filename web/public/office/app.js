@@ -5,7 +5,8 @@ import { parseMd, render } from './md.js?v=2'; // 改 md.js / chat.js 时把这�
 import { messageIds, claimLocal, baseFor, arrived, parseHash, sourceOf, isV2, hasOp, itemsOf, NEED, boardOf, isLive, allowed, canSay, canQueue, canCancel, dockOf,
   readReply, readLook, haltedBy, retryOf, stepsOf, sigOf, overlay, HOLD, askIndex, askView, needsLook, unseen, mustAsk, resumeStep, heldByQueue, argsOf, warnOf,
   deliveryOf, quarantine, isText, pending, deadEnd, IN_FLIGHT, roundOf, sameRound,
-  NEW, boxOf, dbOf, draftOf, stampOf, begin, applyResult, applyQueued, closeOp, adopt, migrate, roleZh, castOf, rolesFor, plainDown, hostOk, fitPick } from './chat.js?v=7';
+  NEW, boxOf, dbOf, draftOf, stampOf, begin, applyResult, applyQueued, closeOp, adopt, migrate, roleZh, castOf, rolesFor, plainDown, hostOk, fitPick } from './chat.js?v=8';
+import { nextWord, itemTitle, summary, relabel } from './stats.js?v=1';
 
 const HOSTS = [['claude', 'Claude'], ['cursor', 'Cursor'], ['dsh', 'DSH']];
 const SOURCE = { 'claude-code': 'Claude', cursor: 'Cursor', dsh: 'DSH', codex: 'Codex' };
@@ -255,10 +256,69 @@ function route() {
   closeSheet(false);
   document.body.dataset.view = r.view;
   if (r.view === 'chat') openChat(r.id); else closeChat();
-  if (r.view === 'new' || desk()) enterNew(r.view === 'new' ? r.dir : '');
+  if (r.view === 'new' || (desk() && r.view !== 'stats')) enterNew(r.view === 'new' ? r.dir : '');
+  if (r.view === 'stats') loadStats();
   renderBoard();
+  if (r.view === 'stats') $('statsTitle').focus({ preventScroll: true });
   if (r.view === 'chat' && r.id !== was) $('chatTitle').focus({ preventScroll: true });
   else if (r.view === 'list' && was) focusRow(was);
+}
+
+// ── 统计（#/stats）：Mac 上 `agent-office stats --json`，加上每条提醒「真卡了 / 没卡」 ──
+let stats = { days: 7, r: null, seq: 0 };
+function statDays() {
+  $('statDays').replaceChildren(...[[7, '最近 7 天'], [30, '最近 30 天']].map(([d, t]) =>
+    el('button', { type: 'button', class: 'oc-pk', 'aria-pressed': String(stats.days === d), onclick: () => { if (stats.days !== d) { stats.days = d; loadStats(); } } }, t)));
+}
+async function loadStats() {
+  statDays();
+  const err = $('statErr');
+  err.hidden = true;
+  if (!hasOp(office.state, 'stats') && office.state) {
+    $('statBody').replaceChildren(el('p', { class: 'oc-center' }, 'Mac 上的 agent-office 还不支持统计，更新以后再来。'));
+    return;
+  }
+  if (!stats.r) $('statBody').replaceChildren(el('p', { class: 'oc-center' }, '读取中…'));
+  const seq = ++stats.seq;
+  try {
+    const r = await call('stats', { days: stats.days });
+    if (seq !== stats.seq) return;
+    stats.r = r;
+    drawStats();
+  } catch (e) {
+    if (seq !== stats.seq) return;
+    err.textContent = '读不到统计：' + e.message;
+    err.hidden = false;
+    if (!stats.r) $('statBody').replaceChildren();
+  }
+}
+function drawStats() {
+  const r = stats.r;
+  const items = r.items || [];
+  const list = items.map((it) => {
+    const pick = (label, text, cls) => el('button', { type: 'button', class: 'oc-ghost ' + cls, 'aria-pressed': String(it.label === label),
+      onclick: () => mark(it.id, it.label === label ? 'clear' : label) }, text);
+    return el('li', { class: 'oc-it' },
+      el('div', { class: 't' }, el('b', {}, itemTitle(it)), el('span', {}, when(it.at) + (it.repo ? ' · ' + it.repo : ''))),
+      it.task && el('div', { class: 's' }, it.task),
+      el('div', { class: 's' }, nextWord(it.next)),
+      el('div', { class: 'a', role: 'group', 'aria-label': '当时卡住了吗' }, pick('real', '真卡了', 'real'), pick('fine', '没卡', 'fine')));
+  });
+  $('statBody').replaceChildren(
+    el('dl', { class: 'oc-sum' }, summary(r).map(([t, num, note]) => el('div', {}, el('dt', {}, t), el('dd', {}, num), note && el('small', {}, note)))),
+    el('h3', { class: 'oc-gh' }, '要你判断的 ', el('b', {}, items.length)),
+    items.length ? el('ul', { class: 'oc-its' }, list) : el('p', { class: 'oc-gnote' }, '这段时间没有「没进展」提醒，也没有红圈。'));
+}
+async function mark(id, label) {
+  const before = stats.r;
+  stats.r = relabel(stats.r, id, label);
+  drawStats();
+  const { status, body } = await post('label', { id, label });
+  if (status === 200 && body?.data) return;
+  stats.r = before;
+  drawStats();
+  $('statErr').textContent = '没记上：' + (body?.error || (status ? `出错了（${status}）` : '网络不通'));
+  $('statErr').hidden = false;
 }
 
 // ── 操作：说话、停止、改方向、归档、恢复、派活 ──

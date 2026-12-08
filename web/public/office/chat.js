@@ -64,6 +64,7 @@ export function parseHash(hash) {
   const m = h.match(/^\/c\/([^?]+)/);
   if (m) { let id = m[1]; try { id = decodeURIComponent(id); } catch { /* 用原样的 */ } return { view: 'chat', id }; }
   if (/^\/new(\?|$)/.test(h)) return { view: 'new', dir: new URLSearchParams(h.split('?')[1] || '').get('dir') || '' };
+  if (/^\/stats(\?|$)/.test(h)) return { view: 'stats' };
   return { view: 'list' };
 }
 

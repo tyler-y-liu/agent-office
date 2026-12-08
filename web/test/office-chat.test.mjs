@@ -613,6 +613,8 @@ test('推送链接：DSH 的 id 不是 UUID、会编码；坏掉的编码也打�
   assert.deepEqual(parseHash('#/c/%E0%A4%A'), { view: 'chat', id: '%E0%A4%A' });
   assert.equal(parseHash('').view, 'list');
   assert.deepEqual(parseHash('#/new?dir=%2Fw%2Fx'), { view: 'new', dir: '/w/x' });
+  assert.deepEqual(parseHash('#/stats'), { view: 'stats' });
+  assert.equal(parseHash('#/statsx').view, 'list');
 });
 
 // ── 选择题 ──

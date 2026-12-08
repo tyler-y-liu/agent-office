@@ -16,7 +16,7 @@ import { OfficeRelay } from './relay.js';
 
 export { OfficeRelay };
 
-const OPS = new Set(['dirs', 'dispatch', 'say', 'transcript', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op']);
+const OPS = new Set(['dirs', 'dispatch', 'say', 'transcript', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'stats', 'label']);
 const BODY_MAX = 64 * 1024; // 8000 CJK characters, escaped, still fit
 const COOKIE = 'office_session';
 const SESSION_DAYS = 30;

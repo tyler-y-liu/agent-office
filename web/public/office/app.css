@@ -26,13 +26,14 @@ body { overflow: hidden; }
   body:not([data-view="list"]) .oc-list { display: none; }
   body:not([data-view="chat"]) .oc-chat { display: none; }
   body:not([data-view="new"]) .oc-new { display: none; }
+  body:not([data-view="stats"]) .oc-stats { display: none; }
   .oc-desk { display: none !important; }
 }
 /* 桌面：右侧是对话，否则就是新对话（和 Claude 一样默认停在新对话） */
 @media (min-width: 900px) {
   .oc-app { grid-template-columns: var(--oc-side) minmax(0, 1fr); }
   body:not([data-view="chat"]) .oc-chat { display: none; }
-  body[data-view="chat"] .oc-new { display: none; }
+  body[data-view="chat"] .oc-new, body[data-view="stats"] .oc-new { display: none; }
   .oc-list { border-right: 1px solid var(--line); }
   .oc-mob { display: none !important; }
 }
@@ -446,3 +447,25 @@ button.oc-gh.kid { margin-left: 30px; width: calc(100% - 38px); font-weight: 500
 .md .pre header button { min-height: 44px; min-width: 44px; }
 .oc-ghost:disabled, .oc-btn:disabled { color: var(--dim); background: var(--soft); cursor: not-allowed; }
 .oc-tt h2:focus { outline: none; } /* 标题只是让读屏知道换了会话，不是能按的东西 */
+
+/* ── 统计 ── */
+.oc-stats { min-height: 0; height: 100dvh; display: flex; flex-direction: column; }
+@media (min-width: 900px) { body:not([data-view="stats"]) .oc-stats { display: none; } }
+.oc-statlink { font-size: 14px; color: var(--dim); text-decoration: none; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); }
+.oc-statlink:hover, .oc-statlink:focus-visible { color: var(--fg); background: var(--soft); }
+.oc-st { margin-top: 3vh; }
+.oc-st .oc-pks { margin-bottom: 16px; }
+.oc-st .oc-pk[aria-pressed="true"] { background: var(--amber); color: var(--amber-ink); border-color: var(--amber); }
+.oc-sum { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 0 0 24px; }
+.oc-sum div { padding: 12px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
+.oc-sum dt { font-size: 13px; color: var(--dim); }
+.oc-sum dd { margin: 2px 0 0; font-size: 28px; font-weight: 600; line-height: 1.2; }
+.oc-sum small { display: block; margin-top: 4px; font-size: 12px; line-height: 1.5; color: var(--dim); white-space: pre-line; }
+.oc-its { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.oc-it { padding: 12px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); display: grid; gap: 4px; }
+.oc-it .t { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 15px; }
+.oc-it .t b { font-weight: 600; }
+.oc-it .t span, .oc-it .s { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+.oc-it .a { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.oc-it .a button[aria-pressed="true"] { background: var(--amber); color: var(--amber-ink); border-color: var(--amber); }
+.oc-it .a button.real[aria-pressed="true"] { background: var(--coral); border-color: var(--coral); color: #fff; }

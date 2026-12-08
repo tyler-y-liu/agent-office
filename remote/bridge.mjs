@@ -278,7 +278,7 @@ export function findSession(state, sessionId, ledger = []) {
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TASK_OPS = ['say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel'];
 const WITH_TEXT = new Set(['say', 'redirect']);
-const CAPS = { v: 2, ops: ['dispatch', ...TASK_OPS, 'op', 'queue', 'allow_resume', 'expect_turn'] };
+const CAPS = { v: 2, ops: ['dispatch', ...TASK_OPS, 'op', 'queue', 'allow_resume', 'expect_turn', 'stats', 'label'] };
 const PLAIN_CAPS = { ...CAPS, ops: [...CAPS.ops, 'plain'] };
 
 // A refusal in the shape of the CLI's failure receipt (the page reads
@@ -1216,12 +1216,35 @@ function transcript(args, ctx) {
   return { ...readTranscript(f, { task, lost }), rev };
 }
 
+// The office's own records, read by `agent-office stats`, and the owner's
+// verdict on one stall or spell. The page names a label by the id the report
+// gave it; the binary checks it again before filing it.
+const LABEL_ID = /^(spell:|[^\s]+:timer:stalled:)[^\s]{1,280}$/;
+
+async function stats(args, ctx) {
+  const days = Number.isInteger(args.days) && args.days >= 1 && args.days <= 90 ? args.days : 7;
+  const r = await run(ctx.cfg.bin, ['stats', '--json', '--days', String(days)]);
+  if (r.err) throw new Refusal('stats', args, 'failed', `统计没读出来：${clip(r.stderr.trim() || String(r.err.message), 300)}`, 'never');
+  return JSON.parse(r.stdout);
+}
+
+async function label(args, ctx) {
+  if (typeof args.id !== 'string' || !LABEL_ID.test(args.id) || !['real', 'fine', 'clear'].includes(args.label)) {
+    throw new Refusal('label', args, 'bad_request', '要标的那条不对', 'never');
+  }
+  const r = await run(ctx.cfg.bin, ['stats', 'label', args.id, args.label]);
+  if (r.err) throw new Refusal('label', args, 'failed', `没标上：${clip(r.stderr.trim() || String(r.err.message), 300)}`, 'new_op');
+  return { ok: true };
+}
+
 export async function handle(op, rawArgs, ctx) {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
   if (op === 'dirs') return { dirs: (await listDirs(ctx.cfg.roots, 'git', ctx.cfg.exclude)).map(({ mtime, ...d }) => d) };
   if (op === 'dispatch' || TASK_OPS.includes(op)) return mutate(op, args, ctx);
   if (op === 'op') return queryOp(args, ctx);
   if (op === 'transcript') return transcript(args, ctx);
+  if (op === 'stats') return stats(args, ctx);
+  if (op === 'label') return label(args, ctx);
   throw new Refusal(op, args, 'unsupported', `不认识的操作：${op}`, 'never');
 }
 

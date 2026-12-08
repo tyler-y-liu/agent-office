@@ -84,6 +84,65 @@ pub struct Report {
     pub stuck_quiet: u32,
     pub stuck_median_min: Option<u64>,
     pub stuck_next: Tally,
+    /// Stalls and spells to check by hand, newest first, with any label.
+    pub items: Vec<Item>,
+    /// Of `items`, how they were labelled.
+    pub real: u32,
+    pub fine: u32,
+    pub unlabeled: u32,
+}
+
+/// The most items a report lists: the page shows them one by one.
+const ITEMS: usize = 50;
+
+/// One alarm or spell, for its owner to say whether it was right.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Item {
+    /// What a label is filed under: the event id of a stall, or
+    /// `spell:<session>:<start>` for a spell.
+    pub id: String,
+    /// `stall` (the no-progress alarm) or `spell` (the red ring).
+    pub kind: &'static str,
+    pub at: u64,
+    pub session_id: String,
+    pub repo: Option<String>,
+    pub task: Option<String>,
+    /// A spell's `failing` or `quiet`.
+    pub why: Option<String>,
+    /// A spell's length, once it ended.
+    pub minutes: Option<u64>,
+    pub next: Next,
+    /// `real` (it was stuck) or `fine` (it was not), as its owner said.
+    pub label: Option<String>,
+}
+
+pub const LABELS: [&str; 2] = ["real", "fine"];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct LabelRow {
+    pub id: String,
+    /// `real`, `fine`, or `clear` to take one back.
+    pub label: String,
+    pub at: u64,
+}
+
+/// The label in force for each id: the last one written.
+pub fn labels(rows: &[LabelRow]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        if LABELS.contains(&row.label.as_str()) {
+            out.insert(row.id.clone(), row.label.clone());
+        } else {
+            out.remove(&row.id);
+        }
+    }
+    out
+}
+
+fn repo_of(dir: &str) -> Option<String> {
+    std::path::Path::new(dir)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
 }
 
 /// The report for the `days` up to `now` from these records. `next` says who
@@ -92,6 +151,7 @@ pub fn build(
     events: &[OfficeEvent],
     ledger: &[LedgerRow],
     marks: &[StuckMark],
+    labels: &BTreeMap<String, String>,
     now: u64,
     days: u64,
     mut next: impl FnMut(&str, u64) -> Next,
@@ -115,7 +175,20 @@ pub fn build(
             }
             Kind::Stuck if e.key.starts_with("timer:stalled:") => {
                 r.stalled += 1;
-                r.stalled_next.add(next(&e.session_id, e.at));
+                let n = next(&e.session_id, e.at);
+                r.stalled_next.add(n);
+                r.items.push(Item {
+                    id: e.id.clone(),
+                    kind: "stall",
+                    at: e.at,
+                    session_id: e.session_id.clone(),
+                    repo: repo_of(&e.dir),
+                    task: Some(e.task.clone()).filter(|t| !t.is_empty()),
+                    why: None,
+                    minutes: None,
+                    next: n,
+                    label: labels.get(&e.id).cloned(),
+                });
             }
             Kind::Stuck if e.key.starts_with("timer:") => r.over += 1,
             Kind::Stuck if e.key.starts_with("queue:") || e.key.starts_with("say:") => {
@@ -162,12 +235,35 @@ pub fn build(
         let end = marks[i + 1..]
             .iter()
             .find(|e| e.session_id == m.session_id && e.edge == "end");
-        if let Some(end) = end {
-            lengths.push(end.at.saturating_sub(m.at));
-        }
-        r.stuck_next.add(next(&m.session_id, m.at));
+        let length = end.map(|end| end.at.saturating_sub(m.at));
+        lengths.extend(length);
+        let n = next(&m.session_id, m.at);
+        r.stuck_next.add(n);
+        let id = format!("spell:{}:{}", m.session_id, m.at);
+        let row = ledger.iter().find(|row| row.session_id == m.session_id);
+        r.items.push(Item {
+            label: labels.get(&id).cloned(),
+            id,
+            kind: "spell",
+            at: m.at,
+            session_id: m.session_id.clone(),
+            repo: m.repo.clone(),
+            task: row.map(|row| row.task.clone()),
+            why: m.why.clone(),
+            minutes: length.map(|s| s / 60),
+            next: n,
+        });
     }
     r.stuck_median_min = median(lengths);
+    r.items.sort_by_key(|i| std::cmp::Reverse(i.at));
+    for item in &r.items {
+        match item.label.as_deref() {
+            Some("real") => r.real += 1,
+            Some("fine") => r.fine += 1,
+            _ => r.unlabeled += 1,
+        }
+    }
+    r.items.truncate(ITEMS);
     r
 }
 
@@ -289,11 +385,23 @@ pub fn render(r: &Report) -> String {
     if r.stuck > 0 {
         line(format!("  {}", tally(&r.stuck_next)));
     }
+    if r.real + r.fine + r.unlabeled > 0 {
+        line(crate::tr!(
+            "你的判断  真卡 {} · 没卡 {} · 还没看 {}（agent-office stats label <id> real|fine）",
+            "Your verdicts  stuck {} · fine {} · not yet {} (agent-office stats label <id> real|fine)",
+            r.real,
+            r.fine,
+            r.unlabeled
+        ));
+    }
     out
 }
 
 /// `agent-office stats [--days N] [--json]`.
 pub fn cli(args: &[&str]) -> Result<()> {
+    if args.first() == Some(&"label") {
+        return label_cli(&args[1..]);
+    }
     let mut days = 7;
     let mut json = false;
     let mut it = args.iter();
@@ -325,11 +433,10 @@ pub fn cli(args: &[&str]) -> Result<()> {
         Some(p) => crate::store::read_jsonl(&p)?,
         None => Vec::new(),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = now();
+    let labels = labels(&crate::store::read_jsonl(&label_log()?)?);
     let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let report = build(&events, &ledger, &marks, now, days, |sid, at| {
+    let report = build(&events, &ledger, &marks, &labels, now, days, |sid, at| {
         let text = cache.entry(sid.to_owned()).or_insert_with(|| {
             let path = crate::claude_cli::find_transcript(sid).ok().flatten()?;
             std::fs::read_to_string(path).ok()
@@ -341,6 +448,47 @@ pub fn cli(args: &[&str]) -> Result<()> {
     } else {
         print!("{}", render(&report));
     }
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn label_log() -> Result<PathBuf> {
+    std::env::home_dir()
+        .map(|h| h.join(".config/agent-office/labels.jsonl"))
+        .ok_or_else(|| anyhow::anyhow!("no home directory"))
+}
+
+/// Whether `id` names a stall event or a spell: what the page sends is
+/// filed as it is, so nothing else may get in.
+pub fn label_id_ok(id: &str) -> bool {
+    id.len() <= 300
+        && !id.chars().any(char::is_control)
+        && (id.starts_with("spell:") || id.contains(":timer:stalled:"))
+}
+
+/// `agent-office stats label <id> real|fine|clear`.
+fn label_cli(args: &[&str]) -> Result<()> {
+    let [id, label] = args else {
+        anyhow::bail!(crate::tr!(
+            "用法：agent-office stats label <id> real|fine|clear",
+            "usage: agent-office stats label <id> real|fine|clear"
+        ));
+    };
+    if !label_id_ok(id) || !(LABELS.contains(label) || *label == "clear") {
+        anyhow::bail!(crate::tr!("不认识的 id 或标签", "unknown id or label"));
+    }
+    let row = LabelRow {
+        id: (*id).to_owned(),
+        label: (*label).to_owned(),
+        at: now(),
+    };
+    crate::store::append_jsonl(&label_log()?, &[row], true)?;
+    println!("{}", serde_json::json!({ "ok": true }));
     Ok(())
 }
 
@@ -389,7 +537,7 @@ mod tests {
             event(Kind::Stuck, "queue:op-1", "a", NOW - 30),
         ];
         let mut asked = Vec::new();
-        let r = build(&events, &[], &[], NOW, 7, |sid, at| {
+        let r = build(&events, &[], &[], &BTreeMap::new(), NOW, 7, |sid, at| {
             asked.push((sid.to_owned(), at));
             Next::Agent(5)
         });
@@ -413,7 +561,9 @@ mod tests {
             mark("b", "end", None, NOW - 2900),
             mark("a", "end", None, NOW - 3600 + 20 * 60),
         ];
-        let r = build(&[], &[], &marks, NOW, 7, |_, _| Next::Owner(60));
+        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _| {
+            Next::Owner(60)
+        });
         assert_eq!((r.stuck, r.stuck_quiet, r.stuck_failing), (2, 1, 1));
         // 20 and 1 minutes: the upper middle of two is 20.
         assert_eq!(r.stuck_median_min, Some(20));
@@ -435,11 +585,63 @@ mod tests {
             &[stopped, done],
             &[row("a"), row("b")],
             &[],
+            &BTreeMap::new(),
             NOW,
             7,
             |_, _| Next::Unknown,
         );
         assert_eq!((r.dispatched, r.done, r.stopped, r.open), (2, 1, 0, 1));
+    }
+
+    /// A verdict can be changed or taken back: the last one written holds,
+    /// and the counts follow it, or a misclick would skew the report for good.
+    #[test]
+    fn the_last_label_holds_and_counts_follow_it() {
+        let row = |id: &str, label: &str, at| LabelRow {
+            id: id.into(),
+            label: label.into(),
+            at,
+        };
+        let stall = "a:timer:stalled:9";
+        let spell = format!("spell:a:{}", NOW - 600);
+        let held = labels(&[
+            row(stall, "fine", 1),
+            row(stall, "real", 2),
+            row(&spell, "real", 3),
+            row(&spell, "clear", 4),
+        ]);
+        assert_eq!(held.get(stall).map(String::as_str), Some("real"));
+        assert!(!held.contains_key(&spell), "cleared");
+        let events = [event(Kind::Stuck, "timer:stalled:9", "a", NOW - 900)];
+        let marks = [mark("a", "start", Some("quiet"), NOW - 600)];
+        let r = build(&events, &[], &marks, &held, NOW, 7, |_, _| Next::Agent(30));
+        let got: Vec<_> = r
+            .items
+            .iter()
+            .map(|i| (i.kind, i.label.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [("spell", None), ("stall", Some("real"))],
+            "newest first"
+        );
+        assert_eq!(r.items[0].id, spell, "the id the page labels it by");
+        assert_eq!((r.real, r.fine, r.unlabeled), (1, 0, 1));
+    }
+
+    /// The page's id is filed as sent, so only a stall's or a spell's may be.
+    #[test]
+    fn only_stall_and_spell_ids_can_be_labelled() {
+        assert!(label_id_ok("a:timer:stalled:9"));
+        assert!(label_id_ok("spell:a:1"));
+        for bad in [
+            "a:timer:over:1:1",
+            "anything",
+            "spell:a\n{\"x\":1}",
+            &"spell:".repeat(60),
+        ] {
+            assert!(!label_id_ok(bad), "{bad}");
+        }
     }
 
     /// Only what the owner typed is theirs. Tool results and the notices

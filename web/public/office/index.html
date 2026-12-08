@@ -29,7 +29,7 @@
 <!-- 会话列表 -->
 <aside class="oc-list">
   <header class="x-top oc-brand">
-    <div class="x-top-row"><span></span>
+    <div class="x-top-row"><a class="oc-statlink" href="#/stats" id="statLink">统计</a>
       <span class="x-top-aside oc-net" id="net" data-on="unknown">连接中…</span></div>
     <h1 class="x-title">我的办公室</h1>
     <p class="x-sub" id="sum">你的 Mac 上的 agent 会话</p>
@@ -81,6 +81,17 @@
 </main>
 
 <!-- 新对话 -->
+<section class="oc-stats" aria-labelledby="statsTitle">
+  <header class="oc-bar oc-mob"><button type="button" class="oc-ib" data-back aria-label="返回会话列表"><svg aria-hidden="true"><use href="#i-back"/></svg></button><div class="oc-tt"><h2>统计</h2></div></header>
+  <div class="oc-newbody"><div class="oc-hero oc-st">
+    <h2 id="statsTitle" tabindex="-1">这段时间办公室怎么样</h2>
+    <p>来自 Mac 上的记录。下面每条「没进展」和「红圈」提醒，你点一下当时是真卡了还是没卡，攒够了就能看出提醒准不准。</p>
+    <div class="oc-pks" role="group" aria-label="时间范围" id="statDays"></div>
+    <p class="oc-err" id="statErr" hidden></p>
+    <div id="statBody"><p class="oc-center">读取中…</p></div>
+  </div></div>
+</section>
+
 <section class="oc-new" aria-labelledby="newTitle">
   <header class="oc-bar oc-mob"><button type="button" class="oc-ib" data-back aria-label="返回会话列表"><svg aria-hidden="true"><use href="#i-back"/></svg></button><div class="oc-tt"><h2>新对话</h2></div></header>
   <div class="oc-newbody"><div class="oc-hero">

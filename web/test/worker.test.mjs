@@ -89,7 +89,7 @@ test('the page can only send listed operations, as same-origin JSON', async () =
   assert.equal((await call(e, { op: 'dispatch', args: {} }, { ...h, 'Sec-Fetch-Site': 'cross-site' })).status, 400);
   for (const op of ['queue', 'allow_resume', 'toString', '__proto__', ['stop']]) assert.equal((await call(e, { op }, h)).status, 400, String(op));
   assert.equal(e.OFFICE_RELAY.seen.length, 0);
-  for (const op of ['dirs', 'dispatch', 'say', 'transcript', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op']) assert.equal((await call(e, { op, args: { x: 1 } }, h)).status, 200, op);
+  for (const op of ['dirs', 'dispatch', 'say', 'transcript', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'stats', 'label']) assert.equal((await call(e, { op, args: { x: 1 } }, h)).status, 200, op);
   assert.deepEqual(JSON.parse(e.OFFICE_RELAY.seen[1].body), { op: 'dispatch', args: { x: 1 } });
 });
 

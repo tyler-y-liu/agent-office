@@ -1892,7 +1892,7 @@ test('an old snapshot goes out as before, and only a new agent-office is announc
   const old = { agents: [{ session_id: 'a', group: 'working' }], stale: false, caps: { v: 2, ops: ['stop'] } };
   const sent = (cli) => JSON.parse(stateMessage(old, { ledger: o.ctx.ledger(), cfg: o.cfg, cli, at: 5 }));
   assert.deepEqual(sent(1), { type: 'state', state: { agents: old.agents, stale: false, recent: [o.row(SID)] }, at: 5 });
-  assert.deepEqual(sent(2).state.caps, { v: 2, ops: ['dispatch', 'say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'queue', 'allow_resume', 'expect_turn'] });
+  assert.deepEqual(sent(2).state.caps, { v: 2, ops: ['dispatch', 'say', 'redirect', 'stop', 'finish', 'unarchive', 'cancel', 'op', 'queue', 'allow_resume', 'expect_turn', 'stats', 'label'] });
   assert.equal(JSON.parse(stateMessage(null, { cfg: o.cfg })).state, null);
 });
 
@@ -2128,4 +2128,28 @@ test('over a real socket: what can be done is announced, done, and not done twic
     assert.deepEqual((await second.call('d', 'stop', argsFor('stop'))).data, { ...data, replayed: true });
     assert.deepEqual(o.effects(), ['stop']);
   } finally { stopSecond(); second.close(); }
+});
+
+test('stats reads the office records through the CLI, with a bounded range', async () => {
+  // The page asks for any number of days; only 1–90 reach the CLI, or a
+  // typo could have it read and parse every record ever kept on each poll.
+  const o = office({ raw: '{"days":30,"items":[]}' });
+  assert.deepEqual((await o.ask('stats', { days: 30 })).data, { days: 30, items: [] });
+  await o.ask('stats', { days: 9999 });
+  await o.ask('stats', { days: '30; rm -rf /' });
+  assert.deepEqual(o.calls(), [['stats', '--json', '--days', '30'], ['stats', '--json', '--days', '7'], ['stats', '--json', '--days', '7']]);
+});
+
+test('a label reaches the CLI only for a stall or a spell, and only as real, fine or clear', async () => {
+  // What the page sends is written to the owner's record: anything else in
+  // it must stop here, before the CLI is even started.
+  const o = office({ raw: '{"ok":true}' });
+  for (const [id, label] of [['anything', 'real'], ['spell:a:1', 'maybe'], ['spell:a 1', 'real'], ['--help', 'real'], [['spell:a:1'], 'real'], ['x:timer:over:1:1', 'fine']]) {
+    const r = await o.ask('label', { id, label });
+    assert.deepEqual([r.ok, r.detail?.code], [false, 'bad_request'], JSON.stringify(id));
+  }
+  assert.deepEqual(o.calls(), []);
+  assert.equal((await o.ask('label', { id: 'spell:a:1', label: 'real' })).ok, true);
+  assert.equal((await o.ask('label', { id: 'a:timer:stalled:9', label: 'clear' })).ok, true);
+  assert.deepEqual(o.calls(), [['stats', 'label', 'spell:a:1', 'real'], ['stats', 'label', 'a:timer:stalled:9', 'clear']]);
 });
