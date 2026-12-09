@@ -287,6 +287,27 @@ fn median(mut secs: Vec<u64>) -> Option<u64> {
 /// The owner's lines are typed prompts: not tool results, not meta lines, not
 /// the notices Claude Code writes as the user (`<task-notification>` and the
 /// like).
+/// A subagent (`agent-…`) keeps its log under its lead's session, which the
+/// stuck log does not name: most red rings so far were subagents'.
+fn subagent_transcript(projects: &std::path::Path, sid: &str) -> Option<std::path::PathBuf> {
+    if !sid.starts_with("agent-") || !crate::store::valid_id(sid) {
+        return None;
+    }
+    let name = format!("{sid}.jsonl");
+    for project in std::fs::read_dir(projects).ok()?.flatten() {
+        let Ok(sessions) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            let path = session.path().join("subagents").join(&name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 pub fn next_in(transcript: &str, at: u64) -> Next {
     for line in transcript.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -446,7 +467,10 @@ pub fn cli(args: &[&str]) -> Result<()> {
     let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let report = build(&events, &ledger, &marks, &labels, now, days, |sid, at| {
         let text = cache.entry(sid.to_owned()).or_insert_with(|| {
-            let path = crate::claude_cli::find_transcript(sid).ok().flatten()?;
+            let path = match crate::claude_cli::find_transcript(sid).ok().flatten() {
+                Some(p) => p,
+                None => subagent_transcript(&crate::tasks::projects_root()?, sid)?,
+            };
             std::fs::read_to_string(path).ok()
         });
         text.as_deref().map_or(Next::Unknown, |t| next_in(t, at))
@@ -673,6 +697,29 @@ mod tests {
     }
 
     /// The page's id is filed as sent, so only a stall's or a spell's may be.
+    /// Subagents' logs sit under their lead's session; without finding
+    /// them every subagent red ring reads as "no record".
+    #[test]
+    fn a_subagents_log_is_found_under_its_lead() {
+        let dir = std::env::temp_dir().join(format!("agent-office-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("-w-shop").join("lead-1").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("-w-shop").join("lead-1.jsonl"), "").unwrap();
+        std::fs::write(sub.join("agent-a1.jsonl"), "").unwrap();
+        assert_eq!(
+            subagent_transcript(&dir, "agent-a1"),
+            Some(sub.join("agent-a1.jsonl"))
+        );
+        assert_eq!(subagent_transcript(&dir, "agent-zz"), None);
+        assert_eq!(
+            subagent_transcript(&dir, "lead-1"),
+            None,
+            "only subagent ids"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_stall_and_spell_ids_can_be_labelled() {
         assert!(label_id_ok("a:timer:stalled:9"));
