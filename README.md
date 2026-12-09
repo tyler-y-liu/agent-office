@@ -198,7 +198,7 @@ From a terminal: `agent-office dispatch --role qa "run the full test suite"` (`-
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
   A["Claude Code · Codex<br>Cursor · DSH"] -- "hooks:<br>agent-office hook" --> S(["socket"])
   S --> R["reducer<br>(pixtuoid-core)"] --> W["window:<br>office + panel"]
   T[("transcripts")] --> M["summaries ·<br>stuck · timer"] --> W

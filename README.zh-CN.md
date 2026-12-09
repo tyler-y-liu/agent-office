@@ -199,7 +199,7 @@ Cursor 派活把角色说明放在 prompt 里（Cursor 没有以 agent 身份开
 ## 工作原理
 
 ```mermaid
-flowchart LR
+flowchart TB
   A["Claude Code · Codex<br>Cursor · DSH"] -- "hooks：<br>agent-office hook" --> S(["socket"])
   S --> R["reducer<br>（pixtuoid-core）"] --> W["窗口：<br>办公室 + 侧栏"]
   T[("对话记录")] --> M["摘要 ·<br>卡住检测 · 计时"] --> W
