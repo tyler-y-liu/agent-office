@@ -200,7 +200,7 @@ impl Watch {
             // Before the day's reset below, which splits a spell for the
             // counts but is still one spell.
             let was_stuck = self.seen.get(id).is_some_and(|s| s.stuck);
-            if was_stuck != now_seen.stuck && self.seen.contains_key(id) {
+            if was_stuck != now_seen.stuck {
                 self.mark(slot, verdict, now);
             }
             if let Some(mut was) = self.seen.insert(*id, now_seen) {
@@ -326,7 +326,12 @@ impl Watch {
         };
         if !self.marks.is_empty() {
             let log = path.with_file_name("stuck.jsonl");
-            match crate::store::append_jsonl(&log, &self.marks, false) {
+            let saved = match path.parent() {
+                Some(dir) => std::fs::create_dir_all(dir),
+                None => Ok(()),
+            }
+            .and_then(|()| crate::store::append_jsonl(&log, &self.marks, false));
+            match saved {
                 Ok(()) => self.marks.clear(),
                 // Kept for the next write; a lost edge only blurs a length.
                 Err(e) => eprintln!("agent-office: saving stuck marks failed: {e}"),
@@ -369,7 +374,21 @@ impl Watch {
     }
 
     fn flush_using(&mut self, write: impl FnMut(&Path, &Path, &[u8]) -> std::io::Result<()>) {
-        if self.unsaved || !self.pending.is_empty() {
+        // A spell still open at quit ends here: the next run sees the agent
+        // afresh and starts a new one, so this one must not stay open.
+        let now = secs(SystemTime::now());
+        for (_, (session_id, source)) in std::mem::take(&mut self.spells) {
+            self.marks.push(StuckMark {
+                at: now,
+                session_id,
+                source,
+                repo: None,
+                edge: "end".into(),
+                why: None,
+                n: None,
+            });
+        }
+        if self.unsaved || !self.pending.is_empty() || !self.marks.is_empty() {
             self.save_using(write);
         }
     }
@@ -887,6 +906,46 @@ mod tests {
             ("end", w.marks[0].session_id.as_str())
         );
         assert!(w.spells.is_empty());
+    }
+
+    /// Quitting mid-spell closes it, and the next run, which first sees the
+    /// agent already stuck, opens a new one: every start gets its own end
+    /// instead of one spell spanning the restart.
+    #[test]
+    fn a_restart_ends_the_spell_and_starts_a_new_one() {
+        use crate::tasks::{Stuck, TaskView};
+        let (mut scene, ids) = scene_with(&[("a", "/src/shop")]);
+        scene.agents.get_mut(&ids[0]).unwrap().state = ActivityState::Running { item: None };
+        let t = |m: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 3600 + m * 60);
+        let stuck: TaskViews = Arc::new(HashMap::from([(
+            ids[0],
+            TaskView {
+                stuck: Some(Stuck::Quiet(5)),
+                ..TaskView::default()
+            },
+        )]));
+        // A directory that does not exist yet, as on a fresh install.
+        let dir = std::env::temp_dir().join(format!("agent-office-spell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = Watch {
+            path: Some(dir.join("new").join("stats.json")),
+            ..watch()
+        };
+        w.observe_on("2026-11-05", &scene, &TaskViews::default(), t(0));
+        w.observe_on("2026-11-05", &scene, &stuck, t(10));
+        w.flush_using(|_, _, _| Ok(()));
+        let log = std::fs::read_to_string(dir.join("new").join("stuck.jsonl")).unwrap();
+        let edges: Vec<String> = log
+            .lines()
+            .map(|l| serde_json::from_str::<StuckMark>(l).unwrap().edge)
+            .collect();
+        assert_eq!(edges, ["start", "end"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut next = watch();
+        next.observe_on("2026-11-05", &scene, &stuck, t(20));
+        let edges: Vec<_> = next.marks.iter().map(|m| m.edge.as_str()).collect();
+        assert_eq!(edges, ["start"], "already stuck when first seen");
     }
 
     /// The replay's honours come from today's own record: who finished most,

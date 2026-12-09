@@ -156,21 +156,21 @@ pub fn build(
     days: u64,
     mut next: impl FnMut(&str, u64) -> Next,
 ) -> Report {
-    let since = now.saturating_sub(days * DAY);
+    let since = now.saturating_sub(days.saturating_mul(DAY));
     let mut r = Report {
         days,
         since,
         ..Report::default()
     };
     let recent = |at: u64| at >= since && at <= now;
-    let mut last_result: BTreeMap<&str, Outcome> = BTreeMap::new();
+    let mut last_result: BTreeMap<&str, (u64, Outcome)> = BTreeMap::new();
     let mut answers = Vec::new();
     for e in events.iter().filter(|e| recent(e.at)) {
         match e.kind {
             Kind::Waiting => r.waits += 1,
             Kind::Result => {
                 if let Some(o) = e.outcome {
-                    last_result.insert(&e.session_id, o);
+                    last_result.insert(&e.session_id, (e.at, o));
                 }
             }
             Kind::Stuck if e.key.starts_with("timer:stalled:") => {
@@ -214,7 +214,13 @@ pub fn build(
         *r.by_host.entry(row.host.clone()).or_default() += 1;
         let role = if row.role.is_empty() { "-" } else { &row.role };
         *r.by_role.entry(role.to_owned()).or_default() += 1;
-        match last_result.get(row.session_id.as_str()) {
+        // A result from before this dispatch belongs to an earlier one in
+        // the same session (a resume), not to this.
+        let result = last_result
+            .get(row.session_id.as_str())
+            .filter(|(at, _)| *at >= row.at)
+            .map(|(_, o)| *o);
+        match result {
             Some(Outcome::Done) => r.done += 1,
             Some(Outcome::Stopped) => r.stopped += 1,
             Some(Outcome::Failed) => r.failed += 1,
@@ -232,9 +238,11 @@ pub fn build(
             Some("quiet") => r.stuck_quiet += 1,
             _ => {}
         }
+        // Up to the session's next start: an end after it is a later spell's.
         let end = marks[i + 1..]
             .iter()
-            .find(|e| e.session_id == m.session_id && e.edge == "end");
+            .find(|e| e.session_id == m.session_id)
+            .filter(|e| e.edge == "end");
         let length = end.map(|end| end.at.saturating_sub(m.at));
         lengths.extend(length);
         let n = next(&m.session_id, m.at);
@@ -570,6 +578,25 @@ mod tests {
         assert_eq!(r.stuck_next.owner, 2);
     }
 
+    /// A spell the log never closed (an old office quit mid-spell) must not
+    /// borrow the end of the session's next spell, or its length runs to
+    /// hours and skews the median.
+    #[test]
+    fn an_unclosed_spell_does_not_take_the_next_spells_end() {
+        let marks = [
+            mark("a", "start", Some("quiet"), NOW - 5 * 3600),
+            mark("a", "start", Some("quiet"), NOW - 600),
+            mark("a", "end", None, NOW - 300),
+        ];
+        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _| {
+            Next::Unknown
+        });
+        assert_eq!(r.stuck, 2);
+        assert_eq!(r.stuck_median_min, Some(5));
+        let open = r.items.iter().find(|i| i.at == NOW - 5 * 3600).unwrap();
+        assert_eq!(open.minutes, None);
+    }
+
     /// A dispatch counts by its last result; one with none is still open.
     #[test]
     fn dispatches_count_by_their_last_result() {
@@ -591,6 +618,22 @@ mod tests {
             |_, _| Next::Unknown,
         );
         assert_eq!((r.dispatched, r.done, r.stopped, r.open), (2, 1, 0, 1));
+    }
+
+    /// Resuming a finished session dispatches into it again: the old
+    /// result is the earlier task's, so the new one is still open.
+    #[test]
+    fn a_result_before_the_dispatch_is_not_its_result() {
+        let row = LedgerRow {
+            at: NOW - 100,
+            ..LedgerRow::new("a", "claude", "pm", "/r", "t")
+        };
+        let mut done = event(Kind::Result, "d", "a", NOW - 200);
+        done.outcome = Some(Outcome::Done);
+        let r = build(&[done], &[row], &[], &BTreeMap::new(), NOW, 7, |_, _| {
+            Next::Unknown
+        });
+        assert_eq!((r.done, r.open), (0, 1));
     }
 
     /// A verdict can be changed or taken back: the last one written holds,

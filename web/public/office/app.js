@@ -310,13 +310,15 @@ function drawStats() {
     items.length ? el('ul', { class: 'oc-its' }, list) : el('p', { class: 'oc-gnote' }, '这段时间没有「没进展」提醒，也没有红圈。'));
 }
 async function mark(id, label) {
-  const before = stats.r;
+  const old = stats.r.items.find((it) => it.id === id)?.label;
+  const seq = stats.seq;
   stats.r = relabel(stats.r, id, label);
   drawStats();
   const { status, body } = await post('label', { id, label });
   if (status === 200 && body?.data) return;
-  stats.r = before;
-  drawStats();
+  // Undo only this click, and only on the report it was made on: other
+  // clicks since may have been saved, and a new load already shows the Mac.
+  if (seq === stats.seq) { stats.r = relabel(stats.r, id, old ?? 'clear'); drawStats(); }
   $('statErr').textContent = '没记上：' + (body?.error || (status ? `出错了（${status}）` : '网络不通'));
   $('statErr').hidden = false;
 }
