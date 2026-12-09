@@ -13,7 +13,7 @@
 
 *夜间办公室，由演示会话驱动。*
 
-**目录：** [安装配置](#安装配置) · [办公室](#办公室) · [按键](#按键) · [角色](#角色) · [配置](#配置) · [隐私](#隐私) · [开发](#开发)
+**目录：** [安装配置](#安装配置) · [办公室](#办公室) · [按键](#按键) · [角色](#角色) · [工作原理](#工作原理) · [配置](#配置) · [隐私](#隐私) · [开发](#开发)
 
 ## 为什么做这个
 
@@ -195,6 +195,24 @@ DSH 派活通过正在运行的 Host 创建会话：接力会直接创建并提�
 Cursor 派活把角色说明放在 prompt 里（Cursor 没有以 agent 身份开会话的参数）。派活（包括接力）会打开 Cursor 的 Agents 窗口并预填 prompt：点 Create Chat，选好仓库（回执里写了选哪个），写好任务或直接发送。Agents 窗口不接受指定目录，所以 prompt 末尾写明了工作目录，让 agent 在那里干活，接力到 worktree 时也一样。prompt 只在 Agents 窗口到了最前时才发出，agent-office 靠窗口标题确认，所以需要屏幕录制权限。派活不会退回 CLI：app 没装、prompt 没法原样放进 Cursor 链接、或者确认不了 Agents 窗口在最前时，派活直接失败，并写明原因和怎么办（装 Cursor app、缩短任务、授权屏幕录制，或者明确要 CLI 就加 `--terminal`）。只装了 Cursor CLI 时，Cursor 不算可派活的宿主。双击 app 里的 Cursor 会话会在 Agents 窗口打开它，`cursor-agent` 的会话则切到它的终端。PM 要先把 Cursor 角色装齐。命令行里加 `--terminal` 则不开 Cursor 的 Agents 窗口，在当前终端里直接启动 `cursor-agent`。
 
 终端里用 `agent-office dispatch --role qa "跑全量测试"`（`--dir`、`--terminal`，PM 用 `--auto`）；派给 DeepSeek Harness 时加 `--agent dsh`，派给 Cursor 时加 `--agent cursor`。`agent-office roles remove [--agent dsh|cursor]` 只移除对应宿主的角色，不影响其他宿主。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+  A["Claude Code · Codex<br>Cursor · DSH"] -- "hooks：<br>agent-office hook" --> S(["socket"])
+  S --> R["reducer<br>（pixtuoid-core）"] --> W["窗口：<br>办公室 + 侧栏"]
+  T[("对话记录")] --> M["摘要 ·<br>卡住检测 · 计时"] --> W
+  W --> E[("events.jsonl<br>remote-state.json")]
+  E --> B["remote/bridge.mjs"] -- "向外连的<br>WebSocket" --> C["Cloudflare Worker<br>+ Durable Object"] --> P["网页<br>（手机）"]
+  W --> L[("stats.json<br>stuck.jsonl")] --> ST["agent-office stats"]
+```
+
+1. **事件进来。** `agent-office connect` 把各个 agent 的 hooks 指向 `agent-office hook`，它把每条事件原样作为一行转发到办公室的 Unix socket。Codex 另外读它的 rollout，DSH 走 agent-office 自己的插件。
+2. **状态。** reducer（pixtuoid-core，已 vendor）把这些事件合成一份场景：谁在干活、谁在等批准、谁在问你、谁在休息，以及各自的子代理。窗口按它排座位、画侧栏。
+3. **每个人在做什么。** 后台循环跟读每个会话的对话记录：配置了接口时据此刷新一句话摘要，卡住检测也在这里看连续失败和长时间没动静。任务计时和 PM 刹车（hook 拒绝第五轮验证）用的是同一份记录。
+4. **不在 Mac 前。** 窗口把不在场的人需要知道的事（等你、卡住、做完、计时提醒）按行写进 `events.jsonl`，整间办公室写成 `remote-state.json`。`remote/bridge.mjs` 主动连到网页中转（`web/`，Cloudflare Worker + Durable Object），Mac 不开端口。网页只能发固定几种操作，每种能碰什么由 Mac 决定：只接受它列出来的目录（在你配置的根目录下）和会话。
+5. **量一量。** 窗口把当天的计数存在 `stats.json`，每次红圈卡住的开始、原因、结束记进 `stuck.jsonl`。`agent-office stats [--days N] [--json]` 把派活、等你、计时提醒和红圈放在一起，并给出之后谁先动：你，还是 agent 自己。在网页的**统计**页可以给每条提醒标「真卡了」或「没卡」（`agent-office stats label <id> real|fine`），用来检验卡住的阈值和实际情况对不对得上。
 
 ## 配置
 

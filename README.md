@@ -13,7 +13,7 @@ English | [简体中文](README.zh-CN.md)
 
 *A night shift in the office, driven by demo sessions.*
 
-**Jump to:** [Setup](#setup) · [The office](#the-office) · [Keys](#keys) · [Roles](#roles) · [Configuration](#configuration) · [Privacy](#privacy) · [Development](#development)
+**Jump to:** [Setup](#setup) · [The office](#the-office) · [Keys](#keys) · [Roles](#roles) · [How it works](#how-it-works) · [Configuration](#configuration) · [Privacy](#privacy) · [Development](#development)
 
 ## Why this exists
 
@@ -194,6 +194,24 @@ DSH dispatch goes through its running Host: a relay is created and submitted dir
 Cursor dispatch carries the role's brief in the prompt (Cursor cannot start a chat as a named agent). A dispatch, a relay included, opens Cursor's Agents window with the prompt filled in: click Create Chat, pick the repository (the note says which) and write the task or just send. The Agents window takes no folder, so the prompt ends with the working directory for the agent to work in, a relay's worktree included. The prompt is sent only once the Agents window is in front, which agent-office checks by window title and so needs Screen Recording permission. A dispatch never falls back to the CLI: when the app is not installed, its link cannot carry the prompt as it is, or the Agents window cannot be confirmed in front, the dispatch fails and says why and what to do (install the app, shorten the task, grant Screen Recording, or add `--terminal` for the CLI). Having only the Cursor CLI does not make Cursor available as a dispatch host. Double-clicking a Cursor chat from the app opens it in the Agents window; a `cursor-agent` run switches to its terminal. The PM needs the Cursor roles installed. From the command line, `--terminal` starts `cursor-agent` in the current terminal instead of Cursor's Agents window.
 
 From a terminal: `agent-office dispatch --role qa "run the full test suite"` (`--dir`, `--terminal`, `--auto` for the PM). Add `--agent dsh` for DeepSeek Harness or `--agent cursor` for Cursor. `agent-office roles remove [--agent dsh|cursor]` takes the selected host's roles out again without changing the other hosts.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Claude Code · Codex<br>Cursor · DSH"] -- "hooks:<br>agent-office hook" --> S(["socket"])
+  S --> R["reducer<br>(pixtuoid-core)"] --> W["window:<br>office + panel"]
+  T[("transcripts")] --> M["summaries ·<br>stuck · timer"] --> W
+  W --> E[("events.jsonl<br>remote-state.json")]
+  E --> B["remote/bridge.mjs"] -- "outbound<br>WebSocket" --> C["Cloudflare Worker<br>+ Durable Object"] --> P["web page<br>(phone)"]
+  W --> L[("stats.json<br>stuck.jsonl")] --> ST["agent-office stats"]
+```
+
+1. **Events in.** `agent-office connect` points each agent's hooks at `agent-office hook`, which forwards every payload as one line to the office's Unix socket. Codex is also read from its rollouts, DSH through agent-office's own plugin.
+2. **State.** A reducer (pixtuoid-core, vendored) folds those events into one scene: who works, waits, asks or rests, and their subagents. The window seats them and draws the panel from it.
+3. **What each one is doing.** A background loop tails each session's transcript: it keeps the one-line summary fresh (when an endpoint is set), and it is where stuck detection looks for repeated failures and silence. The task timer and the PM's brakes (a hook that refuses a fifth verification round) work from the same records.
+4. **Away from the Mac.** The window writes what an absent owner needs — waiting, stuck, finished, alarms — as JSON lines in `events.jsonl`, and the whole office as `remote-state.json`. `remote/bridge.mjs` dials out to the web relay (`web/`, a Cloudflare Worker with a Durable Object), so the Mac opens no port. The page can only ask for a fixed list of operations, and the Mac decides what each may touch: it only accepts the directories (under the roots you configure) and the sessions it offered.
+5. **Measuring it.** The window keeps the day's counts in `stats.json` and logs each red-ring spell — when it started, why, and when it ended — in `stuck.jsonl`. `agent-office stats [--days N] [--json]` puts dispatches, waits, timer alarms and stuck spells together, with who moved first afterwards: you or the agent. On the web page's **Stats** view you can mark each alarm *really stuck* or *fine* (`agent-office stats label <id> real|fine`), which is how the stuck thresholds can be checked against what actually happened.
 
 ## Configuration
 
