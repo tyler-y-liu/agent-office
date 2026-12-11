@@ -48,8 +48,12 @@ pub struct TaskView {
     pub stuck: Option<Stuck>,
     /// CC has background work whose completion has not arrived.
     pub background: bool,
-    /// Its run ended ([`Transcript::turn_over`]), whatever its slot says.
+    /// Its run ended ([`Transcript::turn_over`]), whatever its slot says,
+    /// unless the slot moved after the transcript last did ([`run_over`]).
     pub turn_over: bool,
+    /// When its slot entered its current state, if that is known: a slot
+    /// replayed at startup reads as begun then ([`trusted_since`]).
+    pub state_since: Option<SystemTime>,
     /// When a subagent last stopped only until background work of its own is
     /// done, if one still has.
     pub helpers_wait: Option<SystemTime>,
@@ -178,7 +182,19 @@ const LONG_CALLS: &[&str] = &[
     "shell",
 ];
 
+#[cfg(test)]
 fn stuck(t: &Transcript, working: bool, quiet: Duration, limits: &StuckLimits) -> Option<Stuck> {
+    stuck_over(t, t.turn_over, working, quiet, limits)
+}
+
+/// [`stuck`] with `over` standing for whether the run ended.
+fn stuck_over(
+    t: &Transcript,
+    over: bool,
+    working: bool,
+    quiet: Duration,
+    limits: &StuckLimits,
+) -> Option<Stuck> {
     if t.fail_streak >= limits.fails {
         return Some(Stuck::Failing(t.fail_streak));
     }
@@ -189,7 +205,49 @@ fn stuck(t: &Transcript, working: bool, quiet: Duration, limits: &StuckLimits) -
     };
     // A run that ended has nothing left to stall on: a subagent that handed
     // back can read working for half an hour before it is swept.
-    (working && !t.turn_over && quiet >= limit).then_some(Stuck::Quiet(quiet.as_secs() / 60))
+    (working && !over && quiet >= limit).then_some(Stuck::Quiet(quiet.as_secs() / 60))
+}
+
+/// How long after startup a slot's clock still comes from the replay.
+const BOOT_SETTLE: Duration = Duration::from_secs(10);
+/// How much later than the transcript's last write the slot may move and
+/// still be that same write: the hook and the watcher lag it a little.
+const RESTART_EPS: Duration = Duration::from_secs(2);
+
+/// When `slot` entered its state, unless that was the replay at startup
+/// (`boot`): the replay stamps every event with the time it is read, so a
+/// call six minutes old reads as begun then, and capping silence by it held
+/// the stuck flag and the stall alarm back for one more limit after every
+/// restart.
+fn trusted_since(slot: &pixtuoid_core::AgentSlot, boot: SystemTime) -> Option<SystemTime> {
+    (slot.state_started_at > boot + BOOT_SETTLE).then_some(slot.state_started_at)
+}
+
+/// When the transcript was last written, on the loop's clock: from the
+/// file's mtime, so one first read after a restart is as quiet as it is, not
+/// fresh.
+fn written_instant(modified: Option<SystemTime>, wall: SystemTime, now: Instant) -> Instant {
+    modified
+        .and_then(|m| wall.duration_since(m).ok())
+        .and_then(|ago| now.checked_sub(ago))
+        .unwrap_or(now)
+}
+
+/// Whether `e`'s run is over. The transcript's `end_turn` says so, but the
+/// hook moves the slot at once on a new prompt while the transcript is read
+/// a tick later, or gets no line at all for a while: a slot that moved
+/// after the last write (`in_state` shorter than the silence) has begun
+/// again.
+fn run_over(e: &Entry, in_state: Option<Duration>, now: Instant) -> bool {
+    e.transcript.turn_over
+        && !in_state.is_some_and(|s| s + RESTART_EPS < now.duration_since(e.grew_at))
+}
+
+/// Poll `e`'s transcript, dating any growth by the file's mtime.
+fn read_on(e: &mut Entry, wall: SystemTime, now: Instant) {
+    if e.tail.poll(&mut e.transcript).is_ok_and(|grew| grew) {
+        e.grew_at = written_instant(e.tail.modified, wall, now);
+    }
 }
 
 /// Whether `id` going quiet can mean it is stuck: it is working, and no
@@ -198,12 +256,24 @@ fn stuck(t: &Transcript, working: bool, quiet: Duration, limits: &StuckLimits) -
 /// subagent's to judge (or yours to answer). A running subagent that has itself
 /// been silent past `long` no longer vouches: an Esc that reached neither its
 /// transcript nor `SubagentStop` leaves it Running, and pixtuoid sweeps it only
-/// once its parent has no dispatch in flight, which may be never.
-fn quiet_counts(scene: &SceneState, id: AgentId, now: SystemTime, long: Duration) -> bool {
+/// once its parent has no dispatch in flight, which may be never. Nor does one
+/// in `ended`: a foreground subagent whose run is over and leaves nothing in
+/// the background reads Running until it is swept, while its parent, the one
+/// that should pick up, may be the one that hangs.
+fn quiet_counts(
+    scene: &SceneState,
+    id: AgentId,
+    now: SystemTime,
+    long: Duration,
+    ended: &HashSet<AgentId>,
+) -> bool {
     let busy = |s: &pixtuoid_core::AgentSlot| match s.state {
-        ActivityState::Running { .. } => now
-            .duration_since(s.last_event_at)
-            .map_or(true, |quiet| quiet < long),
+        ActivityState::Running { .. } => {
+            !ended.contains(&s.agent_id)
+                && now
+                    .duration_since(s.last_event_at)
+                    .map_or(true, |quiet| quiet < long)
+        }
         ActivityState::RequiresAction { .. } => true,
         ActivityState::Idle => false,
     };
@@ -527,6 +597,7 @@ async fn run(
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<SummaryDone>();
     // Each outcome reply names its Entry generation and exact ReplyId too.
     let (outcome_tx, mut outcome_rx) = mpsc::unbounded_channel::<OutcomeDone>();
+    let boot = SystemTime::now();
     let mut tick = tokio::time::interval(Duration::from_millis(700));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -596,9 +667,7 @@ async fn run(
                 let Some(e) = entries.get_mut(id) else {
                     continue;
                 };
-                if e.tail.poll(&mut e.transcript).is_ok_and(|grew| grew) {
-                    e.grew_at = now;
-                }
+                read_on(e, SystemTime::now(), now);
                 if let Some(s) = &summarizer
                     && let Some(reply) = outcome_due(e, slot, SystemTime::now(), now)
                 {
@@ -682,20 +751,26 @@ async fn run(
                 }
             }
         });
+        let long = stuck_limits().quiet_long_call;
+        let wall = SystemTime::now();
+        let since = |id: &AgentId| scene.agents.get(id).and_then(|s| trusted_since(s, boot));
+        // The hook moves the slot at once and the transcript is read on the
+        // next tick: a turn just begun is not quiet since the last one ended.
+        let in_state =
+            |id: &AgentId| since(id).map(|s| wall.duration_since(s).unwrap_or_default());
+        let ended: HashSet<AgentId> = entries
+            .iter()
+            .filter(|(id, e)| {
+                run_over(e, in_state(id), now) && !e.transcript.has_background_work()
+            })
+            .map(|(id, _)| *id)
+            .collect();
         let views: HashMap<AgentId, TaskView> = entries
             .iter()
             .map(|(id, e)| {
-                let long = stuck_limits().quiet_long_call;
-                let wall = SystemTime::now();
-                let working = quiet_counts(&scene, *id, wall, long);
-                // The hook moves the slot at once and the transcript is read
-                // on the next tick: a turn just begun is not quiet since the
-                // last one ended.
-                let in_state = scene
-                    .agents
-                    .get(id)
-                    .map(|s| wall.duration_since(s.state_started_at).unwrap_or_default());
-                let mut view = view(e, working, in_state, now);
+                let working = quiet_counts(&scene, *id, wall, long, &ended);
+                let mut view = view(e, working, in_state(id), now);
+                view.state_since = since(id);
                 let read = e.outcome.as_ref().map(|(reply, _)| *reply);
                 view.summarizing =
                     summarizer.is_some() && view.reply.is_some() && read != e.transcript.reply_id();
@@ -896,6 +971,7 @@ fn view(e: &Entry, working: bool, in_state: Option<Duration>, now: Instant) -> T
     let quiet = now
         .duration_since(e.grew_at)
         .min(in_state.unwrap_or(Duration::MAX));
+    let over = run_over(e, in_state, now);
     let question = t
         .reply_text
         .as_deref()
@@ -945,9 +1021,10 @@ fn view(e: &Entry, working: bool, in_state: Option<Duration>, now: Instant) -> T
         role: role_of(e),
         todos: t.todos.clone(),
         phase: t.phase,
-        stuck: stuck(t, working, quiet, stuck_limits()),
+        stuck: stuck_over(t, over, working, quiet, stuck_limits()),
         background: t.has_background_work(),
-        turn_over: t.turn_over,
+        turn_over: over,
+        state_since: None,
         helpers_wait: t.helpers_wait(),
         turn_started: t.turn_started,
         outcome: outcome.as_ref().map(|(o, _)| o.clone()),
@@ -1773,7 +1850,7 @@ mod tests {
             let long = StuckLimits::DEFAULT.quiet_long_call;
             view(
                 e,
-                quiet_counts(scene, parent_id, t0, long),
+                quiet_counts(scene, parent_id, t0, long, &HashSet::new()),
                 None,
                 Instant::now(),
             )
@@ -1822,7 +1899,7 @@ mod tests {
         let long = StuckLimits::DEFAULT.quiet_long_call;
         view(
             &e,
-            quiet_counts(&scene, parent_id, t0, long),
+            quiet_counts(&scene, parent_id, t0, long, &HashSet::new()),
             None,
             Instant::now(),
         )
@@ -2025,6 +2102,44 @@ mod tests {
         assert_eq!(v.stuck, Some(Stuck::Failing(3)));
     }
 
+    /// What a restart does to a slot: the JSONL watcher replays the last
+    /// hour of transcript and the pipeline stamps each event with the wall
+    /// clock it is received at, so a call started six minutes before the
+    /// restart reads as begun at the restart. Every clock taken from the slot
+    /// right after a restart says "just now", which is why one that started
+    /// then is not trusted ([`trusted_since`]).
+    #[test]
+    fn a_replayed_slot_reads_as_begun_at_the_restart() {
+        let boot = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut scene = SceneState::uniform(8);
+        let mut r = pixtuoid_core::Reducer::new();
+        let path = "/p/-repo/s.jsonl";
+        let id = AgentId::from_parts(CC_SOURCE, "s");
+        r.apply(
+            &mut scene,
+            pixtuoid_core::AgentEvent::SessionStart {
+                agent_id: id,
+                source: CC_SOURCE.into(),
+                session_id: "s".into(),
+                cwd: "/repo".into(),
+                parent_id: None,
+            },
+            boot,
+            pixtuoid_core::Transport::Jsonl,
+        );
+        let six_ago = serde_json::json!({"type":"assistant",
+            "timestamp":"2027-01-15T07:54:00Z",
+            "message":{"id":"m1","stop_reason":"tool_use","content":[
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"make"}}]}});
+        for ev in pixtuoid_core::source::claude_code::decode_cc_line(path, CC_SOURCE, six_ago) {
+            r.apply(&mut scene, ev, boot, pixtuoid_core::Transport::Jsonl);
+        }
+        let slot = &scene.agents[&id];
+        assert!(matches!(slot.state, ActivityState::Running { .. }));
+        assert_eq!(slot.state_started_at, boot, "the line's own time is lost");
+        assert_eq!(trusted_since(slot, boot), None);
+    }
+
     /// A Bash call that has run 21 minutes with nothing written is past the
     /// long-call limit and still flagged.
     #[test]
@@ -2034,5 +2149,207 @@ mod tests {
         e.grew_at = Instant::now() - minutes(21);
         let v = view(&e, true, Some(minutes(21)), Instant::now());
         assert_eq!(v.stuck, Some(Stuck::Quiet(21)));
+    }
+
+    /// The window is reinstalled on every merge. A session that went quiet
+    /// on a request six minutes before the restart was not flagged until
+    /// five more minutes had passed: its transcript was first read then and
+    /// counted as just written, and its replayed slot said it had just begun.
+    /// Dated by the file and with no slot clock, it is flagged at once.
+    #[test]
+    fn a_session_quiet_across_a_restart_is_stuck_at_once() {
+        let path = std::env::temp_dir().join(format!("ao-restart-{}.jsonl", std::process::id()));
+        std::fs::write(&path, format!("{}\n", asked("修登录页"))).unwrap();
+        let wall = SystemTime::now();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(wall - minutes(6)).unwrap();
+        let mut e = entry();
+        e.tail = Tail::new(path.clone());
+        let now = Instant::now();
+        e.grew_at = now;
+        read_on(&mut e, wall, now);
+        let boot = wall - Duration::from_secs(1);
+        let mut replayed = idle_slot(boot);
+        replayed.state = ActivityState::Running { item: None };
+        let in_state = trusted_since(&replayed, boot)
+            .map(|s| wall.duration_since(s).unwrap_or_default());
+        assert_eq!(in_state, None);
+        assert_eq!(view(&e, true, in_state, now).stuck, Some(Stuck::Quiet(6)));
+        std::fs::remove_file(path).ok();
+    }
+
+    /// Only a state the slot entered after startup has settled is its own:
+    /// events in the first seconds are the replay's.
+    #[test]
+    fn a_slot_clock_is_trusted_only_once_startup_has_settled() {
+        let boot = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let at = |secs| idle_slot(boot + Duration::from_secs(secs));
+        assert_eq!(trusted_since(&at(3), boot), None);
+        assert_eq!(
+            trusted_since(&at(30), boot),
+            Some(boot + Duration::from_secs(30))
+        );
+    }
+
+    /// The transcript's `end_turn` is the last word until it writes again,
+    /// but the hook moves the slot on a new prompt while the transcript may
+    /// write nothing for minutes (a request that hangs). Taken at its word,
+    /// that hang was never flagged. A slot that has not moved since the last
+    /// write leaves the ended turn ended.
+    #[test]
+    fn a_slot_that_moved_after_an_ended_turn_has_begun_again() {
+        let mut e = entry();
+        let text = serde_json::json!([{"type":"text","text":"做完了"}]);
+        e.transcript = fed(&[asked("修登录页"), said("end_turn", text)]);
+        assert!(e.transcript.turn_over);
+        let now = Instant::now();
+        e.grew_at = now - minutes(15);
+        let v = view(&e, true, Some(minutes(6)), now);
+        assert_eq!(v.stuck, Some(Stuck::Quiet(6)));
+        assert!(!v.turn_over, "the slot moved after it ended");
+        let v = view(&e, true, Some(minutes(16)), now);
+        assert_eq!(v.stuck, None);
+        assert!(v.turn_over, "nothing happened after it ended");
+        assert!(view(&e, true, None, now).turn_over, "no clock to doubt it by");
+    }
+
+    /// A parent at work whose subagent `child` (its slot still Running, as
+    /// one with no `SubagentStop` stays) is read from `child_e`, its slot in
+    /// that state for `child_in_state`: whether the parent, its own
+    /// transcript six minutes quiet with no call out, reads as stuck. The
+    /// set of ended runs is made the way the loop makes it.
+    fn parent_stuck_behind_entry(child_e: &Entry, child_in_state: Duration) -> Option<Stuck> {
+        let t0 = SystemTime::now();
+        let now = Instant::now();
+        let parent_id = AgentId::from_parts(CC_SOURCE, "s");
+        let mut parent = idle_slot(t0);
+        parent.state = ActivityState::Running { item: None };
+        let child_id = AgentId::from_parts(CC_SOURCE, "agent-c");
+        let mut child = parent.clone();
+        child.agent_id = child_id;
+        child.parent_id = Some(parent_id);
+        let mut scene = SceneState::uniform(8);
+        scene.agents.insert(parent_id, parent);
+        scene.agents.insert(child_id, child);
+        let ended: HashSet<AgentId> = [(child_id, child_e, Some(child_in_state))]
+            .into_iter()
+            .filter(|(_, e, s)| run_over(e, *s, now) && !e.transcript.has_background_work())
+            .map(|(id, _, _)| id)
+            .collect();
+        let mut e = entry();
+        e.transcript = fed(&[asked("派个人查"), called("t", "Agent"), answered("t", false)]);
+        e.grew_at = now - minutes(6);
+        let long = StuckLimits::DEFAULT.quiet_long_call;
+        let working = quiet_counts(&scene, parent_id, t0, long, &ended);
+        view(&e, working, Some(minutes(6)), now).stuck
+    }
+
+    /// A foreground subagent that ended its run reads Running until it is
+    /// swept, and kept its parent from being flagged while the parent, the
+    /// one that should have picked up, hung. Background work of its own, or
+    /// a slot that moved after its last write, still vouch for the parent.
+    #[test]
+    fn a_subagent_whose_run_ended_no_longer_covers_its_parent() {
+        let text = serde_json::json!([{"type":"text","text":"查完了"}]);
+        let mut child = entry();
+        child.transcript = fed(&[asked("查一下"), said("end_turn", text)]);
+        child.grew_at = Instant::now() - minutes(6);
+        assert_eq!(
+            parent_stuck_behind_entry(&child, minutes(6)),
+            Some(Stuck::Quiet(6))
+        );
+        child
+            .transcript
+            .background
+            .push(("bg-1".into(), "call-1".into()));
+        assert_eq!(
+            parent_stuck_behind_entry(&child, minutes(6)),
+            None,
+            "its background work is still out"
+        );
+        child.transcript.background.clear();
+        assert_eq!(
+            parent_stuck_behind_entry(&child, minutes(1)),
+            None,
+            "its slot moved after its last write"
+        );
+    }
+
+    /// A message queued while the turn ends is put to the model next: the
+    /// run goes on, and silence after it is a stall again.
+    #[test]
+    fn a_command_queued_after_the_turn_ended_runs_it_again() {
+        let text = serde_json::json!([{"type":"text","text":"好了"}]);
+        let queued = serde_json::json!({"type":"attachment","attachment":{
+            "type":"queued_command","commandMode":"prompt","prompt":"再加个测试"}})
+        .to_string();
+        let mut e = entry();
+        e.transcript = fed(&[asked("修登录页"), said("end_turn", text), queued]);
+        assert!(!e.transcript.turn_over);
+        let now = Instant::now();
+        e.grew_at = now - minutes(6);
+        let v = view(&e, true, Some(minutes(6)), now);
+        assert_eq!(v.stuck, Some(Stuck::Quiet(6)));
+    }
+
+    /// A hook that failed without blocking writes an attachment after the
+    /// turn ended; nothing is put to the model, so the turn stays over and a
+    /// finished session is not flagged.
+    #[test]
+    fn a_non_blocking_hook_error_after_the_turn_leaves_it_over() {
+        let text = serde_json::json!([{"type":"text","text":"好了"}]);
+        let hook = serde_json::json!({"type":"attachment","attachment":{
+            "type":"hook_non_blocking_error","hookName":"Stop","stderr":"x"}})
+        .to_string();
+        let mut e = entry();
+        e.transcript = fed(&[asked("修登录页"), said("end_turn", text), hook]);
+        assert!(e.transcript.turn_over);
+        let now = Instant::now();
+        e.grew_at = now - minutes(6);
+        assert_eq!(view(&e, true, Some(minutes(6)), now).stuck, None);
+    }
+
+    /// Three attempts that each failed are a session going round in
+    /// circles; the turn ending afterwards does not make that fine, so it
+    /// stays flagged until the human speaks. Each call is its own assistant
+    /// message, as three separate attempts are.
+    #[test]
+    fn three_failed_attempts_stay_stuck_after_the_turn_ended() {
+        let attempt = |n: u32| {
+            [
+                serde_json::json!({"type":"assistant","message":{"id":format!("m{n}"),
+                    "stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":format!("c{n}"),"name":"Bash","input":{}}]}})
+                .to_string(),
+                answered(&format!("c{n}"), true),
+            ]
+        };
+        let mut lines = vec![asked("修登录页")];
+        (1..=3).for_each(|n| lines.extend(attempt(n)));
+        let text = serde_json::json!([{"type":"text","text":"放弃了"}]);
+        lines.push(said("end_turn", text));
+        let mut e = entry();
+        e.transcript = fed(&lines);
+        assert!(e.transcript.turn_over);
+        let v = view(&e, true, Some(Duration::from_secs(1)), Instant::now());
+        assert_eq!(v.stuck, Some(Stuck::Failing(3)));
+    }
+
+    /// The last turn ended and the user asked again: the new prompt opens a
+    /// run, and six minutes with no answer is a hang, not the old turn's end.
+    #[test]
+    fn a_new_question_after_an_ended_turn_is_stuck_when_unanswered() {
+        let text = serde_json::json!([{"type":"text","text":"做完了"}]);
+        let mut e = entry();
+        e.transcript = fed(&[
+            asked("修登录页"),
+            said("end_turn", text),
+            asked("再看看注册页"),
+        ]);
+        let now = Instant::now();
+        e.grew_at = now - minutes(6);
+        let v = view(&e, true, Some(minutes(6)), now);
+        assert_eq!(v.stuck, Some(Stuck::Quiet(6)));
+        assert!(!v.turn_over);
     }
 }
