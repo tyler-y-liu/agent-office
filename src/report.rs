@@ -439,17 +439,19 @@ pub fn render(r: &Report) -> String {
     out
 }
 
-/// `agent-office stats [--days N] [--json]`.
+/// `agent-office stats [--days N] [--json] [--replay]`.
 pub fn cli(args: &[&str]) -> Result<()> {
     if args.first() == Some(&"label") {
         return label_cli(&args[1..]);
     }
     let mut days = 7;
     let mut json = false;
+    let mut replay = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
             "--json" => json = true,
+            "--replay" => replay = true,
             "--days" => {
                 days = it
                     .next()
@@ -463,8 +465,8 @@ pub fn cli(args: &[&str]) -> Result<()> {
                     })?;
             }
             other => anyhow::bail!(crate::tr!(
-                "不认识 {other}：用法 agent-office stats [--days N] [--json]",
-                "unknown {other}: usage agent-office stats [--days N] [--json]"
+                "不认识 {other}：用法 agent-office stats [--days N] [--json] [--replay]",
+                "unknown {other}: usage agent-office stats [--days N] [--json] [--replay]"
             )),
         }
     }
@@ -477,6 +479,17 @@ pub fn cli(args: &[&str]) -> Result<()> {
     };
     let now = now();
     let labels = labels(&crate::store::read_jsonl(&label_log()?)?);
+    if replay {
+        let find = |sid: &str| match crate::claude_cli::find_transcript(sid).ok().flatten() {
+            Some(p) => Some(p),
+            None => subagent_transcript(&crate::tasks::projects_root()?, sid),
+        };
+        let code = crate::tasks::replay::cli(&events, &marks, &labels, now, days, json, find)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let report = build(&events, &ledger, &marks, &labels, now, days, |sid, at, lookback| {
         let text = cache.entry(sid.to_owned()).or_insert_with(|| {

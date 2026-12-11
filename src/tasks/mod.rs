@@ -6,6 +6,7 @@
 pub mod client;
 pub mod extract;
 pub mod memo;
+pub mod replay;
 pub mod trigger;
 
 use std::collections::{HashMap, HashSet};

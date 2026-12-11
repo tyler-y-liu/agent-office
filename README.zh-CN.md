@@ -212,7 +212,7 @@ flowchart TB
 2. **状态。** reducer（pixtuoid-core，已 vendor）把这些事件合成一份场景：谁在干活、谁在等批准、谁在问你、谁在休息，以及各自的子代理。窗口按它排座位、画侧栏。
 3. **每个人在做什么。** 后台循环跟读每个会话的对话记录：配置了接口时据此刷新一句话摘要，卡住检测也在这里看连续失败和长时间没动静。任务计时和 PM 刹车（hook 拒绝第五轮验证）用的是同一份记录。
 4. **不在 Mac 前。** 窗口把不在场的人需要知道的事（等你、卡住、做完、计时提醒）按行写进 `events.jsonl`，整间办公室写成 `remote-state.json`。`remote/bridge.mjs` 主动连到网页中转（`web/`，Cloudflare Worker + Durable Object），Mac 不开端口。网页只能发固定几种操作，每种能碰什么由 Mac 决定：只接受它列出来的目录（在你配置的根目录下）和会话。
-5. **量一量。** 窗口把当天的计数存在 `stats.json`，每次红圈卡住的开始、原因、结束记进 `stuck.jsonl`。`agent-office stats [--days N] [--json]` 把派活、等你、计时提醒和红圈放在一起，并给出之后谁先动：你，还是 agent 自己。在网页的**统计**页可以给每条提醒标「真卡了」或「没卡」（`agent-office stats label <id> real|fine`），用来检验卡住的阈值和实际情况对不对得上。
+5. **量一量。** 窗口把当天的计数存在 `stats.json`，每次红圈卡住的开始、原因、结束记进 `stuck.jsonl`。`agent-office stats [--days N] [--json]` 把派活、等你、计时提醒和红圈放在一起，并给出之后谁先动：你，还是 agent 自己。在网页的**统计**页可以给每条提醒标「真卡了」或「没卡」（`agent-office stats label <id> real|fine`），用来检验卡住的阈值和实际情况对不对得上。`agent-office stats --replay [--days N] [--json]` 用当前规则重判这些红圈和「没进展」提醒，列出哪些保留、哪些去掉及原因；去掉的里有标过「真卡了」的，退出码为 1。
 
 ## 配置
 
