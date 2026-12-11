@@ -1496,3 +1496,165 @@ fn a_parent_waits_with_its_subagent_on_a_permission_prompt() {
         "the parent waiting with its subagent on the prompt was swept"
     );
 }
+
+/// agent-office: a CC subagent's transcript, under its parent's directory.
+const CC_PARENT_SID: &str = "01000000-0000-7000-8000-0000000000cc";
+const CC_CHILD_FILE: &str = "/h/.claude/projects/-repo/01000000-0000-7000-8000-0000000000cc/subagents/agent-a0000000000000002.jsonl";
+
+/// agent-office: one transcript line through CC's real line decoder.
+fn apply_cc_line(r: &mut Reducer, scene: &mut SceneState, line: serde_json::Value, at: SystemTime) {
+    for ev in pixtuoid_core::source::claude_code::decode_cc_line(CC_CHILD_FILE, "claude-code", line) {
+        r.apply(scene, ev, at, Transport::Jsonl);
+    }
+}
+
+/// agent-office: the subagent's `PreToolUse`, naming it in `agent_id`.
+fn cc_child_pre_tool_use(r: &mut Reducer, scene: &mut SceneState, at: SystemTime) {
+    apply_hook_payload(
+        r,
+        scene,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": CC_PARENT_SID,
+            "agent_id": "a0000000000000002",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_use_id": "toolu_w",
+            "tool_input": {"file_path": "/repo/a.txt"},
+            "_pixtuoid_source": "claude-code",
+        }),
+        at,
+    );
+}
+
+/// agent-office: a transcript first sight of the subagent, as the watcher
+/// emits it on its first append (or the next append after an end).
+fn cc_child_first_sight(r: &mut Reducer, scene: &mut SceneState, parent: AgentId, at: SystemTime) {
+    r.apply(
+        scene,
+        AgentEvent::SessionStart {
+            agent_id: AgentId::from_parts("claude-code", "agent-a0000000000000002"),
+            source: "claude-code".into(),
+            session_id: "agent-a0000000000000002".into(),
+            cwd: PathBuf::from("/repo"),
+            parent_id: Some(parent),
+        },
+        at,
+        Transport::Jsonl,
+    );
+}
+
+fn cc_hand_back() -> serde_json::Value {
+    serde_json::json!({
+        "type": "user", "toolEndsTurn": true,
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_h", "content": "done"}
+        ]}
+    })
+}
+
+/// agent-office: a working CC subagent under its live parent. Returns the
+/// parent, the child and when it handed its work back.
+fn handed_back_cc_child(r: &mut Reducer, scene: &mut SceneState) -> (AgentId, AgentId, SystemTime) {
+    let parent = AgentId::from_parts("claude-code", CC_PARENT_SID);
+    let child = AgentId::from_parts("claude-code", "agent-a0000000000000002");
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    apply_hook_payload(
+        r,
+        scene,
+        serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": CC_PARENT_SID,
+            "_pixtuoid_source": "claude-code",
+            "cwd": "/repo",
+        }),
+        t0,
+    );
+    cc_child_first_sight(r, scene, parent, t0 + Duration::from_secs(1));
+    apply_cc_line(
+        r,
+        scene,
+        serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_h", "name": "SubagentHandback", "input": {}}
+        ]}}),
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(scene.agents[&child].parent_id, Some(parent), "seated under its parent");
+    let hb = t0 + Duration::from_secs(3);
+    apply_cc_line(r, scene, cc_hand_back(), hb);
+    (parent, child, hb)
+}
+
+/// agent-office: a subagent that handed its work back gets no `SubagentStop`,
+/// so its hand-back line walks it out at once instead of after the 30-minute
+/// idle sweep; and since 20 of 78 were woken again (the quickest 6 s later),
+/// its next hook must seat it again under the same parent, even while the
+/// transcript's own re-registration is still refused as the dead life's echo.
+#[test]
+fn a_handed_back_cc_subagent_leaves_at_once_and_its_next_hook_seats_it_again() {
+    use pixtuoid_core::state::reducer::EXIT_GRACE_WINDOW;
+    let mut scene = SceneState::uniform(4);
+    let mut r = Reducer::new();
+    let (parent, child, hb) = handed_back_cc_child(&mut r, &mut scene);
+    assert!(
+        scene.agents[&child].exiting_at.is_some(),
+        "the hand-back walks the subagent out"
+    );
+    assert!(scene.agents[&parent].exiting_at.is_none(), "its parent stays");
+    r.tick(&mut scene, hb + EXIT_GRACE_WINDOW + Duration::from_millis(100));
+    assert!(!scene.agents.contains_key(&child), "gone after the walkout");
+
+    // Woken 6 s later: the watcher re-claims the ended transcript on its next
+    // append, inside the child-end gate, so that registration is refused...
+    let wake = hb + Duration::from_secs(6);
+    assert!(wake < hb + CHILD_END_GATE_TTL);
+    cc_child_first_sight(&mut r, &mut scene, parent, wake);
+    assert!(!scene.agents.contains_key(&child), "the transcript alone cannot bring it back");
+    // ...and its PreToolUse hook brings it back, working, under its parent.
+    cc_child_pre_tool_use(&mut r, &mut scene, wake);
+    let slot = scene.agents.get(&child).expect("the woken subagent is seated again");
+    assert_eq!(slot.parent_id, Some(parent), "under the same main session");
+    assert!(slot.exiting_at.is_none());
+    assert!(
+        !matches!(slot.state, pixtuoid_core::state::ActivityState::Idle),
+        "it shows the call it is making: {:?}",
+        slot.state
+    );
+
+    // Its transcript keeps driving it, and its next hand-back ends it again.
+    let again = wake + Duration::from_secs(20);
+    apply_cc_line(&mut r, &mut scene, cc_hand_back(), again);
+    assert!(scene.agents[&child].exiting_at.is_some(), "the second hand-back ends it too");
+}
+
+/// agent-office: pins the window a woken subagent cannot come back in. A
+/// hand-back's end refuses the subagent's hook events for `STRAGGLER_TTL` (5 s)
+/// as the trailing events of the life that ended; the walkout itself takes
+/// `EXIT_GRACE_WINDOW`. A subagent woken inside those 5 s stays away until its
+/// first hook after them, so one that wakes into a single long call shows only
+/// when that call returns. The quickest wake seen was 6 s.
+#[test]
+fn a_cc_subagent_woken_inside_the_straggler_window_returns_on_its_first_hook_after_it() {
+    use pixtuoid_core::state::reducer::EXIT_GRACE_WINDOW;
+    let mut scene = SceneState::uniform(4);
+    let mut r = Reducer::new();
+    let (parent, child, hb) = handed_back_cc_child(&mut r, &mut scene);
+
+    cc_child_pre_tool_use(&mut r, &mut scene, hb + Duration::from_secs(2));
+    assert!(
+        scene.agents[&child].exiting_at.is_some(),
+        "a hook during the walkout does not turn it back"
+    );
+    r.tick(&mut scene, hb + EXIT_GRACE_WINDOW + Duration::from_millis(100));
+    assert!(!scene.agents.contains_key(&child));
+    let inside = hb + STRAGGLER_TTL - Duration::from_millis(1);
+    cc_child_pre_tool_use(&mut r, &mut scene, inside);
+    assert!(!scene.agents.contains_key(&child), "still read as a straggler");
+
+    cc_child_pre_tool_use(&mut r, &mut scene, hb + STRAGGLER_TTL);
+    assert_eq!(
+        scene.agents.get(&child).and_then(|s| s.parent_id),
+        Some(parent),
+        "its first hook past the window seats it under its parent"
+    );
+}
