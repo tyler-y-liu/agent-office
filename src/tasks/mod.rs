@@ -1113,22 +1113,6 @@ mod tests {
         );
     }
 
-    /// Parallel Claude calls share one record, but three failed results are
-    /// still three failures and must trip the default stuck limit together.
-    #[test]
-    fn three_parallel_errors_in_one_record_are_stuck() {
-        let mut t = Transcript::default();
-        t.feed(
-            &serde_json::json!({"type":"user","message":{"content":[
-                {"type":"tool_result","tool_use_id":"p1","is_error":true},
-                {"type":"tool_result","tool_use_id":"p2","is_error":true},
-                {"type":"tool_result","tool_use_id":"p3","is_error":true}
-            ]}})
-            .to_string(),
-        );
-        assert_eq!(stuck(&t, true, Duration::ZERO, &D), Some(Stuck::Failing(3)));
-    }
-
     #[test]
     fn errors_in_a_row_are_stuck_even_when_the_transcript_moves() {
         let t = Transcript {
@@ -1894,11 +1878,14 @@ mod tests {
         serde_json::json!({"type":"assistant","message":{"id":"m","stop_reason":stop,"content":content}})
             .to_string()
     }
+    /// Each call its own message: one call, one attempt.
     fn called(id: &str, name: &str) -> String {
-        said(
-            "tool_use",
-            serde_json::json!([{"type":"tool_use","id":id,"name":name,"input":{}}]),
-        )
+        called_in(&format!("m-{id}"), id, name)
+    }
+    fn called_in(message: &str, id: &str, name: &str) -> String {
+        serde_json::json!({"type":"assistant","message":{"id":message,"stop_reason":"tool_use",
+            "content":[{"type":"tool_use","id":id,"name":name,"input":{}}]}})
+        .to_string()
     }
     fn answered(id: &str, error: bool) -> String {
         serde_json::json!({"type":"user","message":{"content":[
@@ -2034,5 +2021,96 @@ mod tests {
         e.grew_at = Instant::now() - minutes(21);
         let v = view(&e, true, Some(minutes(21)), Instant::now());
         assert_eq!(v.stuck, Some(Stuck::Quiet(21)));
+    }
+
+    /// Claude Code writes one line per parallel call of one message, and one
+    /// per result. Three reads fired together that all miss are one try that
+    /// went wrong, not an agent going round in circles: counted as three they
+    /// lit the red ring on a single slip.
+    #[test]
+    fn parallel_calls_of_one_message_failing_are_one_attempt() {
+        let mut lines = vec![asked("修登录页")];
+        for id in ["p1", "p2", "p3"] {
+            lines.push(called_in("m1", id, "Read"));
+        }
+        for id in ["p1", "p2", "p3"] {
+            lines.push(answered(id, true));
+        }
+        let t = fed(&lines);
+        assert_eq!(t.fail_streak, 1);
+        assert_eq!(stuck(&t, true, Duration::ZERO, &D), None);
+    }
+
+    /// Three tries in a row, each its own message, each failing, is the loop
+    /// the red ring is for: still flagged at once, whatever the clock.
+    #[test]
+    fn three_failed_attempts_in_separate_messages_are_stuck_at_once() {
+        let mut lines = vec![asked("修登录页")];
+        for (m, ids) in [("m1", ["a1", "a2"]), ("m2", ["b1", "b2"]), ("m3", ["c1", "c2"])] {
+            for id in ids {
+                lines.push(called_in(m, id, "Bash"));
+            }
+            for id in ids {
+                lines.push(answered(id, true));
+            }
+        }
+        let t = fed(&lines);
+        assert_eq!(t.fail_streak, 3);
+        assert_eq!(stuck(&t, true, Duration::ZERO, &D), Some(Stuck::Failing(3)));
+    }
+
+    /// A success means the agent got past it, so the attempt it broke is
+    /// forgotten too: a later failure from that same message is a fresh one,
+    /// not swallowed as a repeat of the old.
+    #[test]
+    fn a_success_clears_the_failed_attempt_as_well_as_the_count() {
+        let t = fed(&[
+            asked("修登录页"),
+            called_in("m1", "a", "Bash"),
+            called_in("m1", "b", "Bash"),
+            called_in("m1", "c", "Bash"),
+            answered("a", true),
+            answered("b", false),
+            answered("c", true),
+        ]);
+        assert_eq!(t.fail_streak, 1);
+    }
+
+    /// The human speaking starts the agent over: the attempt that failed
+    /// before it is no longer the one in a row.
+    #[test]
+    fn the_human_speaking_clears_the_failed_attempt() {
+        let t = fed(&[
+            called_in("m1", "a", "Bash"),
+            called_in("m1", "b", "Bash"),
+            answered("a", true),
+            asked("换个办法"),
+            answered("b", true),
+        ]);
+        assert_eq!(t.fail_streak, 1);
+    }
+
+    /// dsh and Cursor logs carry no message id, and a call made before the
+    /// first read is not known: with nothing to group by, each failed result
+    /// counts on its own, as it did before.
+    #[test]
+    fn failures_whose_attempt_is_unknown_each_count() {
+        let no_id = |id: &str| {
+            serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":id,"name":"bash","input":{}}]}})
+            .to_string()
+        };
+        let mut lines = vec![asked("修登录页")];
+        for id in ["p1", "p2", "p3"] {
+            lines.push(no_id(id));
+        }
+        for id in ["p1", "p2", "p3"] {
+            lines.push(answered(id, true));
+        }
+        // Results with no call read at all: a mid-file first read.
+        lines.push(answered("q1", true));
+        let t = fed(&lines);
+        assert_eq!(t.fail_streak, 4);
+        assert_eq!(stuck(&t, true, Duration::ZERO, &D), Some(Stuck::Failing(4)));
     }
 }

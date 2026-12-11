@@ -51,6 +51,13 @@ pub struct Transcript {
     pub fail_streak: u32,
     /// Each call whose result is not in yet, as `(tool_use id, tool)`.
     pub outstanding: Vec<(String, String)>,
+    /// The assistant message each call still out came in, as `(tool_use id,
+    /// message id)`: parallel calls are one attempt, and their results are
+    /// written one line each, so only this groups them.
+    pub(super) attempts: Vec<(String, String)>,
+    /// The attempt the last failure counted for: its parallel calls failing
+    /// too are the same try, not more in a row.
+    pub(super) last_failed_attempt: Option<String>,
     /// Live CC background tasks, as `(background task id, original tool-use id)`.
     pub(super) background: Vec<(String, String)>,
     /// Subagents CC reported over while background work of their own runs,
@@ -601,10 +608,20 @@ impl Transcript {
                         b.get("is_error").and_then(Value::as_bool) == Some(true) && !rejected(b)
                     };
                     for b in &results {
+                        let attempt = b
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| self.attempt_of(id));
                         if failed(b) {
-                            self.fail_streak += 1;
+                            // Unknown attempts (dsh, Cursor, a call before the
+                            // first read) each count, as before.
+                            if attempt.is_none() || attempt != self.last_failed_attempt {
+                                self.fail_streak += 1;
+                                self.last_failed_attempt = attempt;
+                            }
                         } else if !rejected(b) {
                             self.fail_streak = 0;
+                            self.last_failed_attempt = None;
                         }
                     }
                     let settled: Vec<(&str, bool)> = results
@@ -648,6 +665,7 @@ impl Transcript {
     /// what it said last answered the turn before.
     fn human_spoke(&mut self, v: &Value) {
         self.fail_streak = 0;
+        self.last_failed_attempt = None;
         self.last_reply = None;
         self.reply_text = None;
         self.turn = self.turn.checked_add(1).expect("turn sequence exhausted");
@@ -694,6 +712,12 @@ impl Transcript {
                     let input = b.get("input").unwrap_or(&Value::Null);
                     let id = b.get("id").and_then(Value::as_str);
                     self.tool_call(id, name, input);
+                    if let (Some(id), Some(m)) = (id, message) {
+                        if self.attempts.len() == KEEP_OUTSTANDING {
+                            self.attempts.remove(0);
+                        }
+                        self.attempts.push((id.to_owned(), m.to_owned()));
+                    }
                     if name == "AskUserQuestion" {
                         self.ask = id.and_then(|id| ask_of(id, input));
                         self.ask_message = message.map(str::to_owned);
@@ -705,6 +729,13 @@ impl Transcript {
         if !said.is_empty() {
             self.set_reply(&said.join("\n\n"));
         }
+    }
+
+    /// Which attempt call `id` belonged to; its result is in, so it is
+    /// forgotten.
+    fn attempt_of(&mut self, id: &str) -> Option<String> {
+        let i = self.attempts.iter().position(|(c, _)| c == id)?;
+        Some(self.attempts.remove(i).1)
     }
 
     /// Calls `settled` as `(id, succeeded)`, with the streak of failures
