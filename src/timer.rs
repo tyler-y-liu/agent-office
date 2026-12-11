@@ -97,9 +97,11 @@ pub fn due(
         // A turn the hook has just begun is not quiet since the transcript
         // was last read. Only this check: the key and `GIVEN_UP` stay on the
         // transcript, so a restart neither re-tells nor revives a dead task.
-        let in_state = now
-            .duration_since(lead.state_started_at)
-            .unwrap_or_default();
+        // The slot's clock only when it is not the replay's: that one says
+        // "just now" for every task after a restart.
+        let in_state = view
+            .state_since
+            .map_or(Duration::MAX, |at| now.duration_since(at).unwrap_or_default());
         if quiet.min(in_state) >= stalled {
             let minutes = stalled.as_secs() / 60;
             tell(
@@ -243,17 +245,42 @@ mod tests {
     /// The hook marks a new turn at once, and the transcript is read up to a
     /// tick later: timed from the last turn's write, a turn one second old was
     /// told 「没有新进展」 the moment it was sent. Left in that state, it is.
+    /// The clock is the view's, which the tasks loop vouches for.
     #[test]
     fn a_turn_just_begun_is_not_told_as_stalled() {
         let (mut scene, lead, helper) = office();
         scene.agents.remove(&helper);
-        let slot = scene.agents.get_mut(&lead).unwrap();
-        slot.state = running(None);
-        slot.state_started_at = min(52) - Duration::from_secs(1);
-        assert!(keys(&scene, &[(lead, wrote(0))], 52).is_empty());
-        let told = keys(&scene, &[(lead, wrote(0))], 72);
+        scene.agents.get_mut(&lead).unwrap().state = running(None);
+        let begun = TaskView {
+            state_since: Some(min(52) - Duration::from_secs(1)),
+            ..wrote(0)
+        };
+        assert!(keys(&scene, &[(lead, begun.clone())], 52).is_empty());
+        let told = keys(&scene, &[(lead, begun)], 72);
         let key = format!("stalled{}", secs(min(0)));
         assert_eq!(told, [key], "keyed by the transcript's write");
+    }
+
+    /// After a restart the slot's clock is the replay's, which says every
+    /// task just began: capped by it, a task already hung was told twenty
+    /// minutes late, and with the office reinstalled on every merge, often
+    /// never. With no trusted clock the transcript alone decides; a slot's
+    /// own clock still holds a turn just begun back.
+    #[test]
+    fn a_task_hung_across_a_restart_is_told_without_the_slot_clock() {
+        let (mut scene, lead, helper) = office();
+        scene.agents.remove(&helper);
+        let slot = scene.agents.get_mut(&lead).unwrap();
+        slot.state = running(None);
+        // What the replay leaves: the slot reads as begun at the restart.
+        slot.state_started_at = min(70);
+        let told = keys(&scene, &[(lead, wrote(50))], 71);
+        assert_eq!(told, [format!("stalled{}", secs(min(50)))]);
+        let begun = TaskView {
+            state_since: Some(min(71) - Duration::from_secs(1)),
+            ..wrote(50)
+        };
+        assert!(keys(&scene, &[(lead, begun)], 71).is_empty());
     }
 
     /// The night the kitchen task hung, its PM was idle behind a subagent that

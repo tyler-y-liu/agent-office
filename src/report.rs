@@ -22,6 +22,11 @@ use crate::store::{LedgerRow, Outcome};
 
 const DAY: u64 = 24 * 60 * 60;
 
+/// How far before an alarm a typed prompt still counts as the owner stepping
+/// in first: the ring and the stall are judged on silence that may already
+/// have been broken by the owner just before the record was written.
+const OWNER_FIRST: u64 = 30;
+
 /// Who acted first after `at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -146,7 +151,8 @@ fn repo_of(dir: &str) -> Option<String> {
 }
 
 /// The report for the `days` up to `now` from these records. `next` says who
-/// acted first in a session after a time.
+/// acted first in a session after a time, counting a prompt the owner typed
+/// up to the given seconds before it as theirs.
 pub fn build(
     events: &[OfficeEvent],
     ledger: &[LedgerRow],
@@ -154,7 +160,7 @@ pub fn build(
     labels: &BTreeMap<String, String>,
     now: u64,
     days: u64,
-    mut next: impl FnMut(&str, u64) -> Next,
+    mut next: impl FnMut(&str, u64, u64) -> Next,
 ) -> Report {
     let since = now.saturating_sub(days.saturating_mul(DAY));
     let mut r = Report {
@@ -175,7 +181,7 @@ pub fn build(
             }
             Kind::Stuck if e.key.starts_with("timer:stalled:") => {
                 r.stalled += 1;
-                let n = next(&e.session_id, e.at);
+                let n = next(&e.session_id, e.at, OWNER_FIRST);
                 r.stalled_next.add(n);
                 r.items.push(Item {
                     id: e.id.clone(),
@@ -197,7 +203,7 @@ pub fn build(
             Kind::Stuck => {}
         }
         if e.kind == Kind::Waiting
-            && let Next::Owner(secs) = next(&e.session_id, e.at)
+            && let Next::Owner(secs) = next(&e.session_id, e.at, 0)
         {
             r.answered += 1;
             answers.push(secs);
@@ -245,7 +251,7 @@ pub fn build(
             .filter(|e| e.edge == "end");
         let length = end.map(|end| end.at.saturating_sub(m.at));
         lengths.extend(length);
-        let n = next(&m.session_id, m.at);
+        let n = next(&m.session_id, m.at, OWNER_FIRST);
         r.stuck_next.add(n);
         let id = format!("spell:{}:{}", m.session_id, m.at);
         let row = ledger.iter().find(|row| row.session_id == m.session_id);
@@ -308,7 +314,10 @@ fn subagent_transcript(projects: &std::path::Path, sid: &str) -> Option<std::pat
     None
 }
 
-pub fn next_in(transcript: &str, at: u64) -> Next {
+/// A prompt typed in the `lookback` seconds up to `at` counts as the owner
+/// first, `Owner(0)`.
+pub fn next_in(transcript: &str, at: u64, lookback: u64) -> Next {
+    let mut before = false;
     for line in transcript.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -322,7 +331,11 @@ pub fn next_in(transcript: &str, at: u64) -> Next {
             continue;
         };
         if t <= at {
+            before |= at - t < lookback && v["type"] == "user" && typed(&v);
             continue;
+        }
+        if before {
+            return Next::Owner(0);
         }
         match v["type"].as_str() {
             Some("assistant") => return Next::Agent(t - at),
@@ -330,7 +343,7 @@ pub fn next_in(transcript: &str, at: u64) -> Next {
             _ => {}
         }
     }
-    Next::Nothing
+    if before { Next::Owner(0) } else { Next::Nothing }
 }
 
 fn typed(v: &Value) -> bool {
@@ -426,17 +439,19 @@ pub fn render(r: &Report) -> String {
     out
 }
 
-/// `agent-office stats [--days N] [--json]`.
+/// `agent-office stats [--days N] [--json] [--replay]`.
 pub fn cli(args: &[&str]) -> Result<()> {
     if args.first() == Some(&"label") {
         return label_cli(&args[1..]);
     }
     let mut days = 7;
     let mut json = false;
+    let mut replay = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
             "--json" => json = true,
+            "--replay" => replay = true,
             "--days" => {
                 days = it
                     .next()
@@ -450,8 +465,8 @@ pub fn cli(args: &[&str]) -> Result<()> {
                     })?;
             }
             other => anyhow::bail!(crate::tr!(
-                "不认识 {other}：用法 agent-office stats [--days N] [--json]",
-                "unknown {other}: usage agent-office stats [--days N] [--json]"
+                "不认识 {other}：用法 agent-office stats [--days N] [--json] [--replay]",
+                "unknown {other}: usage agent-office stats [--days N] [--json] [--replay]"
             )),
         }
     }
@@ -464,8 +479,19 @@ pub fn cli(args: &[&str]) -> Result<()> {
     };
     let now = now();
     let labels = labels(&crate::store::read_jsonl(&label_log()?)?);
+    if replay {
+        let find = |sid: &str| match crate::claude_cli::find_transcript(sid).ok().flatten() {
+            Some(p) => Some(p),
+            None => subagent_transcript(&crate::tasks::projects_root()?, sid),
+        };
+        let code = crate::tasks::replay::cli(&events, &marks, &labels, now, days, json, find)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let report = build(&events, &ledger, &marks, &labels, now, days, |sid, at| {
+    let report = build(&events, &ledger, &marks, &labels, now, days, |sid, at, lookback| {
         let text = cache.entry(sid.to_owned()).or_insert_with(|| {
             let path = match crate::claude_cli::find_transcript(sid).ok().flatten() {
                 Some(p) => p,
@@ -473,7 +499,7 @@ pub fn cli(args: &[&str]) -> Result<()> {
             };
             std::fs::read_to_string(path).ok()
         });
-        text.as_deref().map_or(Next::Unknown, |t| next_in(t, at))
+        text.as_deref().map_or(Next::Unknown, |t| next_in(t, at, lookback))
     });
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -569,7 +595,7 @@ mod tests {
             event(Kind::Stuck, "queue:op-1", "a", NOW - 30),
         ];
         let mut asked = Vec::new();
-        let r = build(&events, &[], &[], &BTreeMap::new(), NOW, 7, |sid, at| {
+        let r = build(&events, &[], &[], &BTreeMap::new(), NOW, 7, |sid, at, _| {
             asked.push((sid.to_owned(), at));
             Next::Agent(5)
         });
@@ -593,7 +619,7 @@ mod tests {
             mark("b", "end", None, NOW - 2900),
             mark("a", "end", None, NOW - 3600 + 20 * 60),
         ];
-        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _| {
+        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _, _| {
             Next::Owner(60)
         });
         assert_eq!((r.stuck, r.stuck_quiet, r.stuck_failing), (2, 1, 1));
@@ -612,7 +638,7 @@ mod tests {
             mark("a", "start", Some("quiet"), NOW - 600),
             mark("a", "end", None, NOW - 300),
         ];
-        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _| {
+        let r = build(&[], &[], &marks, &BTreeMap::new(), NOW, 7, |_, _, _| {
             Next::Unknown
         });
         assert_eq!(r.stuck, 2);
@@ -639,7 +665,7 @@ mod tests {
             &BTreeMap::new(),
             NOW,
             7,
-            |_, _| Next::Unknown,
+            |_, _, _| Next::Unknown,
         );
         assert_eq!((r.dispatched, r.done, r.stopped, r.open), (2, 1, 0, 1));
     }
@@ -654,7 +680,7 @@ mod tests {
         };
         let mut done = event(Kind::Result, "d", "a", NOW - 200);
         done.outcome = Some(Outcome::Done);
-        let r = build(&[done], &[row], &[], &BTreeMap::new(), NOW, 7, |_, _| {
+        let r = build(&[done], &[row], &[], &BTreeMap::new(), NOW, 7, |_, _, _| {
             Next::Unknown
         });
         assert_eq!((r.done, r.open), (0, 1));
@@ -681,7 +707,7 @@ mod tests {
         assert!(!held.contains_key(&spell), "cleared");
         let events = [event(Kind::Stuck, "timer:stalled:9", "a", NOW - 900)];
         let marks = [mark("a", "start", Some("quiet"), NOW - 600)];
-        let r = build(&events, &[], &marks, &held, NOW, 7, |_, _| Next::Agent(30));
+        let r = build(&events, &[], &marks, &held, NOW, 7, |_, _, _| Next::Agent(30));
         let got: Vec<_> = r
             .items
             .iter()
@@ -754,9 +780,62 @@ mod tests {
             line(at + 4, r#""type":"user","message":{"content":[{"type":"text","text":"keep going"}]}"#),
         ]
         .join("\n");
-        assert_eq!(next_in(&transcript, at), Next::Owner(4));
-        assert_eq!(next_in(&transcript, at + 4), Next::Nothing);
+        assert_eq!(next_in(&transcript, at, 0), Next::Owner(4));
+        assert_eq!(next_in(&transcript, at + 4, 0), Next::Nothing);
         let agent = format!("{transcript}\n{}", line(at + 9, r#""type":"assistant""#));
-        assert_eq!(next_in(&agent, at - 1), Next::Agent(1));
+        assert_eq!(next_in(&agent, at - 1, 0), Next::Agent(1));
+    }
+
+    /// The ring and the stall are raised on silence measured up to when the
+    /// record is written, so the owner may already have typed a few seconds
+    /// before it. Read from after the alarm only, that rescue showed up as
+    /// "it moved on by itself" (its reply to the prompt) and made the alarm
+    /// look needless. A prompt a minute before is an earlier exchange and is
+    /// still judged by who moves after. A wait for the owner's reply is not an
+    /// alarm: a prompt before it is not its answer, so its count must not move.
+    #[test]
+    fn a_prompt_just_before_an_alarm_counts_as_the_owner_stepping_in() {
+        let at = 1_800_000_000;
+        // 2027-01-15T08:00:00Z is 1_800_000_000.
+        let line = |s: u64, body: &str| {
+            let t = s - (at - 3600);
+            format!(
+                r#"{{"timestamp":"2027-01-15T{:02}:{:02}:{:02}.000Z",{body}}}"#,
+                7 + t / 3600,
+                t % 3600 / 60,
+                t % 60
+            )
+        };
+        let typed = r#""type":"user","message":{"content":"try the other port"}"#;
+        let run = |prompt_at: u64| {
+            let transcript = [
+                line(prompt_at, typed),
+                line(at + 10, r#""type":"assistant""#),
+            ]
+            .join("\n");
+            let events = [
+                event(Kind::Stuck, "timer:stalled:9", "a", at),
+                event(Kind::Waiting, "wait:1", "a", at),
+            ];
+            let marks = [mark("a", "start", Some("quiet"), at)];
+            build(
+                &events,
+                &[],
+                &marks,
+                &BTreeMap::new(),
+                at + 60,
+                7,
+                |_, t, lookback| next_in(&transcript, t, lookback),
+            )
+        };
+        let r = run(at - 5);
+        assert_eq!(r.stalled_next.owner, 1, "stall: owner first");
+        assert_eq!(r.stuck_next.owner, 1, "ring: owner first");
+        assert!(r.items.iter().all(|i| i.next == Next::Owner(0)));
+        assert_eq!((r.waits, r.answered), (1, 0), "the wait was not answered");
+        let r = run(at - 60);
+        assert_eq!((r.stalled_next.owner, r.stalled_next.agent), (0, 1));
+        assert_eq!((r.stuck_next.owner, r.stuck_next.agent), (0, 1));
+        assert_eq!((r.waits, r.answered), (1, 0));
     }
 }
