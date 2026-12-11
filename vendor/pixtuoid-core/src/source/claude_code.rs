@@ -419,6 +419,13 @@ pub fn decode_cc_line(transcript_path: &str, source: &str, v: Value) -> Vec<Agen
                     tool_use_id: id,
                 });
             }
+            // agent-office: a subagent's hand-back is its end.
+            if hands_back(obj, blocks, transcript_path) {
+                out.push(AgentEvent::SessionEnd {
+                    agent_id,
+                    as_child: true,
+                });
+            }
         }
         _ => {}
     }
@@ -426,6 +433,23 @@ pub fn decode_cc_line(transcript_path: &str, source: &str, v: Value) -> Vec<Agen
         out.push(AgentEvent::turn_end(agent_id));
     }
     out
+}
+
+/// agent-office: whether a user line is a subagent's successful hand-back to
+/// its parent: CC marks the result line of the call that ends the subagent's
+/// work `toolEndsTurn: true` and fires no `SubagentStop` for it, so without
+/// this the figure sat at its desk until the 30-minute idle sweep. Only an
+/// `agent-*` transcript is a subagent's; a failed call ends nothing, since the
+/// subagent goes on to retry. A woken subagent comes back on its next hook.
+fn hands_back(obj: &serde_json::Map<String, Value>, blocks: &[Value], transcript_path: &str) -> bool {
+    obj.get("toolEndsTurn") == Some(&Value::Bool(true))
+        && cc_id_from_path(Path::new(transcript_path)).starts_with("agent-")
+        && blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        && !blocks
+            .iter()
+            .any(|b| b.get("is_error") == Some(&Value::Bool(true)))
 }
 
 /// The CC transcript types whose lines are AGENT TURN activity — membership by
@@ -1096,6 +1120,60 @@ mod tests {
             cc_derive_label(path, "claude-code", Path::new("")),
             "cc·bar"
         );
+    }
+
+    /// agent-office: a hand-back result line as CC writes it.
+    fn hand_back_line(is_error: Option<bool>) -> Value {
+        let mut block = json!({"type": "tool_result", "tool_use_id": "toolu_h", "content": "ok"});
+        if let Some(e) = is_error {
+            block["is_error"] = json!(e);
+        }
+        json!({"type": "user", "toolEndsTurn": true, "message": {"role": "user", "content": [block]}})
+    }
+
+    fn ends(path: &str, line: Value) -> bool {
+        decode_cc_line(path, SOURCE_NAME, line)
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionEnd { as_child: true, .. }))
+    }
+
+    const SUBAGENT_FILE: &str = "/h/.claude/projects/-repo/01000000-0000-7000-8000-0000000000cc/subagents/agent-a1.jsonl";
+
+    /// agent-office: a subagent that hands its work back gets no
+    /// `SubagentStop`, so the hand-back line is the only end it has; without it
+    /// the figure sits at its desk for 30 minutes.
+    #[test]
+    fn a_subagents_successful_hand_back_ends_it() {
+        let evs = decode_cc_line(SUBAGENT_FILE, SOURCE_NAME, hand_back_line(None));
+        let child = AgentId::from_parts(SOURCE_NAME, "agent-a1");
+        assert!(
+            matches!(
+                &evs[..],
+                [AgentEvent::ToolUseEnd { agent_id: a, .. }, AgentEvent::SessionEnd { agent_id: b, as_child: true }]
+                    if *a == child && *b == child
+            ),
+            "the call ends first, then the subagent: {evs:?}"
+        );
+        assert!(ends(SUBAGENT_FILE, hand_back_line(Some(false))));
+    }
+
+    /// agent-office: a main session is ended only by its own SessionEnd hook;
+    /// a failed hand-back is retried, so the subagent is still working; and a
+    /// plain result line ends nothing.
+    #[test]
+    fn only_a_subagents_successful_hand_back_ends_anything() {
+        let main = "/h/.claude/projects/-repo/01000000-0000-7000-8000-0000000000cc.jsonl";
+        assert!(!ends(main, hand_back_line(None)), "a main session never hands back");
+        assert!(
+            !ends(SUBAGENT_FILE, hand_back_line(Some(true))),
+            "a failed hand-back is retried, not an end"
+        );
+        let mut plain = hand_back_line(None);
+        plain.as_object_mut().unwrap().remove("toolEndsTurn");
+        assert!(!ends(SUBAGENT_FILE, plain), "an ordinary tool result is no end");
+        let mut flag_false = hand_back_line(None);
+        flag_false["toolEndsTurn"] = json!(false);
+        assert!(!ends(SUBAGENT_FILE, flag_false));
     }
 
     // If the per-line decode ever keys differently from the registry row's
