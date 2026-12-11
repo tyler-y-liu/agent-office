@@ -120,8 +120,8 @@ agents:
     session_id: c
     cwd: /proj
     label:
-      text: cc·proj
-      provenance: CwdDerived
+      text: subagent
+      provenance: Renamed
     state:
       Running:
         item:

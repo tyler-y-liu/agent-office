@@ -1421,6 +1421,16 @@ impl Reducer {
         let named = crate::source::decoder::cwd_basename_label(prefix, cwd);
         let has_cwd = named.is_some();
         let label = match named {
+            // agent-office: a Claude Code slot under a parent is a subagent,
+            // named as its transcript names it (`cc_derive_label`). A hook
+            // that re-seats one after its end has no transcript name to
+            // follow, since that name was refused with the re-registration,
+            // and a repository name made its lead a namesake.
+            Some(_)
+                if parent_id.is_some() && source == crate::source::claude_code::SOURCE_NAME =>
+            {
+                crate::state::SlotLabel::renamed("subagent")
+            }
             Some(l) => crate::state::SlotLabel::cwd_derived(l),
             None => {
                 // Only an unknown-cwd ghost consumes an ordinal, so labels stay

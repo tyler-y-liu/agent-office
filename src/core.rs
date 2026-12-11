@@ -1592,6 +1592,85 @@ mod tests {
         assert_eq!(&*named.agents[&plain].label, "subagent");
         assert!(named.agents[&pm].label.ends_with("shop-app"));
     }
+
+    /// A subagent that handed its work back leaves, and its next hook brings
+    /// it back. The transcript's "subagent" name for it is refused with its
+    /// re-registration, so unless the hook's slot is a subagent too it comes
+    /// back named after the repository, and the main session turns from
+    /// "shop-app" into "shop-app·1", no longer telling which one is the lead.
+    #[test]
+    fn a_subagent_woken_after_handing_back_keeps_both_names() {
+        use pixtuoid_core::source::{claude_code::decode_cc_line, decoder::decode_hook_payload};
+        use pixtuoid_core::state::reducer::EXIT_GRACE_WINDOW;
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut scene = SceneState::uniform(8);
+        let mut r = Reducer::new();
+        let pm_sid = "01000000-0000-7000-8000-0000000000ee";
+        let file = format!("/h/.claude/projects/-work-shop-app/{pm_sid}/subagents/agent-a00000000000000ee.jsonl");
+        let pm = AgentId::from_parts(pipeline::CC_SOURCE, pm_sid);
+        let sub = AgentId::from_parts(pipeline::CC_SOURCE, "agent-a00000000000000ee");
+        let hook = |r: &mut Reducer, scene: &mut SceneState, v: serde_json::Value, at| {
+            for ev in decode_hook_payload(v).unwrap() {
+                r.apply(scene, ev, at, Transport::Hook);
+            }
+        };
+        let seen = |r: &mut Reducer, scene: &mut SceneState, at| {
+            // The watcher's first sight of the subagent's transcript.
+            for ev in [
+                AgentEvent::SessionStart {
+                    agent_id: sub,
+                    source: pipeline::CC_SOURCE.into(),
+                    session_id: "agent-a00000000000000ee".into(),
+                    cwd: "/work/shop-app".into(),
+                    parent_id: Some(pm),
+                },
+                AgentEvent::Rename { agent_id: sub, label: "subagent".into() },
+            ] {
+                r.apply(scene, ev, at, Transport::Jsonl);
+            }
+        };
+        hook(
+            &mut r,
+            &mut scene,
+            serde_json::json!({"hook_event_name": "SessionStart", "session_id": pm_sid,
+                "cwd": "/work/shop-app", "_pixtuoid_source": pipeline::CC_SOURCE}),
+            t0,
+        );
+        seen(&mut r, &mut scene, t0 + Duration::from_secs(1));
+        let hand_back = serde_json::json!({"type": "user", "toolEndsTurn": true, "message": {
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_h", "content": "done"}]}});
+        let hb = t0 + Duration::from_secs(20);
+        for ev in decode_cc_line(&file, pipeline::CC_SOURCE, hand_back) {
+            r.apply(&mut scene, ev, hb, Transport::Jsonl);
+        }
+        r.tick(&mut scene, hb + EXIT_GRACE_WINDOW + Duration::from_secs(1));
+        assert!(!scene.agents.contains_key(&sub), "handed back, it left");
+
+        let wake = hb + Duration::from_secs(6);
+        seen(&mut r, &mut scene, wake);
+        hook(
+            &mut r,
+            &mut scene,
+            serde_json::json!({"hook_event_name": "PreToolUse", "session_id": pm_sid,
+                "agent_id": "a00000000000000ee", "cwd": "/work/shop-app", "tool_name": "Read",
+                "tool_use_id": "toolu_w", "tool_input": {"file_path": "/work/shop-app/a"},
+                "_pixtuoid_source": pipeline::CC_SOURCE}),
+            wake,
+        );
+        assert_eq!(scene.agents[&sub].parent_id, Some(pm), "back under its lead");
+
+        let views: tasks::TaskViews = Arc::new(HashMap::from([(
+            sub,
+            tasks::TaskView {
+                agent_type: Some("Explore".into()),
+                ..tasks::TaskView::default()
+            },
+        )]));
+        let named = named_subagents(&Arc::new(scene), &views);
+        let shown = pixtuoid_scene::badge::shown_names(named.agents.values());
+        assert_eq!(shown[&pm], "shop-app", "the lead keeps its own name");
+        assert_eq!(shown[&sub], "shop-app›Explore");
+    }
     use super::*;
     use pixtuoid_core::Reducer;
     use pixtuoid_core::source::{AgentEvent, Transport};
