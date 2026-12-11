@@ -48,6 +48,8 @@ pub struct TaskView {
     pub stuck: Option<Stuck>,
     /// CC has background work whose completion has not arrived.
     pub background: bool,
+    /// Its run ended ([`Transcript::turn_over`]), whatever its slot says.
+    pub turn_over: bool,
     /// When a subagent last stopped only until background work of its own is
     /// done, if one still has.
     pub helpers_wait: Option<SystemTime>,
@@ -185,7 +187,9 @@ fn stuck(t: &Transcript, working: bool, quiet: Duration, limits: &StuckLimits) -
     } else {
         limits.quiet
     };
-    (working && quiet >= limit).then_some(Stuck::Quiet(quiet.as_secs() / 60))
+    // A run that ended has nothing left to stall on: a subagent that handed
+    // back can read working for half an hour before it is swept.
+    (working && !t.turn_over && quiet >= limit).then_some(Stuck::Quiet(quiet.as_secs() / 60))
 }
 
 /// Whether `id` going quiet can mean it is stuck: it is working, and no
@@ -682,8 +686,16 @@ async fn run(
             .iter()
             .map(|(id, e)| {
                 let long = stuck_limits().quiet_long_call;
-                let working = quiet_counts(&scene, *id, SystemTime::now(), long);
-                let mut view = view(e, working, now);
+                let wall = SystemTime::now();
+                let working = quiet_counts(&scene, *id, wall, long);
+                // The hook moves the slot at once and the transcript is read
+                // on the next tick: a turn just begun is not quiet since the
+                // last one ended.
+                let in_state = scene
+                    .agents
+                    .get(id)
+                    .map(|s| wall.duration_since(s.state_started_at).unwrap_or_default());
+                let mut view = view(e, working, in_state, now);
                 let read = e.outcome.as_ref().map(|(reply, _)| *reply);
                 view.summarizing =
                     summarizer.is_some() && view.reply.is_some() && read != e.transcript.reply_id();
@@ -877,8 +889,13 @@ fn role_of(e: &Entry) -> Option<crate::roles::Role> {
         .or(e.transcript.role)
 }
 
-fn view(e: &Entry, working: bool, now: Instant) -> TaskView {
+/// `in_state`: how long the agent's slot has been in its state, which caps
+/// how long it counts as quiet.
+fn view(e: &Entry, working: bool, in_state: Option<Duration>, now: Instant) -> TaskView {
     let t = &e.transcript;
+    let quiet = now
+        .duration_since(e.grew_at)
+        .min(in_state.unwrap_or(Duration::MAX));
     let question = t
         .reply_text
         .as_deref()
@@ -928,8 +945,9 @@ fn view(e: &Entry, working: bool, now: Instant) -> TaskView {
         role: role_of(e),
         todos: t.todos.clone(),
         phase: t.phase,
-        stuck: stuck(t, working, now.duration_since(e.grew_at), stuck_limits()),
+        stuck: stuck(t, working, quiet, stuck_limits()),
         background: t.has_background_work(),
+        turn_over: t.turn_over,
         helpers_wait: t.helpers_wait(),
         turn_started: t.turn_started,
         outcome: outcome.as_ref().map(|(o, _)| o.clone()),
@@ -1151,24 +1169,24 @@ mod tests {
             })
         };
         e.sub = sub("office-qa");
-        assert_eq!(view(&e, true, Instant::now()).role, Some(Role::Qa));
+        assert_eq!(view(&e, true, None, Instant::now()).role, Some(Role::Qa));
         e.sub = sub("Explore");
         e.transcript.role = None;
-        let v = view(&e, true, Instant::now());
+        let v = view(&e, true, None, Instant::now());
         assert_eq!((v.role, v.agent_type.as_deref()), (None, Some("Explore")));
         e.sub = None;
         e.transcript.role = Some(Role::Ux);
-        assert_eq!(view(&e, true, Instant::now()).role, Some(Role::Ux));
+        assert_eq!(view(&e, true, None, Instant::now()).role, Some(Role::Ux));
         // A DSH preset is the same typed identity: a quoted marker cannot
         // relabel the composition that actually runs.
         e.transcript.agent_type = Some("office-architect".into());
-        let v = view(&e, true, Instant::now());
+        let v = view(&e, true, None, Instant::now());
         assert_eq!(
             (v.role, v.agent_type.as_deref()),
             (Some(Role::Architect), Some("office-architect"))
         );
         e.transcript.agent_type = Some("standard".into());
-        assert_eq!(view(&e, true, Instant::now()).role, Some(Role::Ux));
+        assert_eq!(view(&e, true, None, Instant::now()).role, Some(Role::Ux));
     }
 
     /// Old task logs go, recent ones and anything that is not a task log
@@ -1380,7 +1398,7 @@ mod tests {
         assert_eq!(outcome_due(&e, &slot, settled, now), None);
         e.transcript.feed(&prompt("第二轮"));
         e.transcript.feed(&say("相同的回复"));
-        let v = view(&e, false, now);
+        let v = view(&e, false, None, now);
         assert_eq!(v.outcome.as_deref(), Some("相同的回复"));
         assert!(!v.outcome_summarized);
         assert_eq!(
@@ -1424,13 +1442,13 @@ mod tests {
         e.transcript.feed(&say);
         assert_eq!(e.transcript.turn_started, None);
         assert_eq!(key(&e), first_key, "turn identity is not a memo input");
-        let v = view(&e, false, now);
+        let v = view(&e, false, None, now);
         assert_eq!(v.outcome.as_deref(), Some("相同的回复"));
         assert!(!v.outcome_summarized);
         assert!(outcome_due(&e, &slot, settled, now).is_some());
         let reply_id = e.transcript.reply_id().unwrap();
         assert!(outcome_from_memo(&mut e, &memo, &first_key, reply_id));
-        let v = view(&e, false, now);
+        let v = view(&e, false, None, now);
         assert_eq!(v.outcome.as_deref(), Some("同输入结论"));
         assert!(v.outcome_summarized);
     }
@@ -1486,7 +1504,7 @@ mod tests {
             Some("B 的新摘要"),
             "A must not write B's summary"
         );
-        let v = view(b, false, started);
+        let v = view(b, false, None, started);
         assert_eq!(v.line.as_deref(), Some("B 的新摘要"));
         assert!(v.summarized);
         assert_eq!(
@@ -1554,7 +1572,7 @@ mod tests {
             b.outcome.as_ref().map(|(_, line)| line.as_str()),
             Some("B 的新结论")
         );
-        let v = view(b, false, now);
+        let v = view(b, false, None, now);
         assert_eq!(v.outcome.as_deref(), Some("B 的新结论"));
         assert!(v.outcome_summarized);
         assert_eq!(
@@ -1626,7 +1644,7 @@ mod tests {
         let mut e = entry();
         e.transcript.last_reply = Some("已修好，补了测试".into());
         e.outcome = Some((e.transcript.reply_id().unwrap(), "登录页已修好".into()));
-        let v = view(&e, false, Instant::now());
+        let v = view(&e, false, None, Instant::now());
         assert_eq!(v.outcome.as_deref(), Some("登录页已修好"));
         assert!(v.outcome_summarized);
         e.transcript
@@ -1637,11 +1655,11 @@ mod tests {
             ]}})
             .to_string(),
         );
-        let v = view(&e, false, Instant::now());
+        let v = view(&e, false, None, Instant::now());
         assert_eq!(v.outcome.as_deref(), Some("要删旧接口吗？"));
         assert!(!v.outcome_summarized);
         e.transcript.last_reply = None;
-        assert_eq!(view(&e, false, Instant::now()).outcome, None);
+        assert_eq!(view(&e, false, None, Instant::now()).outcome, None);
     }
 
     /// A remote task is told to end on `问：`, and whoever dispatched it may
@@ -1655,7 +1673,7 @@ mod tests {
             {"type":"text","text":said}]}});
         e.transcript.feed(&line.to_string());
         let asks = |e: &Entry| {
-            let v = view(e, false, Instant::now());
+            let v = view(e, false, None, Instant::now());
             (v.asks, v.outcome.unwrap())
         };
         let raw = (true, "问：红还是蓝？ 1. 红 2. 蓝".to_owned());
@@ -1667,7 +1685,7 @@ mod tests {
         assert_eq!(asks(&e), (true, "问：选红还是选蓝".into()));
         e.transcript
             .feed(&serde_json::json!({"type":"user","message":{"content":"红"}}).to_string());
-        assert!(!view(&e, false, Instant::now()).asks);
+        assert!(!view(&e, false, None, Instant::now()).asks);
     }
 
     /// The user moved on and the gateway failed: the card must say what the
@@ -1685,7 +1703,7 @@ mod tests {
         );
         e.transcript.prompts.push_back("把导出改成 CSV".into());
         summary_done(&mut e, "把导出改成 CSV".into(), None, Instant::now());
-        let v = view(&e, true, Instant::now());
+        let v = view(&e, true, None, Instant::now());
         assert_eq!(v.line.as_deref(), Some("把导出改成 CSV"));
         assert!(!v.summarized);
         summary_done(
@@ -1694,7 +1712,7 @@ mod tests {
             Some("导出改为 CSV".into()),
             Instant::now(),
         );
-        let v = view(&e, true, Instant::now());
+        let v = view(&e, true, None, Instant::now());
         assert_eq!(v.line.as_deref(), Some("导出改为 CSV"));
         assert!(v.summarized);
     }
@@ -1714,7 +1732,7 @@ mod tests {
         );
         e.transcript.todo_active = Some("补回归测试".into());
         summary_done(&mut e, "修登录页报错".into(), None, Instant::now());
-        let v = view(&e, true, Instant::now());
+        let v = view(&e, true, None, Instant::now());
         assert_eq!(v.line.as_deref(), Some("修复登录页报错"));
         assert!(v.summarized);
         e.transcript.prompts.push_back("把导出改成 CSV".into());
@@ -1725,7 +1743,7 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(
-            view(&e, true, Instant::now()).line.as_deref(),
+            view(&e, true, None, Instant::now()).line.as_deref(),
             Some("把导出改成 CSV")
         );
     }
@@ -1753,7 +1771,13 @@ mod tests {
         e.transcript.outstanding = vec![("t".into(), "Agent".into())];
         let stuck_now = |scene: &SceneState, e: &Entry| {
             let long = StuckLimits::DEFAULT.quiet_long_call;
-            view(e, quiet_counts(scene, parent_id, t0, long), Instant::now()).stuck
+            view(
+                e,
+                quiet_counts(scene, parent_id, t0, long),
+                None,
+                Instant::now(),
+            )
+            .stuck
         };
         assert_eq!(stuck_now(&scene, &e), None, "its subagent is at work");
         scene.agents.get_mut(&child_id).unwrap().state = ActivityState::Idle;
@@ -1799,6 +1823,7 @@ mod tests {
         view(
             &e,
             quiet_counts(&scene, parent_id, t0, long),
+            None,
             Instant::now(),
         )
         .stuck
@@ -1850,7 +1875,7 @@ mod tests {
         e.transcript
             .prompts
             .push_back("请帮我把登录页的报错修好然后补一个回归测试再部署".into());
-        let v = view(&e, false, Instant::now());
+        let v = view(&e, false, None, Instant::now());
         assert!(!v.summarized);
         assert!(crate::text::cells(v.line.as_deref().unwrap()) <= SUMMARY_CELLS);
         e.summary = Some((
@@ -1858,9 +1883,156 @@ mod tests {
             "修复登录页报错".into(),
         ));
         assert_eq!(
-            view(&e, false, Instant::now()).line.as_deref(),
+            view(&e, false, None, Instant::now()).line.as_deref(),
             Some("修复登录页报错")
         );
-        assert!(view(&e, false, Instant::now()).summarized);
+        assert!(view(&e, false, None, Instant::now()).summarized);
+    }
+
+    /// Synthetic Claude Code lines for the stuck-check tests below.
+    fn said(stop: &str, content: serde_json::Value) -> String {
+        serde_json::json!({"type":"assistant","message":{"id":"m","stop_reason":stop,"content":content}})
+            .to_string()
+    }
+    fn called(id: &str, name: &str) -> String {
+        said(
+            "tool_use",
+            serde_json::json!([{"type":"tool_use","id":id,"name":name,"input":{}}]),
+        )
+    }
+    fn answered(id: &str, error: bool) -> String {
+        serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"is_error":error,"content":"x"}
+        ]}})
+        .to_string()
+    }
+    fn asked(text: &str) -> String {
+        serde_json::json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":text}})
+            .to_string()
+    }
+    fn fed(lines: &[String]) -> Transcript {
+        let mut t = Transcript::default();
+        for l in lines {
+            t.feed(l);
+        }
+        t
+    }
+    fn minutes(m: u64) -> Duration {
+        Duration::from_secs(m * 60)
+    }
+
+    /// A Claude Code subagent that hands back gets no `SubagentStop`, so its
+    /// slot reads working for half an hour: it was flagged stuck five minutes
+    /// after it had finished. Until the hand-back's result is in, it is still
+    /// out, and silence then is a stall like any other.
+    #[test]
+    fn a_subagent_that_handed_back_is_not_stuck_however_quiet() {
+        let mut lines = vec![asked("修登录页"), called("h", "SubagentHandback")];
+        assert_eq!(
+            stuck(&fed(&lines), true, minutes(6), &D),
+            Some(Stuck::Quiet(6)),
+            "the hand-back is not delivered yet"
+        );
+        lines.push(answered("h", false));
+        assert!(fed(&lines).turn_over);
+        assert_eq!(stuck(&fed(&lines), true, minutes(6), &D), None);
+        let mut failed = lines.clone();
+        failed.pop();
+        failed.push(answered("h", true));
+        assert!(
+            !fed(&failed).turn_over,
+            "a hand-back that failed ends nothing"
+        );
+    }
+
+    /// A reply that stopped on `end_turn` is the run's end: the slot only
+    /// lags behind it. One that stopped to call a tool is mid-run.
+    #[test]
+    fn a_run_that_ended_its_turn_is_not_stuck() {
+        let text = serde_json::json!([{"type":"text","text":"做完了"}]);
+        let ended = fed(&[asked("修登录页"), said("end_turn", text.clone())]);
+        assert_eq!(stuck(&ended, true, minutes(6), &D), None);
+        let mid = fed(&[asked("修登录页"), said("tool_use", text)]);
+        assert_eq!(stuck(&mid, true, minutes(6), &D), Some(Stuck::Quiet(6)));
+    }
+
+    /// Anything put to the model after its turn ended (a hook's meta line, a
+    /// task notification, a tool result) sets it running again, so silence
+    /// after it is a stall once more.
+    #[test]
+    fn a_message_after_the_turn_ended_makes_silence_count_again() {
+        let ended = said(
+            "end_turn",
+            serde_json::json!([{"type":"text","text":"好了"}]),
+        );
+        let meta = serde_json::json!({"type":"user","isMeta":true,"message":{"content":"Stop hook: keep going"}})
+            .to_string();
+        let notice = asked(
+            "<task-notification><task-id>b1</task-id><tool-use-id>c1</tool-use-id><status>completed</status></task-notification>",
+        );
+        for injected in [meta, notice, answered("x", false)] {
+            let t = fed(&[asked("修登录页"), ended.clone(), injected.clone()]);
+            assert!(!t.turn_over, "{injected}");
+            assert_eq!(stuck(&t, true, minutes(6), &D), Some(Stuck::Quiet(6)));
+        }
+    }
+
+    /// The real hang that must stay flagged: a request went out and nothing
+    /// came back for six minutes, while the slot sat in the same state.
+    #[test]
+    fn a_request_with_no_answer_for_six_minutes_is_stuck() {
+        let mut e = entry();
+        e.transcript = fed(&[asked("修登录页")]);
+        e.grew_at = Instant::now() - minutes(6);
+        let v = view(&e, true, Some(minutes(6)), Instant::now());
+        assert_eq!(v.stuck, Some(Stuck::Quiet(6)));
+    }
+
+    /// The hook marks a new turn at once; the transcript is read up to a
+    /// tick later. Measured from the last turn's end, a turn one second old
+    /// flashed stuck.
+    #[test]
+    fn a_turn_just_begun_is_not_quiet_since_the_last_one() {
+        let mut e = entry();
+        e.transcript = fed(&[asked("修登录页"), called("b", "Read"), answered("b", false)]);
+        e.grew_at = Instant::now() - minutes(52);
+        let v = view(&e, true, Some(Duration::from_secs(1)), Instant::now());
+        assert_eq!(v.stuck, None);
+        let v = view(&e, true, Some(minutes(52)), Instant::now());
+        assert_eq!(
+            v.stuck,
+            Some(Stuck::Quiet(52)),
+            "the slot's clock only caps"
+        );
+    }
+
+    /// Failures in a row are flagged at once: neither a just-begun state nor
+    /// an ended turn holds that back.
+    #[test]
+    fn three_failures_are_stuck_at_once_whatever_the_clock() {
+        let lines = [
+            asked("修登录页"),
+            called("a", "Bash"),
+            answered("a", true),
+            called("b", "Bash"),
+            answered("b", true),
+            called("c", "Bash"),
+            answered("c", true),
+        ];
+        let mut e = entry();
+        e.transcript = fed(&lines);
+        let v = view(&e, true, Some(Duration::from_secs(1)), Instant::now());
+        assert_eq!(v.stuck, Some(Stuck::Failing(3)));
+    }
+
+    /// A Bash call that has run 21 minutes with nothing written is past the
+    /// long-call limit and still flagged.
+    #[test]
+    fn a_bash_call_quiet_for_21_minutes_is_still_stuck() {
+        let mut e = entry();
+        e.transcript = fed(&[asked("修登录页"), called("b", "Bash")]);
+        e.grew_at = Instant::now() - minutes(21);
+        let v = view(&e, true, Some(minutes(21)), Instant::now());
+        assert_eq!(v.stuck, Some(Stuck::Quiet(21)));
     }
 }

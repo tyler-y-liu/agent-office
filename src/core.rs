@@ -455,8 +455,15 @@ pub fn working_through_helpers(
 ) -> Arc<SceneState> {
     let mut busy: Vec<AgentId> = Vec::new();
     for s in scene.agents.values() {
-        let at_work =
-            s.exiting_at.is_none() && !matches!(s.state, pixtuoid_core::ActivityState::Idle);
+        // A subagent whose run ended (no `SubagentStop` came) still reads
+        // working until it is swept; only background work of its own keeps
+        // its lead waiting.
+        let ended = views
+            .get(&s.agent_id)
+            .is_some_and(|v| v.turn_over && !v.background);
+        let at_work = s.exiting_at.is_none()
+            && !ended
+            && !matches!(s.state, pixtuoid_core::ActivityState::Idle);
         if !at_work {
             continue;
         }
@@ -2766,6 +2773,75 @@ mod tests {
             &idle_since_written(&scene, &Arc::new(HashMap::new())),
             &scene
         ));
+    }
+
+    /// A Claude Code subagent that ended its run gets no `SubagentStop` and
+    /// reads working until it is swept: its lead was drawn waiting on it and
+    /// told 「没有新进展」 twenty minutes later. One that left a background
+    /// task running is still work its lead waits on, and that wait is timed.
+    #[test]
+    fn a_subagent_whose_run_ended_holds_its_lead_only_for_background_work() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut scene = SceneState::uniform(8);
+        let mut r = Reducer::new();
+        let mut start = |sid: &str, parent: Option<AgentId>| {
+            let id = AgentId::from_parts(pipeline::CC_SOURCE, sid);
+            r.apply(
+                &mut scene,
+                AgentEvent::SessionStart {
+                    agent_id: id,
+                    source: pipeline::CC_SOURCE.into(),
+                    session_id: sid.into(),
+                    cwd: "/repo".into(),
+                    parent_id: parent,
+                },
+                now,
+                Transport::Hook,
+            );
+            id
+        };
+        let lead = start("lead", None);
+        let helper = start("agent-helper", Some(lead));
+        scene.agents.get_mut(&helper).unwrap().state =
+            pixtuoid_core::ActivityState::Running { item: None };
+        let scene = Arc::new(scene);
+        let seen = HashMap::from([(lead, now)]);
+        let at = |m: u64| Some(now + Duration::from_secs(m * 60));
+        let lead_view = tasks::TaskView {
+            written_at: at(0),
+            ..ran()
+        };
+        let with_helper = |helper_view: tasks::TaskView| -> tasks::TaskViews {
+            Arc::new(HashMap::from([
+                (lead, lead_view.clone()),
+                (helper, helper_view),
+            ]))
+        };
+        let ended = tasks::TaskView {
+            turn_over: true,
+            written_at: at(0),
+            ..Default::default()
+        };
+        let views = with_helper(ended.clone());
+        let drawn = working_through_helpers(&scene, &views, &seen);
+        assert_eq!(
+            drawn.agents[&lead].state,
+            pixtuoid_core::ActivityState::Idle
+        );
+        let late = now + Duration::from_secs(25 * 60);
+        assert!(timer::due(&drawn, &views, late, Duration::from_secs(20 * 60)).is_empty());
+
+        let views = with_helper(tasks::TaskView {
+            background: true,
+            ..ended
+        });
+        let drawn = working_through_helpers(&scene, &views, &seen);
+        assert_ne!(
+            drawn.agents[&lead].state,
+            pixtuoid_core::ActivityState::Idle
+        );
+        let told = timer::due(&drawn, &views, late, Duration::from_secs(20 * 60));
+        assert!(told.len() == 1 && told[0].is_stall(), "{told:?}");
     }
 
     /// A session whose model turn ended while its helpers or background task

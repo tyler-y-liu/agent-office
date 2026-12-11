@@ -90,6 +90,11 @@ pub struct Transcript {
     /// dispatched empty and can only ask what to do, so it waits on you
     /// whether or not a summary says it asked.
     pub needs_task: bool,
+    /// The last thing read ended the agent's run: a reply that stopped on
+    /// `end_turn`, or a subagent's successful hand-back. A Claude Code
+    /// subagent that ends so may get no `SubagentStop`, and its slot reads
+    /// working until it is swept, so its silence then is not a stall.
+    pub turn_over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +217,9 @@ fn notified_completion(text: &str) -> Option<(String, String)> {
 /// How CC's notification says, in its own note, that a subagent it calls
 /// completed has not reported yet.
 const AGENT_WAITS: &str = "background work of its own still running";
+
+/// The tool a Claude Code subagent ends its run with, reporting to its caller.
+const HAND_BACK: &str = "SubagentHandback";
 
 /// The subagent that handed its work back, if `origin` is of that.
 fn handed_back(origin: &Value) -> Option<&str> {
@@ -524,6 +532,8 @@ impl Transcript {
         if a["type"] != "queued_command" {
             return;
         }
+        // Something queued for the model: it runs again.
+        self.turn_over = false;
         if let Some(agent) = handed_back(&a["origin"]) {
             self.waiting_agents.retain(|(id, _)| id != agent);
         }
@@ -538,6 +548,9 @@ impl Transcript {
     }
 
     fn feed_user(&mut self, v: &Value) {
+        // Anything said to the model, meta lines included, makes it run
+        // again; only a hand-back's own result below ends the run.
+        self.turn_over = false;
         // Before the isMeta check: CC marks a hand-back as that.
         if let Some(agent) = handed_back(&v["origin"]) {
             self.waiting_agents.retain(|(id, _)| id != agent);
@@ -562,6 +575,15 @@ impl Transcript {
                     .collect();
                 if !results.is_empty() {
                     let streak_before = self.fail_streak;
+                    // Named before the result takes the call off `outstanding`.
+                    self.turn_over = results.iter().any(|b| {
+                        let id = b.get("tool_use_id").and_then(Value::as_str);
+                        b.get("is_error").and_then(Value::as_bool) != Some(true)
+                            && self
+                                .outstanding
+                                .iter()
+                                .any(|(o, t)| Some(o.as_str()) == id && t == HAND_BACK)
+                    });
                     for b in &results {
                         if let Some((task, call)) = background_launch(v, b) {
                             // A launch acknowledges the tool call, not its work:
@@ -660,6 +682,9 @@ impl Transcript {
             self.ask = None;
         }
         self.turn_end = None;
+        // Each line of a message carries the whole message's stop reason.
+        self.turn_over =
+            v.pointer("/message/stop_reason").and_then(Value::as_str) == Some("end_turn");
         let mut said = Vec::new();
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {

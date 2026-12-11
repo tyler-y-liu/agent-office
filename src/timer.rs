@@ -94,7 +94,13 @@ pub fn due(
                 );
             }
         }
-        if quiet >= stalled {
+        // A turn the hook has just begun is not quiet since the transcript
+        // was last read. Only this check: the key and `GIVEN_UP` stay on the
+        // transcript, so a restart neither re-tells nor revives a dead task.
+        let in_state = now
+            .duration_since(lead.state_started_at)
+            .unwrap_or_default();
+        if quiet.min(in_state) >= stalled {
             let minutes = stalled.as_secs() / 60;
             tell(
                 format!("{STALLED}{}", secs(written)),
@@ -232,6 +238,22 @@ mod tests {
         assert_eq!(told(480), ["over4"]);
         assert!(told(600).is_empty(), "nor anything after eight");
         assert!(told(960).is_empty());
+    }
+
+    /// The hook marks a new turn at once, and the transcript is read up to a
+    /// tick later: timed from the last turn's write, a turn one second old was
+    /// told 「没有新进展」 the moment it was sent. Left in that state, it is.
+    #[test]
+    fn a_turn_just_begun_is_not_told_as_stalled() {
+        let (mut scene, lead, helper) = office();
+        scene.agents.remove(&helper);
+        let slot = scene.agents.get_mut(&lead).unwrap();
+        slot.state = running(None);
+        slot.state_started_at = min(52) - Duration::from_secs(1);
+        assert!(keys(&scene, &[(lead, wrote(0))], 52).is_empty());
+        let told = keys(&scene, &[(lead, wrote(0))], 72);
+        let key = format!("stalled{}", secs(min(0)));
+        assert_eq!(told, [key], "keyed by the transcript's write");
     }
 
     /// The night the kitchen task hung, its PM was idle behind a subagent that
