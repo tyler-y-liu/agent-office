@@ -14,6 +14,10 @@
 //! default server's panes instead, by the pane's shell being one of the
 //! session's ancestors; tmux shows that pane, and the terminal raised is the
 //! one a client attached to it runs in.
+//!
+//! A background session (`kind: bg` in the registry) runs under CC's daemon
+//! with no terminal at all: the terminal already running `claude attach` on
+//! it is raised, or a new terminal window is opened running that.
 
 use std::path::Path;
 
@@ -61,6 +65,13 @@ pub fn open_agent(scene: &SceneState, id: AgentId) -> Result<&'static str, Strin
             let (pid, entry) = registry_entry(&dir, &slot.session_id)?;
             if let Some(url) = url_for(&entry).map_err(str::to_owned)? {
                 return open_desktop(&url);
+            }
+            if entry["kind"] == "bg" {
+                let job = bg_job(&entry).ok_or(crate::i18n::t(
+                    "这是后台会话，但登记里没有可用的 jobId：用 claude agents 找到它再 claude attach",
+                    "a background session with no usable jobId: find it with claude agents, then claude attach",
+                ))?;
+                return open_background(job);
             }
             pid
         }
@@ -833,6 +844,105 @@ fn url_for(entry: &serde_json::Value) -> Result<Option<String>, &'static str> {
     Ok(Some(format!("claude://code/continue?session={host}")))
 }
 
+/// The id `claude attach` takes, from a background session's registry entry.
+fn bg_job(entry: &serde_json::Value) -> Option<&str> {
+    // The id goes into a shell script; anything but a plain id is refused.
+    entry
+        .get("jobId")
+        .and_then(|v| v.as_str())
+        .filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The pids running `claude attach <job>`, from `ps -Ao pid=,ppid=,args=`.
+/// Those an agent-office process started are left out: the reply path
+/// attaches with no window, and the terminal above it is not showing the
+/// session. `ours` says whether a parent pid is such a process.
+fn attach_pids(ps: &str, job: &str, ours: impl Fn(i32) -> bool) -> Vec<i32> {
+    ps.lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let pid: i32 = f.next()?.parse().ok()?;
+            let ppid: i32 = f.next()?.parse().ok()?;
+            let args: Vec<&str> = f.collect();
+            let attached = args.windows(2).any(|w| w == ["attach", job]);
+            (attached && !ours(ppid)).then_some(pid)
+        })
+        .collect()
+}
+
+/// The script a new terminal window runs to attach to `job`.
+fn attach_script(bin: &Path, job: &str) -> String {
+    let bin = bin.to_string_lossy().replace('\'', "'\\''");
+    format!("#!/bin/sh\nexec '{bin}' attach {job}\n")
+}
+
+/// Show background session `job`: the terminal already attached to it when
+/// there is one, else a new terminal window running `claude attach`.
+fn open_background(job: &str) -> Result<&'static str, String> {
+    if !cfg!(target_os = "macos") {
+        return Err(crate::tr!(
+            "这是后台会话，没有终端窗口：在终端运行 claude attach {job}",
+            "a background session has no terminal window: run claude attach {job}"
+        ));
+    }
+    let ps = std::process::Command::new("ps")
+        .args(["-Ao", "pid=,ppid=,args="])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let me = OsProcessTable.name(std::process::id() as i32);
+    let ours = |ppid| me.is_some() && OsProcessTable.name(ppid) == me;
+    for pid in attach_pids(&ps, job, ours) {
+        if focus_terminal(&OsProcessTable, &OsTmux, pid, activate_os, select_tab_os).is_ok() {
+            return Ok(crate::i18n::t(
+                "已切到连着这个后台会话的终端",
+                "switched to the terminal attached to this background session",
+            ));
+        }
+    }
+    let by_hand = |why: String| {
+        crate::tr!(
+            "{why}：在终端运行 claude attach {job}",
+            "{why}: run claude attach {job} in a terminal"
+        )
+    };
+    let bin = crate::roles::claude_bin().ok_or_else(|| {
+        by_hand(crate::i18n::t("找不到 claude 命令", "claude not found").to_owned())
+    })?;
+    // A `.command` file opens in the user's terminal without an Apple Event.
+    let script = std::env::temp_dir().join(format!("agent-office-attach-{job}.command"));
+    let written = (|| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&script, attach_script(&bin, job))?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+    })();
+    written.map_err(|e| {
+        by_hand(crate::tr!(
+            "写不了启动脚本（{e}）",
+            "cannot write the launcher ({e})"
+        ))
+    })?;
+    let child = std::process::Command::new("open")
+        .arg(&script)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child.and_then(|c| exit_within(c, OPEN_WAIT)) {
+        Ok(None) => {}
+        Ok(Some(s)) if s.success() => {}
+        _ => {
+            return Err(by_hand(
+                crate::i18n::t("开不了终端窗口", "could not open a terminal window").to_owned(),
+            ));
+        }
+    }
+    Ok(crate::i18n::t(
+        "已开新终端窗口接上这个后台会话",
+        "attached to this background session in a new terminal window",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,6 +1030,43 @@ mod tests {
             let e = json!({"entrypoint": "claude-desktop", "hostSessionId": host});
             assert!(url_for(&e).is_err(), "{host}");
         }
+    }
+
+    /// A background session runs under CC's daemon: no terminal is above it,
+    /// so it must be reached by `claude attach`, not the terminal walk, which
+    /// used to end in "cannot find the terminal it runs in".
+    #[test]
+    fn a_background_session_is_reached_by_attach() {
+        let e = json!({"entrypoint": "cli", "kind": "bg", "jobId": "18d1db11"});
+        assert_eq!(bg_job(&e), Some("18d1db11"));
+        assert_eq!(bg_job(&json!({"kind": "bg"})), None);
+        // The id is written into a shell script.
+        for job in ["", "a b", "x;rm -rf ~", "$(id)"] {
+            let e = json!({"kind": "bg", "jobId": job});
+            assert_eq!(bg_job(&e), None, "{job}");
+        }
+    }
+
+    /// A second window per click would pile up: a terminal already attached
+    /// is the one to raise. The office's own windowless attach (the reply
+    /// path) and other jobs' attaches are not that terminal.
+    #[test]
+    fn only_a_users_attach_to_this_job_counts_as_attached() {
+        let ps = "  501   400 claude attach 18d1db11\n\
+                  502    77 /Users/u/.local/bin/claude attach 18d1db11\n\
+                  503   400 claude attach ffffffff\n\
+                  504   400 claude --name attach\n";
+        assert_eq!(attach_pids(ps, "18d1db11", |ppid| ppid == 77), vec![501]);
+    }
+
+    /// A path with a quote must not end the quoting and run as shell.
+    #[test]
+    fn the_attach_script_quotes_the_binary_path() {
+        let script = attach_script(Path::new("/a b/it's/claude"), "18d1db11");
+        assert_eq!(
+            script,
+            "#!/bin/sh\nexec '/a b/it'\\''s/claude' attach 18d1db11\n"
+        );
     }
 
     struct Table {
